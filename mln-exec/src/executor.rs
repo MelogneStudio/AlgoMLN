@@ -132,6 +132,7 @@ pub struct Executor {
     tf_trackers: Vec<TfTracker>,
     entry_idx: usize,
     exit_idx: usize,
+    simple_base: bool,
     prev_side: PositionSide,
     last_timestamp: Option<i64>,
     bar_count: u64,
@@ -346,6 +347,14 @@ impl Executor {
 
         let state_count = ir.states.len();
         let sym_count = ir.symbols.len();
+        let simple_base = tf_trackers.is_empty()
+            && state_vars.is_empty()
+            && state_blocks.is_empty()
+            && sym_count == 0
+            && schedule.len() == ops.len()
+            && schedule.iter().enumerate().all(|(i, s)| {
+                matches!(*s, CompiledStep::EvalNode(idx) if idx == i) && node_is_base[i]
+            });
         Ok(Self {
             ir_fingerprint: fingerprint_ir(ir),
             calendar,
@@ -364,6 +373,7 @@ impl Executor {
             tf_trackers,
             entry_idx,
             exit_idx,
+            simple_base,
             prev_side: PositionSide::Flat,
             last_timestamp: None,
             bar_count: 0,
@@ -472,6 +482,13 @@ impl Executor {
                 }
             }
             prev_ts = Some(bar.timestamp);
+        }
+        if self.simple_base {
+            let flat = PositionView::default();
+            for &bar in bars {
+                out.push(self.step_simple_base(bar, flat));
+            }
+            return Ok(());
         }
         for &bar in bars {
             out.push(self.step_inner(bar, PositionView::default(), &[]));
@@ -599,7 +616,54 @@ impl Executor {
         }
     }
 
+    #[inline(always)]
+    fn finish_output(&mut self, timestamp: i64, side: PositionSide) -> BarOutput {
+        self.prev_side = side;
+        self.last_timestamp = Some(timestamp);
+        self.bar_count += 1;
+
+        let entry = match self.vals[self.entry_idx] {
+            NodeVal::Bool(b) => b,
+            _ => TriBool::Unknown,
+        };
+        let exit = match self.vals[self.exit_idx] {
+            NodeVal::Bool(b) => b,
+            _ => TriBool::Unknown,
+        };
+
+        BarOutput {
+            timestamp,
+            entry,
+            exit,
+            entry_signal: entry.to_signal(),
+            exit_signal: exit.to_signal(),
+        }
+    }
+
+    #[inline]
+    fn step_simple_base(&mut self, bar: Bar, pos: PositionView) -> BarOutput {
+        let eval_input = EvalInput {
+            bar: &bar,
+            pos: &pos,
+            symbol_states: &[],
+            state_slots: &[],
+        };
+        for i in 0..self.ops.len() {
+            self.vals[i] = eval_compiled(
+                self.ops[i],
+                &mut self.states[i],
+                &self.vals,
+                &self.strings,
+                &eval_input,
+            );
+        }
+        self.finish_output(bar.timestamp, pos.side)
+    }
+
     fn step_inner(&mut self, bar: Bar, pos: PositionView, symbols: &[Option<Bar>]) -> BarOutput {
+        if self.simple_base {
+            return self.step_simple_base(bar, pos);
+        }
         let entered = pos.side != PositionSide::Flat && self.prev_side != pos.side;
         let exited = self.prev_side != PositionSide::Flat && pos.side == PositionSide::Flat;
 
@@ -736,26 +800,7 @@ impl Executor {
             }
         }
 
-        self.prev_side = pos.side;
-        self.last_timestamp = Some(bar.timestamp);
-        self.bar_count += 1;
-
-        let entry = match self.vals[self.entry_idx] {
-            NodeVal::Bool(b) => b,
-            _ => TriBool::Unknown,
-        };
-        let exit = match self.vals[self.exit_idx] {
-            NodeVal::Bool(b) => b,
-            _ => TriBool::Unknown,
-        };
-
-        BarOutput {
-            timestamp: bar.timestamp,
-            entry,
-            exit,
-            entry_signal: entry.to_signal(),
-            exit_signal: exit.to_signal(),
-        }
+        self.finish_output(bar.timestamp, pos.side)
     }
 }
 
