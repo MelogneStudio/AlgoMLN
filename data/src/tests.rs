@@ -993,6 +993,62 @@ fn bulk_collects_all_unresolved_symbols_and_respects_strict() {
 }
 
 #[test]
+fn bulk_symbols_only_filters_universe_and_errors_when_empty() {
+    let root = temp("bulk-symbols-only");
+    let db = root.join("catalog.sqlite");
+    let mut cat = Catalog::open(&db).unwrap();
+    cat.refresh_instruments(
+        &[scrip("10", "AAA"), scrip("20", "BBB"), scrip("30", "CCC")],
+        0,
+    )
+    .unwrap();
+    drop(cat);
+
+    let from = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+    let to = from + chrono::Days::new(1);
+
+    let mut cfg = BulkConfig::new(from, to, vec![Tf::M1]);
+    cfg.priority_symbols = vec!["CCC".into(), "UNKNOWN".into()];
+    cfg.symbols_only = true;
+    let bulk = BulkDownloader {
+        make_client: || {
+            Box::new(CountingHistory {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }) as Box<dyn HistoryApi>
+        },
+        catalog_path: db.clone(),
+        store_root: root.clone(),
+        config: cfg.clone(),
+        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let cat = Catalog::open(&db).unwrap();
+    let order = bulk.order(&cat).unwrap();
+    let symbols: Vec<_> = order.iter().map(|(_, s, _)| s.clone()).collect();
+    assert_eq!(symbols, vec!["CCC"]);
+    assert_eq!(bulk.dry_run().unwrap().symbols_total, 1);
+
+    // All-unresolved under --symbols-only must error.
+    cfg.priority_symbols = vec!["NOPE1".into(), "NOPE2".into()];
+    let bulk_empty = BulkDownloader {
+        make_client: || {
+            Box::new(CountingHistory {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }) as Box<dyn HistoryApi>
+        },
+        catalog_path: db,
+        store_root: root.clone(),
+        config: cfg,
+        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let err = bulk_empty.order(&cat).unwrap_err().to_string();
+    assert!(
+        err.contains("no symbols resolved under --symbols-only"),
+        "unexpected error: {err}"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn bulk_stops_at_soft_cap_and_budget_survives_restart() {
     let root = temp("bulk-budget");
     let db = root.join("catalog.sqlite");

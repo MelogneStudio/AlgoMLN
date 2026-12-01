@@ -19,7 +19,10 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         if !k.starts_with("--") {
             return Err(format!("unexpected argument {k}").into());
         }
-        if matches!(k.as_str(), "--dry-run" | "--allow-unresolved") {
+        if matches!(
+            k.as_str(),
+            "--dry-run" | "--allow-unresolved" | "--symbols-only" | "--strict"
+        ) {
             opts.insert(k, "true".into());
             continue;
         }
@@ -236,6 +239,10 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 .transpose()
                 .map_err(|e| format!("invalid --budget: {e}"))?
                 .unwrap_or(DEFAULT_BUDGET_CAP);
+            let symbols_only = opts.contains_key("--symbols-only");
+            if symbols_only && !opts.contains_key("--symbols") {
+                return Err("data bulk --symbols-only requires --symbols <file>".into());
+            }
             let priority_symbols: Vec<String> = match opts.get("--symbols") {
                 Some(path) => std::fs::read_to_string(path)?
                     .lines()
@@ -282,6 +289,7 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             let mut config = BulkConfig::new(from, to, tfs);
             config.budget_cap = budget_cap;
             config.priority_symbols = priority_symbols;
+            config.symbols_only = symbols_only;
             config.reference_symbol_id = reference_symbol_id;
             config.concurrency = concurrency;
             config.strict = opts.contains_key("--strict");

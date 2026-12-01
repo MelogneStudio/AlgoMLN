@@ -21,6 +21,8 @@ pub struct BulkConfig {
     pub budget_cap: u64,
     /// Priority trading symbols, processed first in the given order (spec 4).
     pub priority_symbols: Vec<String>,
+    /// When true, only `priority_symbols` are planned/downloaded; the rest of the universe is skipped.
+    pub symbols_only: bool,
     pub margin_seconds: i64,
     pub max_retries: u32,
     pub reference_symbol_id: Option<String>,
@@ -46,6 +48,7 @@ impl BulkConfig {
             tfs,
             budget_cap: DEFAULT_BUDGET_CAP,
             priority_symbols: Vec::new(),
+            symbols_only: false,
             margin_seconds: 30,
             max_retries: 3,
             reference_symbol_id: None,
@@ -129,6 +132,14 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                 return Err(DataError::Invalid(msg));
             }
             eprintln!("warning: {msg}");
+        }
+        if self.config.symbols_only {
+            if out.is_empty() {
+                return Err(DataError::Invalid(
+                    "no symbols resolved under --symbols-only".into(),
+                ));
+            }
+            return Ok(out);
         }
         for (id, sym, inst) in all {
             if seen.insert(id.clone()) {
