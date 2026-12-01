@@ -25,10 +25,42 @@ impl Scrip {
     }
 }
 
-/// Parses Dhan's detailed scrip master CSV.
+/// Returns `true` if the NSE `EQUITY` row belongs to the default `nse-eq` universe:
+/// - `EQ` (`ES`): regular equities
+/// - `BE` (`ES`): book-entry / trade-to-trade equities
+/// - `BZ` (`ES`): Z-category / trade-to-trade equities
+/// - `SM`, `ST` (`ES`): NSE Emerge SME equities
+/// - `RR` (`REIT`): Real Estate Investment Trusts (e.g. BAGMANE, EMBASSY, BIRET)
+/// - `IV` (`InvITU`): Infrastructure Investment Trusts
+fn is_nse_eq_universe(series: &str, instrument_type: &str) -> bool {
+    matches!(
+        (series, instrument_type),
+        ("EQ" | "BE" | "BZ" | "SM" | "ST", "ES") | ("RR", "REIT") | ("IV", "InvITU")
+    )
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ParsedScripMaster {
+    /// Instruments matching the default `nse-eq` universe filter.
+    pub universe: Vec<Scrip>,
+    /// All NSE `EQUITY` rows regardless of series/instrument_type, for explicit `--symbols` resolution.
+    pub all_nse_equity: Vec<Scrip>,
+    /// Symbols present in the master CSV that were excluded by the `nse-eq` filter, mapped to reason.
+    pub excluded_reasons: std::collections::HashMap<String, String>,
+}
+
+/// Parses Dhan's detailed scrip master CSV, returning only the `nse-eq` universe.
 ///
 /// Data source: <https://images.dhan.co/api-data/api-scrip-master-detailed.csv>
 pub fn parse_scrip_master<R: std::io::Read>(reader: R) -> Result<Vec<Scrip>, ApiError> {
+    Ok(parse_scrip_master_detailed(reader)?.universe)
+}
+
+/// Parses Dhan's detailed scrip master CSV, returning both the `nse-eq` universe
+/// and the unfiltered NSE `EQUITY` rows for explicit symbol resolution.
+pub fn parse_scrip_master_detailed<R: std::io::Read>(
+    reader: R,
+) -> Result<ParsedScripMaster, ApiError> {
     let mut csv = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
     let headers = csv
         .headers()
@@ -50,7 +82,9 @@ pub fn parse_scrip_master<R: std::io::Read>(reader: R) -> Result<Vec<Scrip>, Api
     let lot = idx("LOT_SIZE")?;
     let tick = idx("TICK_SIZE")?;
 
-    let mut equities = Vec::new();
+    let mut universe = Vec::new();
+    let mut all_nse_equity = Vec::new();
+    let mut excluded_reasons = std::collections::HashMap::new();
     let mut fno_ids = std::collections::HashSet::new();
     let mut fno_symbols = std::collections::HashSet::new();
 
@@ -74,11 +108,7 @@ pub fn parse_scrip_master<R: std::io::Read>(reader: R) -> Result<Vec<Scrip>, Api
             }
         }
 
-        if exch == "NSE"
-            && r.get(series).is_some_and(|s| s == "EQ")
-            && r.get(instrument_type).is_some_and(|s| s == "ES")
-            && inst == "EQUITY"
-        {
+        if exch == "NSE" && inst == "EQUITY" {
             let sec_id = r
                 .get(security_id)
                 .ok_or_else(|| ApiError::Malformed("missing SECURITY_ID in record".into()))?
@@ -112,24 +142,47 @@ pub fn parse_scrip_master<R: std::io::Read>(reader: R) -> Result<Vec<Scrip>, Api
                     "TICK_SIZE must be positive paise".into(),
                 ));
             }
-            equities.push(Scrip {
+            let scrip = Scrip {
                 security_id: sec_id.into(),
                 symbol: sym.to_ascii_uppercase(),
                 lot_size: lot_raw as u32,
                 tick_size_paise: paise,
                 instrument: inst.to_string(),
                 is_fno: false,
-            });
+            };
+            let ser = r.get(series).unwrap_or("").trim();
+            let inst_type = r.get(instrument_type).unwrap_or("").trim();
+            if is_nse_eq_universe(ser, inst_type) {
+                universe.push(scrip.clone());
+            } else if !scrip.symbol.is_empty() {
+                excluded_reasons
+                    .entry(scrip.symbol.clone())
+                    .or_insert_with(|| format!("excluded by series filter: {ser}"));
+            }
+            all_nse_equity.push(scrip);
+        } else if let Some(sym) = r.get(symbol).map(str::trim).filter(|s| !s.is_empty()) {
+            excluded_reasons
+                .entry(sym.to_ascii_uppercase())
+                .or_insert_with(|| format!("excluded by exchange/instrument filter: {exch}/{inst}"));
         }
     }
 
-    for scrip in &mut equities {
+    for scrip in &mut universe {
+        if fno_ids.contains(&scrip.security_id) || fno_symbols.contains(&scrip.symbol) {
+            scrip.is_fno = true;
+        }
+    }
+    for scrip in &mut all_nse_equity {
         if fno_ids.contains(&scrip.security_id) || fno_symbols.contains(&scrip.symbol) {
             scrip.is_fno = true;
         }
     }
 
-    Ok(equities)
+    Ok(ParsedScripMaster {
+        universe,
+        all_nse_equity,
+        excluded_reasons,
+    })
 }
 
 #[derive(Debug)]

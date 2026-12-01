@@ -12,5 +12,7 @@ mod tests;
 pub use client::{Candle, DailyRequest, DhanClient, IntradayRequest};
 pub use error::ApiError;
 pub use limiter::Limiter;
-pub use scrip::{parse_scrip_master, Scrip, ScripResolver};
+pub use scrip::{
+    parse_scrip_master, parse_scrip_master_detailed, ParsedScripMaster, Scrip, ScripResolver,
+};
 pub use token::{EnvTokenProvider, KeychainEnvTokenProvider, TokenProvider};

@@ -32,6 +32,10 @@ pub struct BulkConfig {
     /// library default is serial; the CLI opts into 4. Exact budget/auth
     /// accounting is a serial-only guarantee (see [`BulkDownloader::run`]).
     pub concurrency: usize,
+    /// When true, fail on any unresolved symbol in `priority_symbols`. Default is warn and continue.
+    pub strict: bool,
+    /// Optional map of uppercased symbol -> exclusion reason from scrip master parsing.
+    pub excluded_reasons: HashMap<String, String>,
 }
 
 impl BulkConfig {
@@ -47,6 +51,8 @@ impl BulkConfig {
             reference_symbol_id: None,
             failure_backoff_days: 1,
             concurrency: 1,
+            strict: false,
+            excluded_reasons: HashMap::new(),
         }
     }
 }
@@ -97,13 +103,32 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
             .collect();
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
+        let mut unresolved = Vec::new();
         for sym in &self.config.priority_symbols {
-            let (id, _) = cat.resolve(sym)?;
-            if seen.insert(id.clone()) {
-                if let Some((symbol, inst)) = by_id.get(&id) {
-                    out.push((id.clone(), symbol.clone(), inst.clone()));
+            match cat.resolve(sym) {
+                Ok((id, _)) => {
+                    if seen.insert(id.clone()) {
+                        if let Some((symbol, inst)) = by_id.get(&id) {
+                            out.push((id.clone(), symbol.clone(), inst.clone()));
+                        }
+                    }
+                }
+                Err(_) => {
+                    let key = sym.trim().to_ascii_uppercase();
+                    if let Some(reason) = self.config.excluded_reasons.get(&key) {
+                        unresolved.push(format!("{sym} ({reason})"));
+                    } else {
+                        unresolved.push(sym.clone());
+                    }
                 }
             }
+        }
+        if !unresolved.is_empty() {
+            let msg = format!("unresolved symbols: {}", unresolved.join(", "));
+            if self.config.strict {
+                return Err(DataError::Invalid(msg));
+            }
+            eprintln!("warning: {msg}");
         }
         for (id, sym, inst) in all {
             if seen.insert(id.clone()) {

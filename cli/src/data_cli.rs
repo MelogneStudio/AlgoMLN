@@ -3,7 +3,7 @@ use algomln_data::{
 };
 use chrono::{Datelike, NaiveDate, Utc};
 use chrono_tz::Asia::Kolkata;
-use dhan_api::{parse_scrip_master, DhanClient, KeychainEnvTokenProvider};
+use dhan_api::{DhanClient, KeychainEnvTokenProvider};
 use std::{
     path::PathBuf,
     sync::{atomic::AtomicBool, Arc},
@@ -58,14 +58,14 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             let master = opts
                 .get("--master")
                 .ok_or("data update requires --master <api-scrip-master-detailed.csv>")?;
-            let rows = parse_scrip_master(std::fs::File::open(master)?)?;
-            let fno_count = rows.iter().filter(|r| r.is_fno).count();
+            let parsed = dhan_api::parse_scrip_master_detailed(std::fs::File::open(master)?)?;
+            let fno_count = parsed.universe.iter().filter(|r| r.is_fno).count();
             println!(
                 "scrip master: {} equities ({} F&O-eligible)",
-                rows.len(),
+                parsed.universe.len(),
                 fno_count
             );
-            cat.refresh_instruments(&rows, Utc::now().timestamp())?;
+            cat.refresh_instruments(&parsed.universe, Utc::now().timestamp())?;
 
             let allow_unresolved = opts.contains_key("--allow-unresolved");
             let indices_cache = root.join("indices");
@@ -194,14 +194,14 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             let master = opts
                 .get("--master")
                 .ok_or("data bulk requires --master <api-scrip-master-detailed.csv>")?;
-            let rows = parse_scrip_master(std::fs::File::open(master)?)?;
-            let fno_count = rows.iter().filter(|r| r.is_fno).count();
+            let parsed = dhan_api::parse_scrip_master_detailed(std::fs::File::open(master)?)?;
+            let fno_count = parsed.universe.iter().filter(|r| r.is_fno).count();
             println!(
                 "scrip master: {} equities ({} F&O-eligible)",
-                rows.len(),
+                parsed.universe.len(),
                 fno_count
             );
-            cat.refresh_instruments(&rows, Utc::now().timestamp())?;
+            cat.refresh_instruments(&parsed.universe, Utc::now().timestamp())?;
             let tfs = opts
                 .get("--tf")
                 .map(String::as_str)
@@ -236,7 +236,7 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 .transpose()
                 .map_err(|e| format!("invalid --budget: {e}"))?
                 .unwrap_or(DEFAULT_BUDGET_CAP);
-            let priority_symbols = match opts.get("--symbols") {
+            let priority_symbols: Vec<String> = match opts.get("--symbols") {
                 Some(path) => std::fs::read_to_string(path)?
                     .lines()
                     .map(str::trim)
@@ -245,6 +245,21 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                     .collect(),
                 None => Vec::new(),
             };
+            if !priority_symbols.is_empty() {
+                let wanted: std::collections::HashSet<String> = priority_symbols
+                    .iter()
+                    .map(|s| s.to_ascii_uppercase())
+                    .collect();
+                let extra: Vec<_> = parsed
+                    .all_nse_equity
+                    .iter()
+                    .filter(|s| wanted.contains(&s.symbol))
+                    .cloned()
+                    .collect();
+                if !extra.is_empty() {
+                    cat.refresh_instruments(&extra, Utc::now().timestamp())?;
+                }
+            }
             let reference_symbol_id = cat
                 .resolve(
                     opts.get("--reference")
@@ -269,6 +284,8 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             config.priority_symbols = priority_symbols;
             config.reference_symbol_id = reference_symbol_id;
             config.concurrency = concurrency;
+            config.strict = opts.contains_key("--strict");
+            config.excluded_reasons = parsed.excluded_reasons;
             let db = db.clone();
             let root = root.clone();
             let (client, base) = client()?;

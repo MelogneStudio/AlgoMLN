@@ -939,6 +939,60 @@ fn bulk_orders_priority_symbols_first_then_security_id() {
 }
 
 #[test]
+fn bulk_collects_all_unresolved_symbols_and_respects_strict() {
+    let root = temp("bulk-unresolved");
+    let db = root.join("catalog.sqlite");
+    let mut cat = Catalog::open(&db).unwrap();
+    cat.refresh_instruments(&[scrip("10", "AAA")], 0).unwrap();
+    drop(cat);
+
+    let from = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+    let to = from + chrono::Days::new(1);
+
+    // Default (strict = false): warns and continues, returning resolved symbols.
+    let mut cfg = BulkConfig::new(from, to, vec![Tf::M1]);
+    cfg.priority_symbols = vec!["NOPE1".into(), "AAA".into(), "EXCL1".into()];
+    cfg.excluded_reasons
+        .insert("EXCL1".into(), "excluded by series filter: RR".into());
+    let bulk = BulkDownloader {
+        make_client: || {
+            Box::new(CountingHistory {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }) as Box<dyn HistoryApi>
+        },
+        catalog_path: db.clone(),
+        store_root: root.clone(),
+        config: cfg.clone(),
+        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let cat = Catalog::open(&db).unwrap();
+    let order = bulk.order(&cat).unwrap();
+    let symbols: Vec<_> = order.iter().map(|(_, s, _)| s.clone()).collect();
+    assert_eq!(symbols, vec!["AAA"]);
+
+    // Strict mode: fails with all unresolved symbols and exclusion reasons together.
+    cfg.strict = true;
+    let bulk_strict = BulkDownloader {
+        make_client: || {
+            Box::new(CountingHistory {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }) as Box<dyn HistoryApi>
+        },
+        catalog_path: db.clone(),
+        store_root: root.clone(),
+        config: cfg,
+        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let err = bulk_strict.order(&cat).unwrap_err().to_string();
+    assert!(err.contains("NOPE1"), "expected NOPE1 in {err}");
+    assert!(
+        err.contains("EXCL1 (excluded by series filter: RR)"),
+        "expected EXCL1 reason in {err}"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn bulk_stops_at_soft_cap_and_budget_survives_restart() {
     let root = temp("bulk-budget");
     let db = root.join("catalog.sqlite");

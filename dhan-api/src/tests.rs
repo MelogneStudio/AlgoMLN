@@ -398,6 +398,36 @@ fn real_detailed_scrip_master_integration() {
 }
 
 #[test]
+fn parse_scrip_master_includes_reits_invits_and_equity_series() {
+    let csv = "EXCH_ID,SECURITY_ID,UNDERLYING_SECURITY_ID,UNDERLYING_SYMBOL,INSTRUMENT,INSTRUMENT_TYPE,SERIES,LOT_SIZE,TICK_SIZE\n\
+        NSE,1,1,BAGMANE,EQUITY,REIT,RR,1,5\n\
+        NSE,2,2,EMBASSY,EQUITY,REIT,RR,1,5\n\
+        NSE,3,3,BIRET,EQUITY,REIT,RR,1,5\n\
+        NSE,4,4,INDIGRID,EQUITY,InvITU,IV,1,5\n\
+        NSE,5,5,BE_STOCK,EQUITY,ES,BE,1,5\n\
+        NSE,6,6,BZ_STOCK,EQUITY,ES,BZ,1,5\n\
+        NSE,7,7,SM_STOCK,EQUITY,ES,SM,1,5\n\
+        NSE,8,8,ST_STOCK,EQUITY,ES,ST,1,5\n\
+        NSE,9,9,SGBOND,EQUITY,DBT,SG,1,5\n";
+    let parsed = parse_scrip_master_detailed(csv.as_bytes()).unwrap();
+    let syms: Vec<&str> = parsed.universe.iter().map(|s| s.symbol.as_str()).collect();
+    assert_eq!(
+        syms,
+        vec![
+            "BAGMANE", "EMBASSY", "BIRET", "INDIGRID", "BE_STOCK", "BZ_STOCK", "SM_STOCK",
+            "ST_STOCK"
+        ]
+    );
+    assert!(!syms.contains(&"SGBOND"));
+    assert_eq!(
+        parsed.excluded_reasons.get("SGBOND").map(String::as_str),
+        Some("excluded by series filter: SG")
+    );
+    // Unfiltered NSE/EQUITY still includes SGBOND for explicit --symbols resolution.
+    assert!(parsed.all_nse_equity.iter().any(|s| s.symbol == "SGBOND"));
+}
+
+#[test]
 fn limiter_concurrent_wait_enforces_spacing_without_starvation() {
     let limiter = Limiter::provisional(); // cap: 4 -> 250ms spacing
     let start = std::time::Instant::now();

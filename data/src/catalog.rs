@@ -95,6 +95,10 @@ impl Catalog {
         let tx = self.conn.transaction()?;
         for x in rows {
             tx.execute(
+                "DELETE FROM instruments WHERE symbol=?1 AND security_id!=?2",
+                params![x.symbol, x.security_id],
+            )?;
+            tx.execute(
                 "INSERT INTO instruments(security_id,symbol,segment,lot_size,tick_size_paise,instrument,is_fno,refreshed_at) \
                  VALUES(?1,?2,'NSE_EQ',?3,?4,?5,?6,?7) \
                  ON CONFLICT(security_id) DO UPDATE SET \
