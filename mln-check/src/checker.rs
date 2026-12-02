@@ -1,15 +1,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use mln_lang::{
-    Arg, CmpOp, Def, Diagnostic, EventSpec, Expr, GuardSpec, Program, Severity, Span, StateReset,
-    Stmt,
+    Arg, CmpOp, Def, Diagnostic, EventSpec, Expr, GuardSpec, Program, ScoreStmt, Severity, Span,
+    StateReset, Stmt,
 };
-use mln_std::{tier1_registry, OpRegistry, OpSpec, ParamTy, ReturnTy};
+use mln_std::{std_registry, OpRegistry, OpSpec, ParamTy, ReturnTy};
 
 use crate::const_eval::{fold_and, fold_binary, fold_compare_pair, fold_not, fold_or, fold_unary};
 use crate::types::{
-    CheckConfig, CheckedEvent, CheckedExpr, CheckedGuard, CheckedProgram, CheckedStateReset,
-    CheckedStmt, Clock, ConstVal, DefInstance, OutputWarmup, Tf, Ty, WarmupReport,
+    CheckConfig, CheckedEvent, CheckedExpr, CheckedGuard, CheckedProgram, CheckedScoreStmt,
+    CheckedStateReset, CheckedStmt, Clock, ConstVal, DefInstance, OutputWarmup, Tf, Ty,
+    WarmupReport,
 };
 
 const BUILTIN_SERIES: &[&str] = &["open", "high", "low", "close", "volume"];
@@ -36,15 +37,15 @@ pub fn check(program: &Program, registry: &OpRegistry, config: &CheckConfig) -> 
     checker.finish()
 }
 
-/// Convenience wrapper using the default Tier 1 registry and a `1m` base clock.
+/// Convenience wrapper using the default standard registry (`TIER1` + `PHASE6`) and a `1m` base clock.
 pub fn check_default(program: &Program) -> CheckOutput {
-    let reg = tier1_registry();
+    let reg = std_registry();
     check(program, &reg, &CheckConfig::default())
 }
 
-/// Convenience wrapper using the default Tier 1 registry and a custom `base_clock`.
+/// Convenience wrapper using the default standard registry (`TIER1` + `PHASE6`) and a custom `base_clock`.
 pub fn check_with_base(program: &Program, base_clock: Tf) -> CheckOutput {
-    let reg = tier1_registry();
+    let reg = std_registry();
     check(program, &reg, &CheckConfig { base_clock })
 }
 
@@ -147,7 +148,7 @@ impl<'a> Checker<'a> {
                         .entry(st.name.name.clone())
                         .or_insert(st.name.span);
                 }
-                Stmt::On(_) | Stmt::While(_) => {}
+                Stmt::On(_) | Stmt::While(_) | Stmt::Score(_) | Stmt::Portfolio(_) => {}
                 Stmt::Def(d) => {
                     let assigned_earlier = self.declared_top.contains_key(&d.name.name);
                     self.declared_top
@@ -451,6 +452,187 @@ impl<'a> Checker<'a> {
                         span: while_blk.span,
                     });
                 }
+                Stmt::Score(score_blk) => {
+                    let weight = self.check_expr(&score_blk.weight, ambient, None);
+                    if !matches!(weight.ty, Ty::Num | Ty::Dec | Ty::Error) {
+                        self.emit_error(
+                            "E0300",
+                            format!("`score` weight must be numeric, found {}", weight.ty),
+                            weight.span,
+                        );
+                    }
+                    let saved_globals = self.globals.clone();
+                    let mut body = Vec::new();
+                    for stmt in &score_blk.body {
+                        match stmt {
+                            ScoreStmt::Assign { name, value, span } => {
+                                let expr = self.check_expr(value, ambient, None);
+                                self.globals.insert(
+                                    name.name.clone(),
+                                    Binding {
+                                        ty: expr.ty,
+                                        clock: expr.clock,
+                                        const_val: expr.const_val.clone(),
+                                        warmups: expr.warmups.clone(),
+                                        span: name.span,
+                                        used: false,
+                                    },
+                                );
+                                body.push(CheckedScoreStmt::Assign {
+                                    name: name.name.clone(),
+                                    expr,
+                                    span: *span,
+                                });
+                            }
+                            ScoreStmt::Points { value, cond, span } => {
+                                let expr = self.check_expr(value, ambient, None);
+                                if !matches!(expr.ty, Ty::Num | Ty::Dec | Ty::Error) {
+                                    self.emit_error(
+                                        "E0300",
+                                        format!("`points` must be numeric, found {}", expr.ty),
+                                        expr.span,
+                                    );
+                                }
+                                let checked_cond = cond.as_ref().map(|c| {
+                                    let cc = self.check_expr(c, ambient, None);
+                                    if cc.ty != Ty::Bool && cc.ty != Ty::Error {
+                                        self.emit_error(
+                                            "E0300",
+                                            format!(
+                                                "`points` condition must be Bool, found {}",
+                                                cc.ty
+                                            ),
+                                            cc.span,
+                                        );
+                                    }
+                                    cc
+                                });
+                                body.push(CheckedScoreStmt::Points {
+                                    value: expr,
+                                    cond: checked_cond,
+                                    span: *span,
+                                });
+                            }
+                            ScoreStmt::Note {
+                                message,
+                                cond,
+                                span,
+                            } => {
+                                let msg = self.check_expr(message, ambient, None);
+                                if msg.ty != Ty::Str && msg.ty != Ty::Error {
+                                    self.emit_error(
+                                        "E0300",
+                                        format!("`note` message must be Str, found {}", msg.ty),
+                                        msg.span,
+                                    );
+                                }
+                                let checked_cond = cond.as_ref().map(|c| {
+                                    let cc = self.check_expr(c, ambient, None);
+                                    if cc.ty != Ty::Bool && cc.ty != Ty::Error {
+                                        self.emit_error(
+                                            "E0300",
+                                            format!("`note` condition must be Bool, found {}", cc.ty),
+                                            cc.span,
+                                        );
+                                    }
+                                    cc
+                                });
+                                body.push(CheckedScoreStmt::Note {
+                                    message: msg,
+                                    cond: checked_cond,
+                                    span: *span,
+                                });
+                            }
+                            ScoreStmt::Warn {
+                                message,
+                                cond,
+                                span,
+                            } => {
+                                let msg = self.check_expr(message, ambient, None);
+                                if msg.ty != Ty::Str && msg.ty != Ty::Error {
+                                    self.emit_error(
+                                        "E0300",
+                                        format!("`warn` message must be Str, found {}", msg.ty),
+                                        msg.span,
+                                    );
+                                }
+                                let checked_cond = cond.as_ref().map(|c| {
+                                    let cc = self.check_expr(c, ambient, None);
+                                    if cc.ty != Ty::Bool && cc.ty != Ty::Error {
+                                        self.emit_error(
+                                            "E0300",
+                                            format!("`warn` condition must be Bool, found {}", cc.ty),
+                                            cc.span,
+                                        );
+                                    }
+                                    cc
+                                });
+                                body.push(CheckedScoreStmt::Warn {
+                                    message: msg,
+                                    cond: checked_cond,
+                                    span: *span,
+                                });
+                            }
+                            ScoreStmt::Error(span) => {
+                                body.push(CheckedScoreStmt::Error(*span));
+                            }
+                        }
+                    }
+                    // Restore outer globals while preserving `used` marks from inside the score block.
+                    let after_globals = std::mem::replace(&mut self.globals, saved_globals);
+                    for (k, b) in &mut self.globals {
+                        if after_globals.get(k).is_some_and(|ab| ab.used) {
+                            b.used = true;
+                        }
+                    }
+                    checked_stmts.push(CheckedStmt::Score {
+                        name: score_blk.name.name.clone(),
+                        weight,
+                        body,
+                        span: score_blk.span,
+                    });
+                }
+                Stmt::Portfolio(port_blk) => {
+                    let rank = port_blk.rank.as_ref().map(|r| {
+                        let cr = self.check_expr(r, ambient, None);
+                        if !matches!(cr.ty, Ty::Num | Ty::Dec | Ty::Error) {
+                            self.emit_error(
+                                "E0300",
+                                format!("`portfolio` rank must be numeric, found {}", cr.ty),
+                                cr.span,
+                            );
+                        }
+                        cr
+                    });
+                    let take = port_blk.take.as_ref().map(|t| {
+                        let ct = self.check_expr(t, ambient, None);
+                        if !matches!(ct.ty, Ty::Num | Ty::Dec | Ty::Error) {
+                            self.emit_error(
+                                "E0300",
+                                format!("`portfolio` take must be numeric, found {}", ct.ty),
+                                ct.span,
+                            );
+                        }
+                        ct
+                    });
+                    let max_exposure = port_blk.max_exposure.as_ref().map(|m| {
+                        let cm = self.check_expr(m, ambient, None);
+                        if !matches!(cm.ty, Ty::Num | Ty::Dec | Ty::Error) {
+                            self.emit_error(
+                                "E0300",
+                                format!("`portfolio` max_exposure must be numeric, found {}", cm.ty),
+                                cm.span,
+                            );
+                        }
+                        cm
+                    });
+                    checked_stmts.push(CheckedStmt::Portfolio {
+                        rank,
+                        take,
+                        max_exposure,
+                        span: port_blk.span,
+                    });
+                }
                 Stmt::Def(d) => {
                     if self.globals.contains_key(&d.name.name) {
                         self.emit_error(
@@ -553,15 +735,18 @@ impl<'a> Checker<'a> {
             self.emit_warning("W0201", format!("unused variable `{name}`"), span);
         }
 
-        self.check_outputs();
+        let has_score_blocks = checked_stmts
+            .iter()
+            .any(|s| matches!(s, CheckedStmt::Score { .. }));
+        self.check_outputs(has_score_blocks);
         self.checked_stmts = checked_stmts;
     }
 
-    fn check_outputs(&mut self) {
+    fn check_outputs(&mut self, has_score_blocks: bool) {
         let entry = self.globals.get("entry").cloned();
         let exit = self.globals.get("exit").cloned();
 
-        if !self.has_parse_error {
+        if !self.has_parse_error && !has_score_blocks {
             if entry.is_none() {
                 self.emit_error(
                     "E0220",
@@ -1819,7 +2004,13 @@ impl<'a> Checker<'a> {
                         );
                     }
                 }
-                Stmt::Def(_) | Stmt::State(_) | Stmt::On(_) | Stmt::While(_) | Stmt::Error(_) => {}
+                Stmt::Def(_)
+                | Stmt::State(_)
+                | Stmt::On(_)
+                | Stmt::While(_)
+                | Stmt::Score(_)
+                | Stmt::Portfolio(_)
+                | Stmt::Error(_) => {}
             }
         }
 
@@ -2015,6 +2206,25 @@ fn stmt_has_error(stmt: &Stmt) -> bool {
         Stmt::While(while_blk) => {
             matches!(&while_blk.guard, GuardSpec::Expr(e) if expr_has_error(e))
                 || while_blk.body.iter().any(stmt_has_error)
+        }
+        Stmt::Score(score_blk) => {
+            expr_has_error(&score_blk.weight)
+                || score_blk.body.iter().any(|s| match s {
+                    ScoreStmt::Assign { value, .. } => expr_has_error(value),
+                    ScoreStmt::Points { value, cond, .. } => {
+                        expr_has_error(value) || cond.as_ref().is_some_and(expr_has_error)
+                    }
+                    ScoreStmt::Note { message, cond, .. }
+                    | ScoreStmt::Warn { message, cond, .. } => {
+                        expr_has_error(message) || cond.as_ref().is_some_and(expr_has_error)
+                    }
+                    ScoreStmt::Error(_) => true,
+                })
+        }
+        Stmt::Portfolio(port_blk) => {
+            port_blk.rank.as_ref().is_some_and(expr_has_error)
+                || port_blk.take.as_ref().is_some_and(expr_has_error)
+                || port_blk.max_exposure.as_ref().is_some_and(expr_has_error)
         }
     }
 }

@@ -12,8 +12,8 @@ pub mod parser;
 pub mod span;
 
 pub use ast::{
-    Arg, BinOp, CmpOp, Def, EventSpec, Expr, GuardSpec, Ident, OnBlock, Param, Program, StateDecl,
-    StateReset, Stmt, Timeframe, UnOp, WhileBlock,
+    Arg, BinOp, CmpOp, Def, EventSpec, Expr, GuardSpec, Ident, OnBlock, Param, PortfolioBlock,
+    Program, ScoreBlock, ScoreStmt, StateDecl, StateReset, Stmt, Timeframe, UnOp, WhileBlock,
 };
 pub use diag::{line_col, render, Diagnostic, Severity};
 pub use dump::dump;

@@ -192,6 +192,44 @@ pub enum CheckedStmt {
         body: Vec<CheckedStmt>,
         span: Span,
     },
+    Score {
+        name: String,
+        weight: CheckedExpr,
+        body: Vec<CheckedScoreStmt>,
+        span: Span,
+    },
+    Portfolio {
+        rank: Option<CheckedExpr>,
+        take: Option<CheckedExpr>,
+        max_exposure: Option<CheckedExpr>,
+        span: Span,
+    },
+    Error(Span),
+}
+
+/// Checked statement inside a `score` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckedScoreStmt {
+    Assign {
+        name: String,
+        expr: CheckedExpr,
+        span: Span,
+    },
+    Points {
+        value: CheckedExpr,
+        cond: Option<CheckedExpr>,
+        span: Span,
+    },
+    Note {
+        message: CheckedExpr,
+        cond: Option<CheckedExpr>,
+        span: Span,
+    },
+    Warn {
+        message: CheckedExpr,
+        cond: Option<CheckedExpr>,
+        span: Span,
+    },
     Error(Span),
 }
 
