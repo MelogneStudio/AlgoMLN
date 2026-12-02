@@ -19,8 +19,8 @@ use crate::state::{
     RsiState, SessionCalendar, SinceState, SymbolState, TfTracker, TrState,
 };
 use mln_ir::{
-    IrClock, IrConst, IrExecStep, IrGraph, IrNode, IrOp, IrPortfolio, IrReset, IrScoreModule,
-    IrStateVar, IrTrigger, IrTy, NodeId, PositionField, SeriesField, SymbolField,
+    IrClock, IrConst, IrExecStep, IrGraph, IrNode, IrOp, IrPortfolio, IrReset, IrScoreClauseKind,
+    IrScoreModule, IrStateVar, IrTrigger, IrTy, NodeId, PositionField, SeriesField, SymbolField,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -353,6 +353,31 @@ impl Executor {
                 return Err(ExecError::InvalidNode(
                     "entry and exit must be valid Bool nodes".into(),
                 ))
+            }
+        }
+
+        for m in &ir.scores {
+            check_node_ty(&ir.nodes, m.weight, IrTy::Num, "score weight")?;
+            for clause in &m.clauses {
+                let expected_ty = match clause.kind {
+                    IrScoreClauseKind::Points => IrTy::Num,
+                    IrScoreClauseKind::Note | IrScoreClauseKind::Warn => IrTy::Str,
+                };
+                check_node_ty(&ir.nodes, clause.expr, expected_ty, "score clause expr")?;
+                if let Some(cid) = clause.cond {
+                    check_node_ty(&ir.nodes, cid, IrTy::Bool, "score clause cond")?;
+                }
+            }
+        }
+        if let Some(p) = &ir.portfolio {
+            if let Some(id) = p.rank {
+                check_node_ty(&ir.nodes, id, IrTy::Num, "portfolio rank")?;
+            }
+            if let Some(id) = p.take {
+                check_node_ty(&ir.nodes, id, IrTy::Num, "portfolio take")?;
+            }
+            if let Some(id) = p.max_exposure {
+                check_node_ty(&ir.nodes, id, IrTy::Num, "portfolio max_exposure")?;
             }
         }
 
@@ -1414,6 +1439,24 @@ fn is_numeric(ty: IrTy) -> bool {
 
 fn same_value_kind(a: IrTy, b: IrTy) -> bool {
     (is_numeric(a) && is_numeric(b)) || a == b
+}
+
+fn check_node_ty(
+    nodes: &[IrNode],
+    id: NodeId,
+    expected: IrTy,
+    label: &str,
+) -> Result<(), ExecError> {
+    let node = nodes
+        .get(id.0 as usize)
+        .ok_or_else(|| ExecError::InvalidNode(format!("{label} node {id} out of bounds")))?;
+    if !same_value_kind(node.ty, expected) {
+        return Err(ExecError::InvalidNode(format!(
+            "{label} node {id} has type {:?}, expected {:?}",
+            node.ty, expected
+        )));
+    }
+    Ok(())
 }
 
 fn typed_input(

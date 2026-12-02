@@ -456,3 +456,115 @@ portfolio:
     assert_eq!(dec.blocked_entries, vec!["CAND_NEW"]);
     assert!((dec.total_exposure_after - 1.0).abs() < 1e-12);
 }
+
+#[test]
+fn executor_rejects_invalid_score_and_portfolio_node_ids() {
+    use mln_exec::ExecError;
+    use mln_ir::{IrPortfolio, IrScoreClause, IrScoreClauseKind, IrScoreModule, NodeId};
+
+    let base_src = "entry = close > 0\nexit = false\n";
+    let base_ir = lower_default(&parse(base_src).program).unwrap();
+    let bad_id = NodeId(99_999);
+    // entry is Bool, close is Num — handy for type mismatch checks.
+    let bool_id = base_ir.entry;
+    let num_id = base_ir
+        .nodes
+        .iter()
+        .find(|n| n.ty == mln_ir::IrTy::Num)
+        .unwrap()
+        .id;
+
+    let mut bad_weight = base_ir.clone();
+    bad_weight.scores.push(IrScoreModule {
+        name: "m".into(),
+        weight: bad_id,
+        clauses: vec![],
+    });
+    assert!(matches!(
+        Executor::new(&bad_weight),
+        Err(ExecError::InvalidNode(_))
+    ));
+
+    let mut bad_weight_ty = base_ir.clone();
+    bad_weight_ty.scores.push(IrScoreModule {
+        name: "m".into(),
+        weight: bool_id,
+        clauses: vec![],
+    });
+    assert!(matches!(
+        Executor::new(&bad_weight_ty),
+        Err(ExecError::InvalidNode(_))
+    ));
+
+    let mut bad_clause_expr = base_ir.clone();
+    bad_clause_expr.scores.push(IrScoreModule {
+        name: "m".into(),
+        weight: num_id,
+        clauses: vec![IrScoreClause {
+            kind: IrScoreClauseKind::Points,
+            expr: bad_id,
+            cond: None,
+        }],
+    });
+    assert!(matches!(
+        Executor::new(&bad_clause_expr),
+        Err(ExecError::InvalidNode(_))
+    ));
+
+    let mut bad_note_ty = base_ir.clone();
+    bad_note_ty.scores.push(IrScoreModule {
+        name: "m".into(),
+        weight: num_id,
+        clauses: vec![IrScoreClause {
+            kind: IrScoreClauseKind::Note,
+            expr: num_id,
+            cond: None,
+        }],
+    });
+    assert!(matches!(
+        Executor::new(&bad_note_ty),
+        Err(ExecError::InvalidNode(_))
+    ));
+
+    let mut bad_clause_cond = base_ir.clone();
+    bad_clause_cond.scores.push(IrScoreModule {
+        name: "m".into(),
+        weight: num_id,
+        clauses: vec![IrScoreClause {
+            kind: IrScoreClauseKind::Points,
+            expr: num_id,
+            cond: Some(bad_id),
+        }],
+    });
+    assert!(matches!(
+        Executor::new(&bad_clause_cond),
+        Err(ExecError::InvalidNode(_))
+    ));
+
+    for bad_port in [
+        IrPortfolio {
+            rank: Some(bad_id),
+            take: None,
+            max_exposure: None,
+        },
+        IrPortfolio {
+            rank: Some(bool_id),
+            take: None,
+            max_exposure: None,
+        },
+        IrPortfolio {
+            rank: None,
+            take: Some(bad_id),
+            max_exposure: None,
+        },
+        IrPortfolio {
+            rank: None,
+            take: None,
+            max_exposure: Some(bad_id),
+        },
+    ] {
+        let mut ir = base_ir.clone();
+        ir.portfolio = Some(bad_port);
+        assert!(matches!(Executor::new(&ir), Err(ExecError::InvalidNode(_))));
+    }
+}
