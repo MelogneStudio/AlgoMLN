@@ -827,13 +827,16 @@ impl Parser {
                 Ident { name: n, span }
             }
             _ => {
-                let s = self.peek().span;
-                self.emit_stmt_error(Diagnostic::error(
-                    "E0102",
-                    "expected score module name after `score`",
-                    s,
-                ));
+                let s = self.current_span();
+                if !self.saw_err_token_in_stmt {
+                    self.emit_stmt_error(Diagnostic::error(
+                        "E0102",
+                        "expected score module name after `score`",
+                        s,
+                    ));
+                }
                 self.recover_to_stmt_end();
+                self.skip_indented_block();
                 return Stmt::Error(kw_span.join(s));
             }
         };
@@ -842,13 +845,16 @@ impl Parser {
                 self.bump();
             }
             _ => {
-                let s = self.peek().span;
-                self.emit_stmt_error(Diagnostic::error(
-                    "E0102",
-                    "expected `weight` after score module name",
-                    s,
-                ));
+                let s = self.current_span();
+                if !self.saw_err_token_in_stmt {
+                    self.emit_stmt_error(Diagnostic::error(
+                        "E0102",
+                        "expected `weight` after score module name",
+                        s,
+                    ));
+                }
                 self.recover_to_stmt_end();
+                self.skip_indented_block();
                 return Stmt::Error(kw_span.join(s));
             }
         }
@@ -856,24 +862,27 @@ impl Parser {
         let Some(colon_span) = self.expect_block_header_colon(kw_span, "`score`") else {
             return Stmt::Error(kw_span);
         };
-        if !matches!(self.peek_kind(), TokenKind::Ind) {
-            self.emit_stmt_error(Diagnostic::error(
-                "E0104",
-                "expected an indented block after `score` header",
-                colon_span,
-            ));
-            return Stmt::Error(kw_span.join(colon_span));
-        }
         self.bump(); // `IND`
         let mut body = Vec::new();
         let mut end_span = colon_span;
         loop {
             self.stmt_has_error = false;
             self.saw_err_token_in_stmt = false;
+            if matches!(
+                self.tokens.get(self.pos).map(|t| &t.kind),
+                Some(TokenKind::Err)
+            ) {
+                let span = self.tokens[self.pos].span;
+                end_span = end_span.join(span);
+                self.recover_to_stmt_end();
+                self.skip_indented_block();
+                body.push(ScoreStmt::Error(span));
+                continue;
+            }
             self.skip_err_tokens();
             match self.peek_kind().clone() {
                 TokenKind::Ded => {
-                    end_span = self.bump().span;
+                    self.bump();
                     break;
                 }
                 TokenKind::Eof => break,
@@ -883,17 +892,17 @@ impl Parser {
                 TokenKind::Ident(k) if k == "points" || k == "note" || k == "warn" => {
                     let stmt_start = self.bump().span;
                     let expr = self.parse_or();
-                    let cond = if matches!(self.peek_kind(), TokenKind::Kw(Kw::If)) {
+                    let cond = if !self.stmt_has_error
+                        && matches!(self.peek_kind(), TokenKind::Kw(Kw::If))
+                    {
                         self.bump();
                         Some(self.parse_expr())
                     } else {
                         None
                     };
                     let sp = stmt_start.join(cond.as_ref().map_or(expr.span(), |c| c.span()));
-                    end_span = sp;
-                    if matches!(self.peek_kind(), TokenKind::Nl) {
-                        self.bump();
-                    }
+                    end_span = end_span.join(sp);
+                    self.consume_stmt_end();
                     body.push(match k.as_str() {
                         "points" => ScoreStmt::Points {
                             value: expr,
@@ -917,10 +926,8 @@ impl Parser {
                     self.bump(); // `=`
                     let value = self.parse_expr();
                     let sp = var_span.join(value.span());
-                    end_span = sp;
-                    if matches!(self.peek_kind(), TokenKind::Nl) {
-                        self.bump();
-                    }
+                    end_span = end_span.join(sp);
+                    self.consume_stmt_end();
                     body.push(ScoreStmt::Assign {
                         name: Ident {
                             name: var,
@@ -931,13 +938,17 @@ impl Parser {
                     });
                 }
                 _ => {
-                    let stmt_start = self.peek().span;
-                    self.emit_stmt_error(Diagnostic::error(
-                        "E0102",
-                        "expected `points`, `note`, `warn`, or assignment inside `score` block",
-                        stmt_start,
-                    ));
+                    let stmt_start = self.current_span();
+                    end_span = end_span.join(stmt_start);
+                    if !self.saw_err_token_in_stmt {
+                        self.emit_stmt_error(Diagnostic::error(
+                            "E0102",
+                            "expected `points`, `note`, `warn`, or assignment inside `score` block",
+                            stmt_start,
+                        ));
+                    }
                     self.recover_to_stmt_end();
+                    self.skip_indented_block();
                     body.push(ScoreStmt::Error(stmt_start));
                 }
             }
@@ -955,14 +966,6 @@ impl Parser {
         let Some(colon_span) = self.expect_block_header_colon(kw_span, "`portfolio`") else {
             return Stmt::Error(kw_span);
         };
-        if !matches!(self.peek_kind(), TokenKind::Ind) {
-            self.emit_stmt_error(Diagnostic::error(
-                "E0104",
-                "expected an indented block after `portfolio:`",
-                colon_span,
-            ));
-            return Stmt::Error(kw_span.join(colon_span));
-        }
         self.bump(); // `IND`
         let mut rank = None;
         let mut take = None;
@@ -971,10 +974,20 @@ impl Parser {
         loop {
             self.stmt_has_error = false;
             self.saw_err_token_in_stmt = false;
+            if matches!(
+                self.tokens.get(self.pos).map(|t| &t.kind),
+                Some(TokenKind::Err)
+            ) {
+                let span = self.tokens[self.pos].span;
+                end_span = end_span.join(span);
+                self.recover_to_stmt_end();
+                self.skip_indented_block();
+                continue;
+            }
             self.skip_err_tokens();
             match self.peek_kind().clone() {
                 TokenKind::Ded => {
-                    end_span = self.bump().span;
+                    self.bump();
                     break;
                 }
                 TokenKind::Eof => break,
@@ -982,26 +995,58 @@ impl Parser {
                     self.bump();
                 }
                 TokenKind::Ident(k) if k == "rank" || k == "take" || k == "max_exposure" => {
-                    let stmt_start = self.bump().span;
+                    let stmt_tok = self.bump();
                     let expr = self.parse_expr();
-                    end_span = stmt_start.join(expr.span());
-                    if matches!(self.peek_kind(), TokenKind::Nl) {
-                        self.bump();
-                    }
+                    end_span = end_span.join(stmt_tok.span).join(expr.span());
+                    self.consume_stmt_end();
                     match k.as_str() {
-                        "rank" => rank = Some(expr),
-                        "take" => take = Some(expr),
-                        _ => max_exposure = Some(expr),
+                        "rank" => {
+                            if rank.is_some() {
+                                self.emit_stmt_error(Diagnostic::error(
+                                    "E0100",
+                                    "duplicate `rank` clause in `portfolio` block",
+                                    stmt_tok.span,
+                                ));
+                            } else {
+                                rank = Some(expr);
+                            }
+                        }
+                        "take" => {
+                            if take.is_some() {
+                                self.emit_stmt_error(Diagnostic::error(
+                                    "E0100",
+                                    "duplicate `take` clause in `portfolio` block",
+                                    stmt_tok.span,
+                                ));
+                            } else {
+                                take = Some(expr);
+                            }
+                        }
+                        _ => {
+                            if max_exposure.is_some() {
+                                self.emit_stmt_error(Diagnostic::error(
+                                    "E0100",
+                                    "duplicate `max_exposure` clause in `portfolio` block",
+                                    stmt_tok.span,
+                                ));
+                            } else {
+                                max_exposure = Some(expr);
+                            }
+                        }
                     }
                 }
                 _ => {
-                    let stmt_start = self.peek().span;
-                    self.emit_stmt_error(Diagnostic::error(
-                        "E0102",
-                        "expected `rank`, `take`, or `max_exposure` inside `portfolio` block",
-                        stmt_start,
-                    ));
+                    let stmt_start = self.current_span();
+                    end_span = end_span.join(stmt_start);
+                    if !self.saw_err_token_in_stmt {
+                        self.emit_stmt_error(Diagnostic::error(
+                            "E0102",
+                            "expected `rank`, `take`, or `max_exposure` inside `portfolio` block",
+                            stmt_start,
+                        ));
+                    }
                     self.recover_to_stmt_end();
+                    self.skip_indented_block();
                 }
             }
         }
@@ -2230,5 +2275,64 @@ while close > open:
         let on_out = parse("on enter:\n    % foo\n    peak = close");
         let codes_on: Vec<&str> = on_out.diags.iter().map(|d| d.code).collect();
         assert_eq!(codes_on, vec!["E0001"], "got {:?}", on_out.diags);
+    }
+
+    #[test]
+    fn p63_score_and_portfolio_block_recovery() {
+        // Trailing tokens and semicolons inside score and portfolio blocks.
+        assert_parse_err("score s weight 1:\n    points 10 foo = 1\n", "E0100");
+        assert_parse_err("score s weight 1:\n    points 10; warn \"x\"\n", "E0130");
+        assert_parse_err("portfolio:\n    rank close extra\n", "E0100");
+        assert_parse_err("portfolio:\n    take 5; rank close\n", "E0130");
+
+        // Header errors skip the indented body cleanly without E0155.
+        let hdr_err = parse("score 123 weight 1:\n    points 10\nx = 1\n");
+        let hdr_codes: Vec<&str> = hdr_err.diags.iter().map(|d| d.code).collect();
+        assert_eq!(hdr_codes, vec!["E0102"], "got {:?}", hdr_err.diags);
+        assert_eq!(dump(&hdr_err.program), "(error)\n(assign x 1)");
+
+        let hdr_err2 = parse("score vcp 1:\n    points 10\ny = 2\n");
+        let hdr_codes2: Vec<&str> = hdr_err2.diags.iter().map(|d| d.code).collect();
+        assert_eq!(hdr_codes2, vec!["E0102"], "got {:?}", hdr_err2.diags);
+        assert_eq!(dump(&hdr_err2.program), "(error)\n(assign y 2)");
+
+        // Leading ERR token in score/portfolio blocks produces only E0001.
+        let score_err = parse("score vcp weight 1:\n    % foo\n    points 10\n");
+        let score_codes: Vec<&str> = score_err.diags.iter().map(|d| d.code).collect();
+        assert_eq!(score_codes, vec!["E0001"], "got {:?}", score_err.diags);
+
+        let port_err = parse("portfolio:\n    % foo\n    take 5\n");
+        let port_codes: Vec<&str> = port_err.diags.iter().map(|d| d.code).collect();
+        assert_eq!(port_codes, vec!["E0001"], "got {:?}", port_err.diags);
+
+        // ScoreStmt::Error updates outer ScoreBlock span so every child span is contained.
+        let bad_body = parse("score vcp weight 1:\n    points 10\n    bad_kw\n");
+        assert_parse_err("score vcp weight 1:\n    points 10\n    bad_kw\n", "E0102");
+        if let Stmt::Score(sb) = &bad_body.program.stmts[0] {
+            for item in &sb.body {
+                let item_span = match item {
+                    ScoreStmt::Assign { span, .. }
+                    | ScoreStmt::Points { span, .. }
+                    | ScoreStmt::Note { span, .. }
+                    | ScoreStmt::Warn { span, .. }
+                    | ScoreStmt::Error(span) => *span,
+                };
+                assert!(
+                    item_span.start >= sb.span.start && item_span.end <= sb.span.end,
+                    "item span {item_span:?} outside score span {:?}",
+                    sb.span
+                );
+            }
+        } else {
+            panic!("expected Stmt::Score");
+        }
+
+        // Duplicate portfolio clauses emit E0100.
+        assert_parse_err("portfolio:\n    rank close\n    rank open\n", "E0100");
+        assert_parse_err("portfolio:\n    take 5\n    take 3\n", "E0100");
+        assert_parse_err(
+            "portfolio:\n    max_exposure 0.5\n    max_exposure 0.8\n",
+            "E0100",
+        );
     }
 }

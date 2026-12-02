@@ -114,7 +114,67 @@ fn check_stmt_spans(stmt: &Stmt, src: &str) {
                 check_stmt_spans(s, src);
             }
         }
-        Stmt::Score(_) | Stmt::Portfolio(_) | Stmt::Error(_) => {}
+        Stmt::Score(sc) => {
+            assert!(sc.name.span.start >= span.start && sc.name.span.end <= span.end);
+            check_expr_spans(&sc.weight, span, src);
+            for item in &sc.body {
+                match item {
+                    mln_lang::ScoreStmt::Assign {
+                        name,
+                        value,
+                        span: item_span,
+                    } => {
+                        assert!(item_span.start >= span.start && item_span.end <= span.end);
+                        assert!(
+                            name.span.start >= item_span.start && name.span.end <= item_span.end
+                        );
+                        check_expr_spans(value, *item_span, src);
+                    }
+                    mln_lang::ScoreStmt::Points {
+                        value,
+                        cond,
+                        span: item_span,
+                    } => {
+                        assert!(item_span.start >= span.start && item_span.end <= span.end);
+                        check_expr_spans(value, *item_span, src);
+                        if let Some(c) = cond {
+                            check_expr_spans(c, *item_span, src);
+                        }
+                    }
+                    mln_lang::ScoreStmt::Note {
+                        message,
+                        cond,
+                        span: item_span,
+                    }
+                    | mln_lang::ScoreStmt::Warn {
+                        message,
+                        cond,
+                        span: item_span,
+                    } => {
+                        assert!(item_span.start >= span.start && item_span.end <= span.end);
+                        check_expr_spans(message, *item_span, src);
+                        if let Some(c) = cond {
+                            check_expr_spans(c, *item_span, src);
+                        }
+                    }
+                    mln_lang::ScoreStmt::Error(item_span) => {
+                        assert!(item_span.start >= span.start && item_span.end <= span.end);
+                    }
+                }
+            }
+        }
+        Stmt::Portfolio(p) => {
+            if let Some(r) = &p.rank {
+                check_expr_spans(r, span, src);
+            }
+            if let Some(t) = &p.take {
+                check_expr_spans(t, span, src);
+            }
+            if let Some(m) = &p.max_exposure {
+                check_expr_spans(m, span, src);
+            }
+        }
+        Stmt::Error(_) => {}
     }
 }
 
