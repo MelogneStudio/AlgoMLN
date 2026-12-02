@@ -251,6 +251,38 @@ pub struct IrStateBlock {
     pub updates: Vec<(StateId, NodeId)>,
 }
 
+/// Clause kind inside a lowered [`IrScoreModule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IrScoreClauseKind {
+    Points,
+    Note,
+    Warn,
+}
+
+/// Single `points`, `note`, or `warn` clause inside an [`IrScoreModule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrScoreClause {
+    pub kind: IrScoreClauseKind,
+    pub expr: NodeId,
+    pub cond: Option<NodeId>,
+}
+
+/// Lowered `score NAME weight W:` module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrScoreModule {
+    pub name: String,
+    pub weight: NodeId,
+    pub clauses: Vec<IrScoreClause>,
+}
+
+/// Lowered `portfolio:` block.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IrPortfolio {
+    pub rank: Option<NodeId>,
+    pub take: Option<NodeId>,
+    pub max_exposure: Option<NodeId>,
+}
+
 /// Top-level execution schedule step inside an [`IrGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IrExecStep {
@@ -289,6 +321,8 @@ pub struct IrGraph {
     pub states: Vec<IrStateVar>,
     pub state_blocks: Vec<IrStateBlock>,
     pub schedule: Vec<IrExecStep>,
+    pub scores: Vec<IrScoreModule>,
+    pub portfolio: Option<IrPortfolio>,
     pub entry: NodeId,
     pub exit: NodeId,
     /// Named top-level bindings (excluding `def`s) in source order for inspection/testing.
@@ -306,6 +340,8 @@ impl IrGraph {
             states: Vec::new(),
             state_blocks: Vec::new(),
             schedule: Vec::new(),
+            scores: Vec::new(),
+            portfolio: None,
             entry: NodeId(0),
             exit: NodeId(0),
             bindings: Vec::new(),

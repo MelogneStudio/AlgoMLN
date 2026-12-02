@@ -6,14 +6,15 @@ use mln_check::const_eval::{
 };
 use mln_check::{check, CheckConfig, CheckedProgram, ConstVal, Tf};
 use mln_lang::{
-    Arg, CmpOp, Def, Diagnostic, EventSpec, Expr, GuardSpec, Program, StateReset, Stmt,
+    Arg, CmpOp, Def, Diagnostic, EventSpec, Expr, GuardSpec, Program, ScoreStmt, StateReset, Stmt,
 };
-use mln_std::{tier1_registry, OpRegistry, OpSpec, ParamTy};
+use mln_std::{std_registry, OpRegistry, OpSpec, ParamTy};
 use rust_decimal::Decimal;
 
 use crate::ir::{
-    IrClock, IrConst, IrExecStep, IrGraph, IrOp, IrReset, IrStateBlock, IrStateVar, IrTrigger,
-    IrTy, NodeId, PositionField, SeriesField, StateId, SymbolField,
+    IrClock, IrConst, IrExecStep, IrGraph, IrOp, IrPortfolio, IrReset, IrScoreClause,
+    IrScoreClauseKind, IrScoreModule, IrStateBlock, IrStateVar, IrTrigger, IrTy, NodeId,
+    PositionField, SeriesField, StateId, SymbolField,
 };
 
 /// Error returned if IR lowering is given an invalid program.
@@ -42,9 +43,9 @@ impl fmt::Display for IrError {
 
 impl std::error::Error for IrError {}
 
-/// Convenience helper: checks `program` with the Tier 1 registry and `1m` base clock, then lowers to [`IrGraph`].
+/// Convenience helper: checks `program` with the standard registry and `1m` base clock, then lowers to [`IrGraph`].
 pub fn lower_default(program: &Program) -> Result<IrGraph, IrError> {
-    let reg = tier1_registry();
+    let reg = std_registry();
     let checked = check(program, &reg, &CheckConfig::default());
     if !checked.is_ok() {
         return Err(IrError::CheckFailed(checked.diags));
@@ -60,8 +61,29 @@ pub fn lower(
 ) -> Result<IrGraph, IrError> {
     let mut lowerer = Lowerer::new(checked.base_clock, registry);
     lowerer.lower_program(program)?;
-    let entry = lowerer.resolve_output_node("entry")?;
-    let exit = lowerer.resolve_output_node("exit")?;
+    let has_scores = !lowerer.graph.scores.is_empty();
+    let entry = match lowerer.resolve_output_node("entry") {
+        Ok(id) => id,
+        Err(_) if has_scores => lowerer.intern_node(
+            IrOp::Const(IrConst::Bool(false)),
+            Vec::new(),
+            Vec::new(),
+            IrClock::Constant,
+            IrTy::Bool,
+        ),
+        Err(e) => return Err(e),
+    };
+    let exit = match lowerer.resolve_output_node("exit") {
+        Ok(id) => id,
+        Err(_) if has_scores => lowerer.intern_node(
+            IrOp::Const(IrConst::Bool(false)),
+            Vec::new(),
+            Vec::new(),
+            IrClock::Constant,
+            IrTy::Bool,
+        ),
+        Err(e) => return Err(e),
+    };
     lowerer.graph.entry = entry;
     lowerer.graph.exit = exit;
     Ok(lowerer.graph)
@@ -213,6 +235,90 @@ impl<'a> Lowerer<'a> {
                         }
                     };
                     self.lower_state_block(trigger, &while_blk.body)?;
+                }
+                Stmt::Score(score_blk) => {
+                    let weight = self.lower_expr(&score_blk.weight, self.base_clock)?;
+                    let saved_globals = self.globals.clone();
+                    let mut clauses = Vec::new();
+                    let res = (|| -> Result<(), IrError> {
+                        for stmt in &score_blk.body {
+                            match stmt {
+                                ScoreStmt::Assign { name, value, .. } => {
+                                    let val = self.lower_expr(value, self.base_clock)?;
+                                    self.globals.insert(name.name.clone(), val);
+                                }
+                                ScoreStmt::Points { value, cond, .. } => {
+                                    let val = self.lower_expr(value, self.base_clock)?;
+                                    let cond_id = cond
+                                        .as_ref()
+                                        .map(|c| self.lower_expr(c, self.base_clock).map(|v| v.node))
+                                        .transpose()?;
+                                    clauses.push(IrScoreClause {
+                                        kind: IrScoreClauseKind::Points,
+                                        expr: val.node,
+                                        cond: cond_id,
+                                    });
+                                }
+                                ScoreStmt::Note { message, cond, .. } => {
+                                    let msg = self.lower_expr(message, self.base_clock)?;
+                                    let cond_id = cond
+                                        .as_ref()
+                                        .map(|c| self.lower_expr(c, self.base_clock).map(|v| v.node))
+                                        .transpose()?;
+                                    clauses.push(IrScoreClause {
+                                        kind: IrScoreClauseKind::Note,
+                                        expr: msg.node,
+                                        cond: cond_id,
+                                    });
+                                }
+                                ScoreStmt::Warn { message, cond, .. } => {
+                                    let msg = self.lower_expr(message, self.base_clock)?;
+                                    let cond_id = cond
+                                        .as_ref()
+                                        .map(|c| self.lower_expr(c, self.base_clock).map(|v| v.node))
+                                        .transpose()?;
+                                    clauses.push(IrScoreClause {
+                                        kind: IrScoreClauseKind::Warn,
+                                        expr: msg.node,
+                                        cond: cond_id,
+                                    });
+                                }
+                                ScoreStmt::Error(_) => {
+                                    return Err(IrError::Unsupported("parse error node"));
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    self.globals = saved_globals;
+                    res?;
+                    self.graph.scores.push(IrScoreModule {
+                        name: score_blk.name.name.clone(),
+                        weight: weight.node,
+                        clauses,
+                    });
+                }
+                Stmt::Portfolio(port_blk) => {
+                    let rank = port_blk
+                        .rank
+                        .as_ref()
+                        .map(|r| self.lower_expr(r, self.base_clock).map(|v| v.node))
+                        .transpose()?;
+                    let take = port_blk
+                        .take
+                        .as_ref()
+                        .map(|t| self.lower_expr(t, self.base_clock).map(|v| v.node))
+                        .transpose()?;
+                    let max_exposure = port_blk
+                        .max_exposure
+                        .as_ref()
+                        .map(|m| self.lower_expr(m, self.base_clock).map(|v| v.node))
+                        .transpose()?;
+                    self.graph.portfolio = Some(IrPortfolio {
+                        rank,
+                        take,
+                        max_exposure,
+                    });
                 }
                 Stmt::Error(_) => return Err(IrError::Unsupported("parse error node")),
             }

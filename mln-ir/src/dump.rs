@@ -2,7 +2,9 @@ use std::fmt::Write;
 
 use mln_lang::{BinOp, UnOp};
 
-use crate::ir::{IrClock, IrConst, IrGraph, IrNode, IrOp, IrReset, IrTrigger};
+use crate::ir::{
+    IrClock, IrConst, IrGraph, IrNode, IrOp, IrReset, IrScoreClauseKind, IrTrigger,
+};
 
 /// Formats an [`IrGraph`] into its canonical deterministic text dump.
 pub fn dump_ir(graph: &IrGraph) -> String {
@@ -45,6 +47,37 @@ pub fn dump_ir(graph: &IrGraph) -> String {
                 out.push_str(", ");
             }
             let _ = write!(out, "{sid} = {val_id}");
+        }
+        out.push('\n');
+    }
+    for sc in &graph.scores {
+        let _ = write!(out, "score {} weight {}: ", sc.name, sc.weight);
+        for (i, c) in sc.clauses.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let kind = match c.kind {
+                IrScoreClauseKind::Points => "points",
+                IrScoreClauseKind::Note => "note",
+                IrScoreClauseKind::Warn => "warn",
+            };
+            let _ = write!(out, "{kind} {}", c.expr);
+            if let Some(cond) = c.cond {
+                let _ = write!(out, " if {cond}");
+            }
+        }
+        out.push('\n');
+    }
+    if let Some(p) = &graph.portfolio {
+        out.push_str("portfolio:");
+        if let Some(r) = p.rank {
+            let _ = write!(out, " rank={r}");
+        }
+        if let Some(t) = p.take {
+            let _ = write!(out, " take={t}");
+        }
+        if let Some(m) = p.max_exposure {
+            let _ = write!(out, " max_exposure={m}");
         }
         out.push('\n');
     }

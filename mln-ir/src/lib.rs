@@ -8,7 +8,8 @@ pub mod lower;
 
 pub use dump::dump_ir;
 pub use ir::{
-    IrClock, IrConst, IrExecStep, IrGraph, IrNode, IrOp, IrReset, IrStateBlock, IrStateVar,
-    IrTrigger, IrTy, NodeId, PositionField, SeriesField, StateId, SymbolField,
+    IrClock, IrConst, IrExecStep, IrGraph, IrNode, IrOp, IrPortfolio, IrReset, IrScoreClause,
+    IrScoreClauseKind, IrScoreModule, IrStateBlock, IrStateVar, IrTrigger, IrTy, NodeId,
+    PositionField, SeriesField, StateId, SymbolField,
 };
 pub use lower::{lower, lower_default, IrError};
