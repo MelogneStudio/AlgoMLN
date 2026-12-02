@@ -10,4 +10,4 @@ pub use eval::TriBool;
 pub use spec::{
     CostClass, NanRule, OpRegistry, OpSpec, ParamDefault, ParamSpec, ParamTy, ReturnTy, WarmupRule,
 };
-pub use tier1::{tier1_registry, TIER1_OPS};
+pub use tier1::{std_registry, tier1_registry, PHASE6_OPS, TIER1_OPS};

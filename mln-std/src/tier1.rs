@@ -228,6 +228,67 @@ const P_SINCE: &[ParamSpec] = &[ParamSpec {
     default: None,
 }];
 
+const P_ZIGZAG: &[ParamSpec] = &[
+    ParamSpec {
+        name: "x",
+        ty: ParamTy::Num,
+        default: None,
+    },
+    ParamSpec {
+        name: "pct",
+        ty: ParamTy::ConstDec,
+        default: None,
+    },
+];
+
+const P_NR: &[ParamSpec] = &[
+    ParamSpec {
+        name: "high",
+        ty: ParamTy::Num,
+        default: None,
+    },
+    ParamSpec {
+        name: "low",
+        ty: ParamTy::Num,
+        default: None,
+    },
+    ParamSpec {
+        name: "n",
+        ty: ParamTy::ConstPosInt,
+        default: None,
+    },
+];
+
+const P_BASE_DETECT: &[ParamSpec] = &[
+    ParamSpec {
+        name: "high",
+        ty: ParamTy::Num,
+        default: None,
+    },
+    ParamSpec {
+        name: "low",
+        ty: ParamTy::Num,
+        default: None,
+    },
+    ParamSpec {
+        name: "close",
+        ty: ParamTy::Num,
+        default: None,
+    },
+    ParamSpec {
+        name: "min_bars",
+        ty: ParamTy::ConstPosInt,
+        default: None,
+    },
+    ParamSpec {
+        name: "max_depth_pct",
+        ty: ParamTy::ConstDec,
+        default: None,
+    },
+];
+
+const P_EMPTY: &[ParamSpec] = &[];
+
 macro_rules! op {
     ($name:expr, $params:expr, $ret:expr, $warmup:expr, $state:expr, $cost:expr, $nan:expr, $ex:expr, $fix:expr) => {
         OpSpec {
@@ -637,9 +698,76 @@ pub const TIER1_OPS: &[OpSpec] = &[
     ),
 ];
 
+/// Phase 6 scoring and VCP operators (`zigzag`, `nr`, `base_detect`, `last`, `weighted_score`).
+pub const PHASE6_OPS: &[OpSpec] = &[
+    op!(
+        "zigzag",
+        P_ZIGZAG,
+        ReturnTy::Num,
+        WarmupRule::Fixed(0),
+        16,
+        CostClass::Constant,
+        NanRule::Stateful,
+        "zigzag(close, 5.0)",
+        ""
+    ),
+    op!(
+        "nr",
+        P_NR,
+        ReturnTy::Bool,
+        WarmupRule::ParamMinusOne(2),
+        16,
+        CostClass::Linear,
+        NanRule::Propagate,
+        "nr(high, low, 7)",
+        ""
+    ),
+    op!(
+        "base_detect",
+        P_BASE_DETECT,
+        ReturnTy::Bool,
+        WarmupRule::ParamMinusOne(3),
+        24,
+        CostClass::Linear,
+        NanRule::Propagate,
+        "base_detect(high, low, close, 15, 25.0)",
+        ""
+    ),
+    op!(
+        "last",
+        P_XN,
+        ReturnTy::Num,
+        WarmupRule::Fixed(0),
+        16,
+        CostClass::Linear,
+        NanRule::Stateful,
+        "last(zigzag(close, 5.0), 50)",
+        ""
+    ),
+    op!(
+        "weighted_score",
+        P_EMPTY,
+        ReturnTy::Num,
+        WarmupRule::Fixed(0),
+        8,
+        CostClass::Constant,
+        NanRule::Stateful,
+        "weighted_score()",
+        ""
+    ),
+];
+
 /// Returns the default Tier 1 operator registry.
 pub fn tier1_registry() -> OpRegistry {
     OpRegistry::from_specs(TIER1_OPS)
+}
+
+/// Returns the full standard operator registry (Tier 1 + Phase 6 VCP/scoring ops).
+pub fn std_registry() -> OpRegistry {
+    let mut specs = Vec::with_capacity(TIER1_OPS.len() + PHASE6_OPS.len());
+    specs.extend_from_slice(TIER1_OPS);
+    specs.extend_from_slice(PHASE6_OPS);
+    OpRegistry::from_specs(&specs)
 }
 
 #[cfg(test)]

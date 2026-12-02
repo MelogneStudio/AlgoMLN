@@ -614,6 +614,169 @@ pub fn op_since(cond: &[TriBool]) -> Vec<f64> {
     out
 }
 
+/// Causal zigzag returning confirmed pivot prices only on their confirmation bar
+/// (never repaints). Non-confirmation bars output `f64::NAN`.
+pub fn op_zigzag(x: &[f64], pct: f64) -> Vec<f64> {
+    let mut out = vec![f64::NAN; x.len()];
+    if !pct.is_finite() || pct <= 0.0 {
+        return out;
+    }
+    let thr = pct / 100.0;
+    let mut initialized = false;
+    let mut pivot = 0.0_f64;
+    let mut extreme = 0.0_f64;
+    let mut dir: i8 = 0; // 0 = undecided, 1 = uptrend, -1 = downtrend
+
+    for (t, &v) in x.iter().enumerate() {
+        if !v.is_finite() {
+            continue;
+        }
+        if !initialized {
+            initialized = true;
+            pivot = v;
+            extreme = v;
+            continue;
+        }
+        match dir {
+            0 => {
+                if v >= pivot * (1.0 + thr) {
+                    out[t] = pivot;
+                    dir = 1;
+                    extreme = v;
+                } else if v <= pivot * (1.0 - thr) {
+                    out[t] = pivot;
+                    dir = -1;
+                    extreme = v;
+                }
+            }
+            1 => {
+                if v > extreme {
+                    extreme = v;
+                } else if v <= extreme * (1.0 - thr) {
+                    out[t] = extreme;
+                    pivot = extreme;
+                    dir = -1;
+                    extreme = v;
+                }
+            }
+            _ => {
+                if v < extreme {
+                    extreme = v;
+                } else if v >= extreme * (1.0 + thr) {
+                    out[t] = extreme;
+                    pivot = extreme;
+                    dir = 1;
+                    extreme = v;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Narrowest range over `n` bars: returns `TriBool::True` when `high[t] - low[t]` is
+/// less than or equal to the smallest range across `[t - n + 1 ..= t]`.
+pub fn op_nr(high: &[f64], low: &[f64], n: usize) -> Vec<TriBool> {
+    let len = high.len().min(low.len());
+    let mut out = vec![TriBool::Unknown; len];
+    if n == 0 || n > len {
+        return out;
+    }
+    for t in (n - 1)..len {
+        let cur = high[t] - low[t];
+        if !cur.is_finite() {
+            continue;
+        }
+        let mut all_ok = true;
+        let mut is_narrowest = true;
+        for j in (t + 1 - n)..t {
+            let r = high[j] - low[j];
+            if !r.is_finite() {
+                all_ok = false;
+                break;
+            }
+            if cur > r {
+                is_narrowest = false;
+            }
+        }
+        if all_ok {
+            out[t] = if is_narrowest {
+                TriBool::True
+            } else {
+                TriBool::False
+            };
+        }
+    }
+    out
+}
+
+/// Base detection: `TriBool::True` when the `[t - min_bars + 1 ..= t]` range depth
+/// `(max_high - min_low) / max_high * 100` is within `max_depth_pct` and `close[t]`
+/// holds at or above `min_low`.
+pub fn op_base_detect(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    min_bars: usize,
+    max_depth_pct: f64,
+) -> Vec<TriBool> {
+    let len = high.len().min(low.len()).min(close.len());
+    let mut out = vec![TriBool::Unknown; len];
+    if min_bars == 0 || min_bars > len || !max_depth_pct.is_finite() || max_depth_pct < 0.0 {
+        return out;
+    }
+    for t in (min_bars - 1)..len {
+        let c = close[t];
+        if !c.is_finite() {
+            continue;
+        }
+        let mut hi = f64::NEG_INFINITY;
+        let mut lo = f64::INFINITY;
+        let mut valid = true;
+        for j in (t + 1 - min_bars)..=t {
+            let (hj, lj) = (high[j], low[j]);
+            if !hj.is_finite() || !lj.is_finite() {
+                valid = false;
+                break;
+            }
+            if hj > hi {
+                hi = hj;
+            }
+            if lj < lo {
+                lo = lj;
+            }
+        }
+        if valid && hi > 0.0 {
+            let depth_pct = (hi - lo) / hi * 100.0;
+            out[t] = if depth_pct <= max_depth_pct && c >= lo {
+                TriBool::True
+            } else {
+                TriBool::False
+            };
+        }
+    }
+    out
+}
+
+/// Bounded `last(x, n)` history: returns the most recent finite value of `x` within
+/// the last `n` bars `[t.saturating_sub(n - 1) ..= t]`, or `f64::NAN` if none exist.
+pub fn op_last(x: &[f64], n: usize) -> Vec<f64> {
+    let mut out = vec![f64::NAN; x.len()];
+    if n == 0 {
+        return out;
+    }
+    for t in 0..x.len() {
+        let start = (t + 1).saturating_sub(n);
+        for j in (start..=t).rev() {
+            if x[j].is_finite() {
+                out[t] = x[j];
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,5 +846,69 @@ mod tests {
         assert!(out[3].is_nan());
         assert_eq!(out[4], 3.0);
         assert_eq!(out[5], 0.0);
+    }
+
+    #[test]
+    fn t6_08_zigzag_causality_and_non_repainting() {
+        let prices = [100.0, 105.0, 112.0, 108.0, 100.0, 95.0, 102.0, 110.0];
+        let full = op_zigzag(&prices, 5.0);
+        // Never repaints: every prefix run agrees bit-for-bit with full run on that prefix.
+        for k in 1..=prices.len() {
+            let trunc = op_zigzag(&prices[..k], 5.0);
+            for i in 0..k {
+                if full[i].is_nan() {
+                    assert!(trunc[i].is_nan(), "mismatch at k={k}, i={i}");
+                } else {
+                    assert_eq!(trunc[i], full[i], "mismatch at k={k}, i={i}");
+                }
+            }
+        }
+        // Pivot 100 confirmed at bar 1 (105 >= 100 * 1.05), pivot 112 confirmed at bar 4 (100 <= 112 * 0.95 = 106.4),
+        // pivot 95 confirmed at bar 6 (102 >= 95 * 1.05 = 99.75).
+        assert_eq!(full[1], 100.0);
+        assert!(full[2].is_nan());
+        assert_eq!(full[4], 112.0);
+        assert_eq!(full[6], 95.0);
+    }
+
+    #[test]
+    fn phase6_nr_base_detect_and_last() {
+        let h = [105.0, 106.0, 104.0, 102.0];
+        let l = [95.0, 97.0, 99.0, 101.0];
+        let c = [100.0, 101.0, 102.0, 101.5];
+        assert_eq!(
+            op_nr(&h, &l, 3),
+            vec![
+                TriBool::Unknown,
+                TriBool::Unknown,
+                TriBool::True,
+                TriBool::True
+            ]
+        );
+        assert_eq!(
+            op_base_detect(&h, &l, &c, 3, 12.0),
+            vec![
+                TriBool::Unknown,
+                TriBool::Unknown,
+                TriBool::True,
+                TriBool::True
+            ]
+        );
+        assert_eq!(
+            op_base_detect(&h, &l, &c, 3, 5.0),
+            vec![
+                TriBool::Unknown,
+                TriBool::Unknown,
+                TriBool::False,
+                TriBool::False
+            ]
+        );
+        let z = [f64::NAN, 10.0, f64::NAN, f64::NAN, 20.0];
+        let last2 = op_last(&z, 2);
+        assert!(last2[0].is_nan());
+        assert_eq!(last2[1], 10.0);
+        assert_eq!(last2[2], 10.0);
+        assert!(last2[3].is_nan());
+        assert_eq!(last2[4], 20.0);
     }
 }
