@@ -11,6 +11,7 @@ use crate::rolling::{
     PairStatsSummary, PercentileWindow, StatsSummary, SumSummary, TwoStackWindow, WmaSummary,
     ZigzagState,
 };
+use crate::scoring::{ScoreEvaluator, ScoreRecord};
 
 /// Single OHLCV bar input passed to `Executor::step`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -782,4 +783,7 @@ pub struct ExecutorSnapshot {
     pub(crate) state_initialized: Vec<bool>,
     pub(crate) symbol_states: Vec<SymbolState>,
     pub(crate) tf_trackers: Vec<TfTracker>,
+    pub(crate) score_eval: ScoreEvaluator,
+    pub(crate) last_score: Option<ScoreRecord>,
+    pub(crate) score_computed_bar: u64,
 }

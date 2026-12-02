@@ -568,3 +568,88 @@ fn executor_rejects_invalid_score_and_portfolio_node_ids() {
         assert!(matches!(Executor::new(&ir), Err(ExecError::InvalidNode(_))));
     }
 }
+
+#[test]
+fn snapshot_restore_preserves_scoring_state_and_ir_fingerprint_covers_scores_and_portfolio() {
+    use mln_exec::ExecError;
+
+    let src = r#"
+score s weight 1.0:
+    points close
+    note "high" if close >= 100
+    warn "low" if close < 100
+
+entry = weighted_score() >= 100
+exit = false
+"#;
+    let ir = lower_default(&parse(src).program).unwrap();
+    let mut exec = Executor::new(&ir).unwrap();
+
+    let b0 = Bar::new(1_700_000_000, 95.0, 96.0, 94.0, 95.0, 1000.0);
+    let b1 = Bar::new(1_700_000_060, 96.0, 97.0, 95.0, 96.0, 1000.0);
+    // Pre-restore bar 2 triggers note "high" and score 120.0.
+    let b2_pre = Bar::new(1_700_000_120, 120.0, 121.0, 119.0, 120.0, 1000.0);
+    // Post-restore bar 2 has score 105.0 (still triggers note "high" since bar 1 was 96.0 -> "low").
+    let b2_post = Bar::new(1_700_000_120, 105.0, 106.0, 104.0, 105.0, 1000.0);
+
+    exec.step(b0).unwrap();
+    assert_eq!(exec.last_score().unwrap().warnings, vec!["low"]);
+    exec.step(b1).unwrap();
+    assert!(exec.last_score().unwrap().warnings.is_empty());
+
+    let snap = exec.snapshot();
+
+    // Advance one bar past snapshot.
+    let out_pre = exec.step(b2_pre).unwrap();
+    assert_eq!(out_pre.entry_signal, 1);
+    assert!((exec.last_score().unwrap().total - 120.0).abs() < 1e-12);
+    assert_eq!(exec.last_score().unwrap().notes, vec!["high"]);
+
+    // Restore back to bar 1: last_score must reflect bar 1 (96.0), not bar 2 (120.0).
+    exec.restore(&snap).unwrap();
+    assert!((exec.last_score().unwrap().total - 96.0).abs() < 1e-12);
+
+    // Step bar 2 with different value; must recompute score (105.0) and emit note "high" again.
+    let out_post = exec.step(b2_post).unwrap();
+    assert_eq!(out_post.entry_signal, 1);
+    let sc_post = exec.last_score().unwrap();
+    assert!((sc_post.total - 105.0).abs() < 1e-12);
+    assert_eq!(sc_post.notes, vec!["high"]);
+    assert!(sc_post.warnings.is_empty());
+
+    // Different score module or portfolio block must produce a distinct IR fingerprint.
+    let src_diff_score = r#"
+score other weight 1.0:
+    points close
+    note "high" if close >= 100
+    warn "low" if close < 100
+
+entry = weighted_score() >= 100
+exit = false
+"#;
+    let ir_diff_score = lower_default(&parse(src_diff_score).program).unwrap();
+    let mut exec_diff_score = Executor::new(&ir_diff_score).unwrap();
+    assert!(matches!(
+        exec_diff_score.restore(&snap),
+        Err(ExecError::SnapshotMismatch)
+    ));
+
+    let src_with_port = r#"
+score s weight 1.0:
+    points close
+    note "high" if close >= 100
+    warn "low" if close < 100
+
+entry = weighted_score() >= 100
+exit = false
+
+portfolio:
+    take 3
+"#;
+    let ir_with_port = lower_default(&parse(src_with_port).program).unwrap();
+    let mut exec_with_port = Executor::new(&ir_with_port).unwrap();
+    assert!(matches!(
+        exec_with_port.restore(&snap),
+        Err(ExecError::SnapshotMismatch)
+    ));
+}

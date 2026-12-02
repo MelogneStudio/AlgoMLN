@@ -657,6 +657,9 @@ impl Executor {
             state_initialized: self.state_initialized.clone(),
             symbol_states: self.symbol_states.clone(),
             tf_trackers: self.tf_trackers.clone(),
+            score_eval: self.score_eval.clone(),
+            last_score: self.last_score.clone(),
+            score_computed_bar: self.score_computed_bar,
         }
     }
 
@@ -682,6 +685,9 @@ impl Executor {
         self.state_initialized.clone_from(&snap.state_initialized);
         self.symbol_states.clone_from(&snap.symbol_states);
         self.tf_trackers.clone_from(&snap.tf_trackers);
+        self.score_eval = snap.score_eval.clone();
+        self.last_score = snap.last_score.clone();
+        self.score_computed_bar = snap.score_computed_bar;
         Ok(())
     }
 
@@ -2137,6 +2143,25 @@ fn fingerprint_ir(ir: &IrGraph) -> u64 {
         blk.updates.hash(&mut h);
     }
     ir.schedule.hash(&mut h);
+    ir.scores.len().hash(&mut h);
+    for m in &ir.scores {
+        m.name.hash(&mut h);
+        m.weight.hash(&mut h);
+        m.clauses.len().hash(&mut h);
+        for c in &m.clauses {
+            c.kind.hash(&mut h);
+            c.expr.hash(&mut h);
+            c.cond.hash(&mut h);
+        }
+    }
+    if let Some(p) = &ir.portfolio {
+        true.hash(&mut h);
+        p.rank.hash(&mut h);
+        p.take.hash(&mut h);
+        p.max_exposure.hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
     ir.nodes.len().hash(&mut h);
     for node in &ir.nodes {
         node.id.hash(&mut h);
