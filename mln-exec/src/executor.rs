@@ -12,14 +12,15 @@ use crate::rolling::{
     BaseDetectWindow, ExtremaSummary, LagRing, LastWindow, NrWindow, PairStatsSummary,
     PercentileWindow, StatsSummary, SumSummary, TwoStackWindow, WmaSummary, ZigzagState,
 };
+use crate::scoring::{ScoreEvaluator, ScoreRecord};
 use crate::state::{
     validate_bar, validate_bar_allowing_nans, AtrState, Bar, BarOutput, CrossState, CumsumState,
     EwmState, ExecutorSnapshot, MacdState, NodeState, NodeVal, PositionSide, PositionView,
     RsiState, SessionCalendar, SinceState, SymbolState, TfTracker, TrState,
 };
 use mln_ir::{
-    IrClock, IrConst, IrExecStep, IrGraph, IrNode, IrOp, IrReset, IrStateVar, IrTrigger, IrTy,
-    NodeId, PositionField, SeriesField, SymbolField,
+    IrClock, IrConst, IrExecStep, IrGraph, IrNode, IrOp, IrPortfolio, IrReset, IrScoreModule,
+    IrStateVar, IrTrigger, IrTy, NodeId, PositionField, SeriesField, SymbolField,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -75,6 +76,7 @@ enum CompiledOp {
     Nr(usize, usize),
     BaseDetect(usize, usize, usize),
     Last(usize),
+    WeightedScore,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -136,6 +138,11 @@ pub struct Executor {
     tf_trackers: Vec<TfTracker>,
     entry_idx: usize,
     exit_idx: usize,
+    scores: Vec<IrScoreModule>,
+    portfolio: Option<IrPortfolio>,
+    score_eval: ScoreEvaluator,
+    last_score: Option<ScoreRecord>,
+    score_computed_bar: u64,
     simple_base: bool,
     prev_side: PositionSide,
     last_timestamp: Option<i64>,
@@ -354,6 +361,8 @@ impl Executor {
         let simple_base = tf_trackers.is_empty()
             && state_vars.is_empty()
             && state_blocks.is_empty()
+            && ir.scores.is_empty()
+            && ir.portfolio.is_none()
             && sym_count == 0
             && schedule.len() == ops.len()
             && schedule.iter().enumerate().all(|(i, s)| {
@@ -377,6 +386,11 @@ impl Executor {
             tf_trackers,
             entry_idx,
             exit_idx,
+            scores: ir.scores.clone(),
+            portfolio: ir.portfolio.clone(),
+            score_eval: ScoreEvaluator::new(),
+            last_score: None,
+            score_computed_bar: 0,
             simple_base,
             prev_side: PositionSide::Flat,
             last_timestamp: None,
@@ -387,6 +401,58 @@ impl Executor {
     /// Returns the number of secondary symbols expected by [`Self::step_with_context`].
     pub fn symbol_count(&self) -> usize {
         self.symbol_states.len()
+    }
+
+    /// Returns the most recently evaluated [`ScoreRecord`] from [`Self::step`], if the graph
+    /// defines any `score` modules.
+    pub fn last_score(&self) -> Option<&ScoreRecord> {
+        self.last_score.as_ref()
+    }
+
+    /// Returns the current bar's evaluated `(rank, take, max_exposure)` if the graph
+    /// defines a `portfolio:` block.
+    pub fn portfolio_bar(&self) -> Option<(f64, Option<usize>, Option<f64>)> {
+        let p = self.portfolio.as_ref()?;
+        let rank = p
+            .rank
+            .map_or(0.0, |id| num_at(&self.vals, id.0 as usize));
+        let take = p.take.and_then(|id| {
+            let v = num_at(&self.vals, id.0 as usize);
+            if v.is_finite() && v >= 0.0 {
+                Some(v.round() as usize)
+            } else {
+                None
+            }
+        });
+        let max_exposure = p.max_exposure.and_then(|id| {
+            let v = num_at(&self.vals, id.0 as usize);
+            if v.is_finite() && v > 0.0 {
+                Some(v)
+            } else {
+                None
+            }
+        });
+        Some((rank, take, max_exposure))
+    }
+
+    fn ensure_bar_score(&mut self) -> f64 {
+        let target_bar = self.bar_count + 1;
+        if self.score_computed_bar != target_bar {
+            let vals = &self.vals;
+            let strings = &self.strings;
+            let rec = self.score_eval.eval_bar(
+                &self.scores,
+                |id| num_at(vals, id.0 as usize),
+                |id| bool_at(vals, id.0 as usize),
+                |id| match vals.get(id.0 as usize) {
+                    Some(NodeVal::Str(sid)) => strings.get(*sid as usize).map(String::as_str),
+                    _ => None,
+                },
+            );
+            self.last_score = Some(rec);
+            self.score_computed_bar = target_bar;
+        }
+        self.last_score.as_ref().map_or(f64::NAN, |s| s.total)
     }
 
     /// Processes one validated bar using flat position context and no secondary symbols.
@@ -727,23 +793,27 @@ impl Executor {
         }
 
         // 3. Evaluate base-clock DAG nodes, state resets, and guarded on/while blocks in schedule order.
-        for step in &self.schedule {
-            match *step {
+        for step_idx in 0..self.schedule.len() {
+            match self.schedule[step_idx] {
                 CompiledStep::EvalNode(i) => {
                     if self.node_is_base[i] {
-                        let eval_input = EvalInput {
-                            bar: &bar,
-                            pos: &pos,
-                            symbol_states: &self.symbol_states,
-                            state_slots: &self.state_slots,
+                        let val = if matches!(self.ops[i], CompiledOp::WeightedScore) {
+                            NodeVal::Num(self.ensure_bar_score())
+                        } else {
+                            let eval_input = EvalInput {
+                                bar: &bar,
+                                pos: &pos,
+                                symbol_states: &self.symbol_states,
+                                state_slots: &self.state_slots,
+                            };
+                            eval_compiled(
+                                self.ops[i],
+                                &mut self.states[i],
+                                &self.vals,
+                                &self.strings,
+                                &eval_input,
+                            )
                         };
-                        let val = eval_compiled(
-                            self.ops[i],
-                            &mut self.states[i],
-                            &self.vals,
-                            &self.strings,
-                            &eval_input,
-                        );
                         self.vals[i] = val;
                     }
                 }
@@ -804,6 +874,9 @@ impl Executor {
             }
         }
 
+        if !self.scores.is_empty() {
+            self.ensure_bar_score();
+        }
         self.finish_output(bar.timestamp, pos.side)
     }
 }
@@ -1318,6 +1391,7 @@ fn eval_compiled(
             };
             NodeVal::Num(win.push(num_at(vals, x)))
         }
+        CompiledOp::WeightedScore => NodeVal::Num(f64::NAN),
     }
 }
 
@@ -1972,6 +2046,10 @@ fn compile_builtin(
                 NodeState::Last(LastWindow::new(n)),
                 init,
             ))
+        }
+        "weighted_score" => {
+            expect_ty(node, IrTy::Num)?;
+            Ok((CompiledOp::WeightedScore, NodeState::Stateless, init))
         }
         _ => Err(ExecError::UnsupportedOp(name.to_string())),
     }

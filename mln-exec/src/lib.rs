@@ -31,12 +31,14 @@
 pub mod executor;
 pub mod oracle;
 pub(crate) mod rolling;
+pub mod scoring;
 pub mod state;
 
 pub use executor::Executor;
 pub use oracle::{
     eval_oracle, eval_source_oracle, ExecError, OracleOutput, SeriesInputs, ValueSeries,
 };
+pub use scoring::{Grade, ScoreEvaluator, ScoreRecord};
 pub use state::{
     align_symbol_bars, Bar, BarOutput, ExecutorSnapshot, NodeVal, PositionSide, PositionTracker,
     PositionView, SessionCalendar,

@@ -1,7 +1,9 @@
 use std::fmt;
 
 use mln_check::Tf;
-use mln_ir::{lower_default, IrClock, IrConst, IrGraph, IrNode, IrOp, NodeId, SeriesField};
+use mln_ir::{
+    lower_default, IrClock, IrConst, IrGraph, IrNode, IrOp, IrScoreModule, NodeId, SeriesField,
+};
 use mln_lang::{parse, BinOp, CmpOp, UnOp};
 use mln_std::eval::{
     clean, op_abs, op_atr, op_base_detect, op_bollinger, op_clamp, op_corr, op_cov,
@@ -12,6 +14,8 @@ use mln_std::eval::{
 };
 use mln_std::TriBool;
 use rust_decimal::prelude::ToPrimitive;
+
+use crate::scoring::{ScoreEvaluator, ScoreRecord};
 
 pub(crate) const MAX_BUFFER_LEN: usize = 1_000_000;
 
@@ -100,6 +104,7 @@ pub struct OracleOutput {
     pub exit: Vec<TriBool>,
     pub entry_signals: Vec<u8>,
     pub exit_signals: Vec<u8>,
+    pub scores: Vec<ScoreRecord>,
 }
 
 impl OracleOutput {
@@ -142,6 +147,7 @@ pub fn eval_source_oracle(
 pub fn eval_oracle(graph: &IrGraph, inputs: &SeriesInputs) -> Result<OracleOutput, ExecError> {
     let len = inputs.len()?;
     let mut values: Vec<ValueSeries> = Vec::with_capacity(graph.nodes.len());
+    let mut cached_scores: Option<Vec<ScoreRecord>> = None;
 
     for node in &graph.nodes {
         if let IrClock::Tf(tf) = node.clock {
@@ -149,8 +155,18 @@ pub fn eval_oracle(graph: &IrGraph, inputs: &SeriesInputs) -> Result<OracleOutpu
                 "non-base clock `{tf}` is not supported in Phase 3 oracle"
             )));
         }
-        let val = eval_node(node, &values, inputs, len)?;
+        let val = if matches!(node.op, IrOp::Builtin("weighted_score")) {
+            let scores = cached_scores
+                .get_or_insert_with(|| eval_scores_series(&graph.scores, &values, len));
+            ValueSeries::Num(scores.iter().map(|r| r.total).collect())
+        } else {
+            eval_node(node, &values, inputs, len)?
+        };
         values.push(val);
+    }
+
+    if !graph.scores.is_empty() && cached_scores.is_none() {
+        cached_scores = Some(eval_scores_series(&graph.scores, &values, len));
     }
 
     let entry = match values.get(graph.entry.0 as usize) {
@@ -170,7 +186,36 @@ pub fn eval_oracle(graph: &IrGraph, inputs: &SeriesInputs) -> Result<OracleOutpu
         exit,
         entry_signals,
         exit_signals,
+        scores: cached_scores.unwrap_or_default(),
     })
+}
+
+fn eval_scores_series(
+    modules: &[IrScoreModule],
+    values: &[ValueSeries],
+    len: usize,
+) -> Vec<ScoreRecord> {
+    let mut evaluator = ScoreEvaluator::new();
+    let mut out = Vec::with_capacity(len);
+    for t in 0..len {
+        let rec = evaluator.eval_bar(
+            modules,
+            |id| match values.get(id.0 as usize) {
+                Some(ValueSeries::Num(v)) => v.get(t).copied().unwrap_or(f64::NAN),
+                _ => f64::NAN,
+            },
+            |id| match values.get(id.0 as usize) {
+                Some(ValueSeries::Bool(v)) => v.get(t).copied().unwrap_or(TriBool::Unknown),
+                _ => TriBool::Unknown,
+            },
+            |id| match values.get(id.0 as usize) {
+                Some(ValueSeries::Str(v)) => v.get(t).map(String::as_str),
+                _ => None,
+            },
+        );
+        out.push(rec);
+    }
+    out
 }
 
 fn input(node: &IrNode, idx: usize) -> Result<NodeId, ExecError> {
