@@ -4,10 +4,11 @@ use mln_check::Tf;
 use mln_ir::{lower_default, IrClock, IrConst, IrGraph, IrNode, IrOp, NodeId, SeriesField};
 use mln_lang::{parse, BinOp, CmpOp, UnOp};
 use mln_std::eval::{
-    clean, op_abs, op_atr, op_bollinger, op_clamp, op_corr, op_cov, op_crossover, op_crossunder,
-    op_cumsum, op_diff, op_ema, op_exp, op_highest, op_linreg_intercept, op_linreg_slope, op_log,
-    op_lowest, op_macd, op_max, op_mean, op_min, op_mod, op_pct_change, op_percentile_rank, op_rma,
-    op_rsi, op_since, op_sma, op_sqrt, op_std, op_sum, op_tr, op_var, op_where, op_wma, safe_div,
+    clean, op_abs, op_atr, op_base_detect, op_bollinger, op_clamp, op_corr, op_cov,
+    op_crossover, op_crossunder, op_cumsum, op_diff, op_ema, op_exp, op_highest, op_last,
+    op_linreg_intercept, op_linreg_slope, op_log, op_lowest, op_macd, op_max, op_mean, op_min,
+    op_mod, op_nr, op_pct_change, op_percentile_rank, op_rma, op_rsi, op_since, op_sma, op_sqrt,
+    op_std, op_sum, op_tr, op_var, op_where, op_wma, op_zigzag, safe_div,
 };
 use mln_std::TriBool;
 use rust_decimal::prelude::ToPrimitive;
@@ -649,6 +650,26 @@ fn eval_builtin(
             values,
             input(node, 0)?,
         )?))),
+        "zigzag" => Ok(ValueSeries::Num(op_zigzag(
+            get_num(values, input(node, 0)?)?,
+            const_f64(node, 0)?,
+        ))),
+        "nr" => Ok(ValueSeries::Bool(op_nr(
+            get_num(values, input(node, 0)?)?,
+            get_num(values, input(node, 1)?)?,
+            const_usize(node, 0)?,
+        ))),
+        "base_detect" => Ok(ValueSeries::Bool(op_base_detect(
+            get_num(values, input(node, 0)?)?,
+            get_num(values, input(node, 1)?)?,
+            get_num(values, input(node, 2)?)?,
+            const_usize(node, 0)?,
+            const_f64(node, 1)?,
+        ))),
+        "last" => Ok(ValueSeries::Num(op_last(
+            get_num(values, input(node, 0)?)?,
+            const_usize(node, 0)?,
+        ))),
         _ => Err(ExecError::UnsupportedOp(name.to_string())),
     }
 }

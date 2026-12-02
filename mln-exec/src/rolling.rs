@@ -475,6 +475,242 @@ impl<T: Copy> LagRing<T> {
     }
 }
 
+/// Causal confirmed-pivot zigzag state (zero allocation).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ZigzagState {
+    thr: f64,
+    initialized: bool,
+    pivot: f64,
+    extreme: f64,
+    dir: i8,
+}
+
+impl ZigzagState {
+    pub fn new(pct: f64) -> Self {
+        Self {
+            thr: if pct.is_finite() && pct > 0.0 {
+                pct / 100.0
+            } else {
+                f64::NAN
+            },
+            initialized: false,
+            pivot: 0.0,
+            extreme: 0.0,
+            dir: 0,
+        }
+    }
+
+    pub fn push(&mut self, v: f64) -> f64 {
+        if !self.thr.is_finite() || !v.is_finite() {
+            return f64::NAN;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.pivot = v;
+            self.extreme = v;
+            return f64::NAN;
+        }
+        match self.dir {
+            0 => {
+                if v >= self.pivot * (1.0 + self.thr) {
+                    self.dir = 1;
+                    self.extreme = v;
+                    self.pivot
+                } else if v <= self.pivot * (1.0 - self.thr) {
+                    self.dir = -1;
+                    self.extreme = v;
+                    self.pivot
+                } else {
+                    f64::NAN
+                }
+            }
+            1 => {
+                if v > self.extreme {
+                    self.extreme = v;
+                    f64::NAN
+                } else if v <= self.extreme * (1.0 - self.thr) {
+                    let out = self.extreme;
+                    self.pivot = self.extreme;
+                    self.dir = -1;
+                    self.extreme = v;
+                    out
+                } else {
+                    f64::NAN
+                }
+            }
+            _ => {
+                if v < self.extreme {
+                    self.extreme = v;
+                    f64::NAN
+                } else if v >= self.extreme * (1.0 + self.thr) {
+                    let out = self.extreme;
+                    self.pivot = self.extreme;
+                    self.dir = 1;
+                    self.extreme = v;
+                    out
+                } else {
+                    f64::NAN
+                }
+            }
+        }
+    }
+}
+
+/// Fixed-capacity ring buffer for `nr(high, low, n)` (zero allocation after `new`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NrWindow {
+    ring: Vec<f64>,
+    idx: usize,
+    filled: usize,
+    nan_count: usize,
+}
+
+impl NrWindow {
+    pub fn new(n: usize) -> Self {
+        Self {
+            ring: vec![f64::NAN; n],
+            idx: 0,
+            filled: 0,
+            nan_count: 0,
+        }
+    }
+
+    pub fn push(&mut self, high: f64, low: f64) -> mln_std::TriBool {
+        let n = self.ring.len();
+        let range = high - low;
+        if n == 0 {
+            return mln_std::TriBool::Unknown;
+        }
+        if self.filled == n {
+            if !self.ring[self.idx].is_finite() {
+                self.nan_count -= 1;
+            }
+        } else {
+            self.filled += 1;
+        }
+        self.ring[self.idx] = range;
+        if !range.is_finite() {
+            self.nan_count += 1;
+        }
+        self.idx = (self.idx + 1) % n;
+
+        if self.filled < n || self.nan_count > 0 {
+            return mln_std::TriBool::Unknown;
+        }
+        let is_narrowest = self.ring.iter().all(|&r| range <= r);
+        if is_narrowest {
+            mln_std::TriBool::True
+        } else {
+            mln_std::TriBool::False
+        }
+    }
+}
+
+/// Fixed-capacity ring buffer for `base_detect(high, low, close, min_bars, max_depth_pct)`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BaseDetectWindow {
+    highs: Vec<f64>,
+    lows: Vec<f64>,
+    idx: usize,
+    filled: usize,
+    nan_count: usize,
+    max_depth_pct: f64,
+}
+
+impl BaseDetectWindow {
+    pub fn new(min_bars: usize, max_depth_pct: f64) -> Self {
+        Self {
+            highs: vec![f64::NAN; min_bars],
+            lows: vec![f64::NAN; min_bars],
+            idx: 0,
+            filled: 0,
+            nan_count: 0,
+            max_depth_pct,
+        }
+    }
+
+    pub fn push(&mut self, high: f64, low: f64, close: f64) -> mln_std::TriBool {
+        let n = self.highs.len();
+        if n == 0 || !self.max_depth_pct.is_finite() || self.max_depth_pct < 0.0 {
+            return mln_std::TriBool::Unknown;
+        }
+        if self.filled == n {
+            if !self.highs[self.idx].is_finite() || !self.lows[self.idx].is_finite() {
+                self.nan_count -= 1;
+            }
+        } else {
+            self.filled += 1;
+        }
+        self.highs[self.idx] = high;
+        self.lows[self.idx] = low;
+        if !high.is_finite() || !low.is_finite() {
+            self.nan_count += 1;
+        }
+        self.idx = (self.idx + 1) % n;
+
+        if self.filled < n || self.nan_count > 0 || !close.is_finite() {
+            return mln_std::TriBool::Unknown;
+        }
+        let mut hi = f64::NEG_INFINITY;
+        let mut lo = f64::INFINITY;
+        for i in 0..n {
+            if self.highs[i] > hi {
+                hi = self.highs[i];
+            }
+            if self.lows[i] < lo {
+                lo = self.lows[i];
+            }
+        }
+        if hi <= 0.0 {
+            return mln_std::TriBool::Unknown;
+        }
+        let depth_pct = (hi - lo) / hi * 100.0;
+        if depth_pct <= self.max_depth_pct && close >= lo {
+            mln_std::TriBool::True
+        } else {
+            mln_std::TriBool::False
+        }
+    }
+}
+
+/// Bounded `last(x, n)` history buffer (zero allocation after `new`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LastWindow {
+    ring: Vec<f64>,
+    idx: usize,
+    filled: usize,
+}
+
+impl LastWindow {
+    pub fn new(n: usize) -> Self {
+        Self {
+            ring: vec![f64::NAN; n],
+            idx: 0,
+            filled: 0,
+        }
+    }
+
+    pub fn push(&mut self, x: f64) -> f64 {
+        let n = self.ring.len();
+        if n == 0 {
+            return f64::NAN;
+        }
+        self.ring[self.idx] = x;
+        self.idx = (self.idx + 1) % n;
+        if self.filled < n {
+            self.filled += 1;
+        }
+        for offset in 1..=self.filled {
+            let pos = (self.idx + n - offset) % n;
+            let v = self.ring[pos];
+            if v.is_finite() {
+                return v;
+            }
+        }
+        f64::NAN
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -7,8 +7,9 @@ use mln_std::TriBool;
 
 use crate::oracle::ExecError;
 use crate::rolling::{
-    ExtremaSummary, LagRing, LinregSummary, PairStatsSummary, PercentileWindow, StatsSummary,
-    SumSummary, TwoStackWindow, WmaSummary,
+    BaseDetectWindow, ExtremaSummary, LagRing, LastWindow, LinregSummary, NrWindow,
+    PairStatsSummary, PercentileWindow, StatsSummary, SumSummary, TwoStackWindow, WmaSummary,
+    ZigzagState,
 };
 
 /// Single OHLCV bar input passed to `Executor::step`.
@@ -761,6 +762,10 @@ pub(crate) enum NodeState {
     Percentile(PercentileWindow),
     Cross(CrossState),
     Since(SinceState),
+    Zigzag(ZigzagState),
+    Nr(NrWindow),
+    BaseDetect(BaseDetectWindow),
+    Last(LastWindow),
 }
 
 /// Serializable-in-memory state snapshot produced by `Executor::snapshot`.

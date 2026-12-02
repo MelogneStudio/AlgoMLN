@@ -9,8 +9,8 @@ use rust_decimal::prelude::ToPrimitive;
 
 use crate::oracle::{ExecError, MAX_BUFFER_LEN};
 use crate::rolling::{
-    ExtremaSummary, LagRing, PairStatsSummary, PercentileWindow, StatsSummary, SumSummary,
-    TwoStackWindow, WmaSummary,
+    BaseDetectWindow, ExtremaSummary, LagRing, LastWindow, NrWindow, PairStatsSummary,
+    PercentileWindow, StatsSummary, SumSummary, TwoStackWindow, WmaSummary, ZigzagState,
 };
 use crate::state::{
     validate_bar, validate_bar_allowing_nans, AtrState, Bar, BarOutput, CrossState, CumsumState,
@@ -71,6 +71,10 @@ enum CompiledOp {
     Crossover(usize, usize),
     Crossunder(usize, usize),
     Since(usize),
+    Zigzag(usize),
+    Nr(usize, usize),
+    BaseDetect(usize, usize, usize),
+    Last(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1290,6 +1294,30 @@ fn eval_compiled(
             };
             NodeVal::Num(st.step(bool_at(vals, c)))
         }
+        CompiledOp::Zigzag(x) => {
+            let NodeState::Zigzag(st) = state else {
+                return NodeVal::Num(f64::NAN);
+            };
+            NodeVal::Num(st.push(num_at(vals, x)))
+        }
+        CompiledOp::Nr(h, l) => {
+            let NodeState::Nr(win) = state else {
+                return NodeVal::Bool(TriBool::Unknown);
+            };
+            NodeVal::Bool(win.push(num_at(vals, h), num_at(vals, l)))
+        }
+        CompiledOp::BaseDetect(h, l, c) => {
+            let NodeState::BaseDetect(win) = state else {
+                return NodeVal::Bool(TriBool::Unknown);
+            };
+            NodeVal::Bool(win.push(num_at(vals, h), num_at(vals, l), num_at(vals, c)))
+        }
+        CompiledOp::Last(x) => {
+            let NodeState::Last(win) = state else {
+                return NodeVal::Num(f64::NAN);
+            };
+            NodeVal::Num(win.push(num_at(vals, x)))
+        }
     }
 }
 
@@ -1898,6 +1926,50 @@ fn compile_builtin(
             Ok((
                 CompiledOp::Since(c),
                 NodeState::Since(SinceState::new()),
+                init,
+            ))
+        }
+        "zigzag" => {
+            expect_ty(node, IrTy::Num)?;
+            let x = num(0)?;
+            let pct = const_f64(node, 0)?;
+            Ok((
+                CompiledOp::Zigzag(x),
+                NodeState::Zigzag(ZigzagState::new(pct)),
+                init,
+            ))
+        }
+        "nr" => {
+            expect_ty(node, IrTy::Bool)?;
+            let h = num(0)?;
+            let l = num(1)?;
+            let n = const_usize(node, 0, 1)?;
+            Ok((
+                CompiledOp::Nr(h, l),
+                NodeState::Nr(NrWindow::new(n)),
+                init,
+            ))
+        }
+        "base_detect" => {
+            expect_ty(node, IrTy::Bool)?;
+            let h = num(0)?;
+            let l = num(1)?;
+            let c = num(2)?;
+            let min_bars = const_usize(node, 0, 1)?;
+            let max_depth_pct = const_f64(node, 1)?;
+            Ok((
+                CompiledOp::BaseDetect(h, l, c),
+                NodeState::BaseDetect(BaseDetectWindow::new(min_bars, max_depth_pct)),
+                init,
+            ))
+        }
+        "last" => {
+            expect_ty(node, IrTy::Num)?;
+            let x = num(0)?;
+            let n = const_usize(node, 0, 1)?;
+            Ok((
+                CompiledOp::Last(x),
+                NodeState::Last(LastWindow::new(n)),
                 init,
             ))
         }
