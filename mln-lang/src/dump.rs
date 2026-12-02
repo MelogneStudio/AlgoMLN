@@ -1,8 +1,8 @@
 use std::fmt::Write;
 
 use crate::ast::{
-    BinOp, Def, EventSpec, Expr, GuardSpec, OnBlock, Program, StateDecl, StateReset, Stmt, UnOp,
-    WhileBlock,
+    BinOp, Def, EventSpec, Expr, GuardSpec, OnBlock, PortfolioBlock, Program, ScoreBlock,
+    ScoreStmt, StateDecl, StateReset, Stmt, UnOp, WhileBlock,
 };
 use crate::lexer::TfUnit;
 
@@ -29,8 +29,78 @@ fn dump_stmt(stmt: &Stmt, out: &mut String) {
         Stmt::State(state) => dump_state(state, out),
         Stmt::On(on_blk) => dump_on(on_blk, out),
         Stmt::While(while_blk) => dump_while(while_blk, out),
+        Stmt::Score(score_blk) => dump_score(score_blk, out),
+        Stmt::Portfolio(port_blk) => dump_portfolio(port_blk, out),
         Stmt::Error(_) => out.push_str("(error)"),
     }
+}
+
+fn dump_score(score: &ScoreBlock, out: &mut String) {
+    let _ = write!(out, "(score {} (weight ", score.name.name);
+    dump_expr(&score.weight, out);
+    out.push(')');
+    for s in &score.body {
+        out.push(' ');
+        match s {
+            ScoreStmt::Assign { name, value, .. } => {
+                let _ = write!(out, "(assign {} ", name.name);
+                dump_expr(value, out);
+                out.push(')');
+            }
+            ScoreStmt::Points { value, cond, .. } => {
+                out.push_str("(points ");
+                dump_expr(value, out);
+                if let Some(c) = cond {
+                    out.push_str(" (if ");
+                    dump_expr(c, out);
+                    out.push(')');
+                }
+                out.push(')');
+            }
+            ScoreStmt::Note { message, cond, .. } => {
+                out.push_str("(note ");
+                dump_expr(message, out);
+                if let Some(c) = cond {
+                    out.push_str(" (if ");
+                    dump_expr(c, out);
+                    out.push(')');
+                }
+                out.push(')');
+            }
+            ScoreStmt::Warn { message, cond, .. } => {
+                out.push_str("(warn ");
+                dump_expr(message, out);
+                if let Some(c) = cond {
+                    out.push_str(" (if ");
+                    dump_expr(c, out);
+                    out.push(')');
+                }
+                out.push(')');
+            }
+            ScoreStmt::Error(_) => out.push_str("(error)"),
+        }
+    }
+    out.push(')');
+}
+
+fn dump_portfolio(port: &PortfolioBlock, out: &mut String) {
+    out.push_str("(portfolio");
+    if let Some(rank) = &port.rank {
+        out.push_str(" (rank ");
+        dump_expr(rank, out);
+        out.push(')');
+    }
+    if let Some(take) = &port.take {
+        out.push_str(" (take ");
+        dump_expr(take, out);
+        out.push(')');
+    }
+    if let Some(max_exp) = &port.max_exposure {
+        out.push_str(" (max_exposure ");
+        dump_expr(max_exp, out);
+        out.push(')');
+    }
+    out.push(')');
 }
 
 fn dump_state(state: &StateDecl, out: &mut String) {

@@ -28,6 +28,8 @@ pub enum Stmt {
     State(StateDecl),
     On(OnBlock),
     While(WhileBlock),
+    Score(ScoreBlock),
+    Portfolio(PortfolioBlock),
     Error(Span),
 }
 
@@ -40,8 +42,54 @@ impl Stmt {
             Stmt::State(s) => s.span,
             Stmt::On(b) => b.span,
             Stmt::While(b) => b.span,
+            Stmt::Score(s) => s.span,
+            Stmt::Portfolio(p) => p.span,
         }
     }
+}
+
+/// A scoring module (`score <name> weight <expr>:`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScoreBlock {
+    pub name: Ident,
+    pub weight: Expr,
+    pub body: Vec<ScoreStmt>,
+    pub span: Span,
+}
+
+/// A statement inside a [`ScoreBlock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScoreStmt {
+    Assign {
+        name: Ident,
+        value: Expr,
+        span: Span,
+    },
+    Points {
+        value: Expr,
+        cond: Option<Expr>,
+        span: Span,
+    },
+    Note {
+        message: Expr,
+        cond: Option<Expr>,
+        span: Span,
+    },
+    Warn {
+        message: Expr,
+        cond: Option<Expr>,
+        span: Span,
+    },
+    Error(Span),
+}
+
+/// A portfolio ranking & exposure block (`portfolio:`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortfolioBlock {
+    pub rank: Option<Expr>,
+    pub take: Option<Expr>,
+    pub max_exposure: Option<Expr>,
+    pub span: Span,
 }
 
 /// A persistent state declaration (`state <name>:`).

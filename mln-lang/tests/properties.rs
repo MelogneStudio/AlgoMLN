@@ -114,7 +114,7 @@ fn check_stmt_spans(stmt: &Stmt, src: &str) {
                 check_stmt_spans(s, src);
             }
         }
-        Stmt::Error(_) => {}
+        Stmt::Score(_) | Stmt::Portfolio(_) | Stmt::Error(_) => {}
     }
 }
 

@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use crate::ast::{
-    Arg, BinOp, CmpOp, Def, EventSpec, Expr, GuardSpec, Ident, OnBlock, Param, Program, StateDecl,
-    StateReset, Stmt, Timeframe, UnOp, WhileBlock,
+    Arg, BinOp, CmpOp, Def, EventSpec, Expr, GuardSpec, Ident, OnBlock, Param, PortfolioBlock,
+    Program, ScoreBlock, ScoreStmt, StateDecl, StateReset, Stmt, Timeframe, UnOp, WhileBlock,
 };
 use crate::diag::{finalize_diagnostics, Diagnostic};
 use crate::lexer::{lex, Kw, Token, TokenKind};
@@ -34,11 +34,11 @@ pub fn parse(src: &str) -> ParseOutput {
 }
 
 fn is_block_keyword(word: &str) -> bool {
-    matches!(word, "score" | "portfolio" | "use")
+    matches!(word, "use")
 }
 
 fn is_phase5_block_keyword(word: &str) -> bool {
-    matches!(word, "state" | "on" | "while")
+    matches!(word, "state" | "on" | "while" | "score" | "portfolio")
 }
 
 struct Parser {
@@ -269,6 +269,8 @@ impl Parser {
                     "state" => self.parse_state_block(),
                     "on" => self.parse_on_block(),
                     "while" => self.parse_while_block(),
+                    "score" => self.parse_score_block(),
+                    "portfolio" => self.parse_portfolio_block(),
                     _ => unreachable!(),
                 }
             }
@@ -813,6 +815,200 @@ impl Parser {
         Stmt::While(WhileBlock {
             guard,
             body,
+            span: kw_span.join(end_span),
+        })
+    }
+
+    fn parse_score_block(&mut self) -> Stmt {
+        let kw_span = self.bump().span;
+        let name = match self.peek_kind().clone() {
+            TokenKind::Ident(n) => {
+                let span = self.bump().span;
+                Ident { name: n, span }
+            }
+            _ => {
+                let s = self.peek().span;
+                self.emit_stmt_error(Diagnostic::error(
+                    "E0102",
+                    "expected score module name after `score`",
+                    s,
+                ));
+                self.recover_to_stmt_end();
+                return Stmt::Error(kw_span.join(s));
+            }
+        };
+        match self.peek_kind().clone() {
+            TokenKind::Ident(w) if w == "weight" => {
+                self.bump();
+            }
+            _ => {
+                let s = self.peek().span;
+                self.emit_stmt_error(Diagnostic::error(
+                    "E0102",
+                    "expected `weight` after score module name",
+                    s,
+                ));
+                self.recover_to_stmt_end();
+                return Stmt::Error(kw_span.join(s));
+            }
+        }
+        let weight = self.parse_expr();
+        let Some(colon_span) = self.expect_block_header_colon(kw_span, "`score`") else {
+            return Stmt::Error(kw_span);
+        };
+        if !matches!(self.peek_kind(), TokenKind::Ind) {
+            self.emit_stmt_error(Diagnostic::error(
+                "E0104",
+                "expected an indented block after `score` header",
+                colon_span,
+            ));
+            return Stmt::Error(kw_span.join(colon_span));
+        }
+        self.bump(); // `IND`
+        let mut body = Vec::new();
+        let mut end_span = colon_span;
+        loop {
+            self.stmt_has_error = false;
+            self.saw_err_token_in_stmt = false;
+            self.skip_err_tokens();
+            match self.peek_kind().clone() {
+                TokenKind::Ded => {
+                    end_span = self.bump().span;
+                    break;
+                }
+                TokenKind::Eof => break,
+                TokenKind::Nl => {
+                    self.bump();
+                }
+                TokenKind::Ident(k) if k == "points" || k == "note" || k == "warn" => {
+                    let stmt_start = self.bump().span;
+                    let expr = self.parse_or();
+                    let cond = if matches!(self.peek_kind(), TokenKind::Kw(Kw::If)) {
+                        self.bump();
+                        Some(self.parse_expr())
+                    } else {
+                        None
+                    };
+                    let sp = stmt_start.join(cond.as_ref().map_or(expr.span(), |c| c.span()));
+                    end_span = sp;
+                    if matches!(self.peek_kind(), TokenKind::Nl) {
+                        self.bump();
+                    }
+                    body.push(match k.as_str() {
+                        "points" => ScoreStmt::Points {
+                            value: expr,
+                            cond,
+                            span: sp,
+                        },
+                        "note" => ScoreStmt::Note {
+                            message: expr,
+                            cond,
+                            span: sp,
+                        },
+                        _ => ScoreStmt::Warn {
+                            message: expr,
+                            cond,
+                            span: sp,
+                        },
+                    });
+                }
+                TokenKind::Ident(var) if matches!(self.peek_second_kind(), Some(TokenKind::Eq)) => {
+                    let var_span = self.bump().span;
+                    self.bump(); // `=`
+                    let value = self.parse_expr();
+                    let sp = var_span.join(value.span());
+                    end_span = sp;
+                    if matches!(self.peek_kind(), TokenKind::Nl) {
+                        self.bump();
+                    }
+                    body.push(ScoreStmt::Assign {
+                        name: Ident {
+                            name: var,
+                            span: var_span,
+                        },
+                        value,
+                        span: sp,
+                    });
+                }
+                _ => {
+                    let stmt_start = self.peek().span;
+                    self.emit_stmt_error(Diagnostic::error(
+                        "E0102",
+                        "expected `points`, `note`, `warn`, or assignment inside `score` block",
+                        stmt_start,
+                    ));
+                    self.recover_to_stmt_end();
+                    body.push(ScoreStmt::Error(stmt_start));
+                }
+            }
+        }
+        Stmt::Score(ScoreBlock {
+            name,
+            weight,
+            body,
+            span: kw_span.join(end_span),
+        })
+    }
+
+    fn parse_portfolio_block(&mut self) -> Stmt {
+        let kw_span = self.bump().span;
+        let Some(colon_span) = self.expect_block_header_colon(kw_span, "`portfolio`") else {
+            return Stmt::Error(kw_span);
+        };
+        if !matches!(self.peek_kind(), TokenKind::Ind) {
+            self.emit_stmt_error(Diagnostic::error(
+                "E0104",
+                "expected an indented block after `portfolio:`",
+                colon_span,
+            ));
+            return Stmt::Error(kw_span.join(colon_span));
+        }
+        self.bump(); // `IND`
+        let mut rank = None;
+        let mut take = None;
+        let mut max_exposure = None;
+        let mut end_span = colon_span;
+        loop {
+            self.stmt_has_error = false;
+            self.saw_err_token_in_stmt = false;
+            self.skip_err_tokens();
+            match self.peek_kind().clone() {
+                TokenKind::Ded => {
+                    end_span = self.bump().span;
+                    break;
+                }
+                TokenKind::Eof => break,
+                TokenKind::Nl => {
+                    self.bump();
+                }
+                TokenKind::Ident(k) if k == "rank" || k == "take" || k == "max_exposure" => {
+                    let stmt_start = self.bump().span;
+                    let expr = self.parse_expr();
+                    end_span = stmt_start.join(expr.span());
+                    if matches!(self.peek_kind(), TokenKind::Nl) {
+                        self.bump();
+                    }
+                    match k.as_str() {
+                        "rank" => rank = Some(expr),
+                        "take" => take = Some(expr),
+                        _ => max_exposure = Some(expr),
+                    }
+                }
+                _ => {
+                    let stmt_start = self.peek().span;
+                    self.emit_stmt_error(Diagnostic::error(
+                        "E0102",
+                        "expected `rank`, `take`, or `max_exposure` inside `portfolio` block",
+                        stmt_start,
+                    ));
+                    self.recover_to_stmt_end();
+                }
+            }
+        }
+        Stmt::Portfolio(PortfolioBlock {
+            rank,
+            take,
+            max_exposure,
             span: kw_span.join(end_span),
         })
     }
@@ -1877,16 +2073,13 @@ mod tests {
 
     #[test]
     fn p48_reserved_block_keywords() {
-        let out = assert_parse_err("score vol:\n    a = 1\nb = 2", "E0140");
+        let out = assert_parse_err("use plugin 'x'\nb = 2", "E0140");
         assert_eq!(dump(&out.program), "(error)\n(assign b 2)");
 
-        for src in [
-            "score vol:\n    a = 1",
-            "portfolio:\n    a = 1",
-            "use plugin 'x'",
-        ] {
-            assert_parse_err(src, "E0140");
-        }
+        let score_out = parse("score vol weight 0.3:\n    a = 1\n    points 20 if a > 0\n    note \"ok\" if a > 0\n    warn \"low\" if a < 0\n");
+        assert!(score_out.diags.is_empty(), "diags: {:?}", score_out.diags);
+        let port_out = parse("portfolio:\n    rank weighted_score()\n    take 5\n    max_exposure 0.8\n");
+        assert!(port_out.diags.is_empty(), "diags: {:?}", port_out.diags);
     }
 
     #[test]
