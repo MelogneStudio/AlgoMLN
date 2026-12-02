@@ -85,6 +85,8 @@ struct Checker<'a> {
     state_vars: HashSet<String>,
     scopes: Vec<HashMap<String, Binding>>,
     local_declared: Vec<HashMap<String, Span>>,
+    seen_score_names: HashSet<String>,
+    seen_portfolio: bool,
     checked_stmts: Vec<CheckedStmt>,
     def_instances: Vec<DefInstance>,
     warned_local_spans: HashSet<(u32, u32)>,
@@ -106,6 +108,8 @@ impl<'a> Checker<'a> {
             state_vars: HashSet::new(),
             scopes: Vec::new(),
             local_declared: Vec::new(),
+            seen_score_names: HashSet::new(),
+            seen_portfolio: false,
             checked_stmts: Vec::new(),
             def_instances: Vec::new(),
             warned_local_spans: HashSet::new(),
@@ -453,6 +457,13 @@ impl<'a> Checker<'a> {
                     });
                 }
                 Stmt::Score(score_blk) => {
+                    if !self.seen_score_names.insert(score_blk.name.name.clone()) {
+                        self.emit_error(
+                            "E0201",
+                            format!("duplicate `score` module `{}`", score_blk.name.name),
+                            score_blk.name.span,
+                        );
+                    }
                     let weight = self.check_expr(&score_blk.weight, ambient, None);
                     if !matches!(weight.ty, Ty::Num | Ty::Dec | Ty::Error) {
                         self.emit_error(
@@ -599,6 +610,11 @@ impl<'a> Checker<'a> {
                     });
                 }
                 Stmt::Portfolio(port_blk) => {
+                    if self.seen_portfolio {
+                        self.emit_error("E0201", "duplicate `portfolio` block", port_blk.span);
+                    } else {
+                        self.seen_portfolio = true;
+                    }
                     let rank = port_blk.rank.as_ref().map(|r| {
                         let cr = self.check_expr(r, ambient, None);
                         if !matches!(cr.ty, Ty::Num | Ty::Dec | Ty::Error) {

@@ -53,3 +53,29 @@ portfolio:
     let e0300_count = out.diags.iter().filter(|d| d.code == "E0300").count();
     assert_eq!(e0300_count, 10, "diags: {:?}", out.diags);
 }
+
+#[test]
+fn rejects_duplicate_score_names_and_duplicate_portfolio_blocks() {
+    let src = r#"
+score trend weight 0.5:
+    points 50 if close > open
+
+score trend weight 0.5:
+    points 50 if close < open
+
+portfolio:
+    rank weighted_score()
+    take 3
+
+portfolio:
+    take 5
+"#;
+    let parsed = parse(src);
+    assert!(parsed.diags.is_empty(), "parse diags: {:?}", parsed.diags);
+    let out = check_default(&parsed.program);
+    assert!(!out.is_ok());
+    let e0201: Vec<_> = out.diags.iter().filter(|d| d.code == "E0201").collect();
+    assert_eq!(e0201.len(), 2, "diags: {:?}", out.diags);
+    assert!(e0201.iter().any(|d| d.message.contains("trend")));
+    assert!(e0201.iter().any(|d| d.message.contains("portfolio")));
+}
