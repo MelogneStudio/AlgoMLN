@@ -393,3 +393,66 @@ portfolio:
         "expected VCP portfolio to generate at least one entry across 20 fixtures"
     );
 }
+
+#[test]
+fn portfolio_max_exposure_zero_blocks_entries_and_nan_or_nonpos_held_weights_use_fallback() {
+    // 1. max_exposure 0.0 (and negative clamped to 0.0) must block all new entries in run_portfolio.
+    let src_zero = r#"
+entry = close > 0
+exit = false
+portfolio:
+    rank close
+    take 5
+    max_exposure 0.0
+"#;
+    let ir_zero = lower_default(&parse(src_zero).program).unwrap();
+    let b1 = make_bars(&[100.0, 101.0]);
+    let b2 = make_bars(&[105.0, 106.0]);
+    let dec_zero = run_portfolio(&ir_zero, &[("A", &b1), ("B", &b2)], 0.2).unwrap();
+    for d in &dec_zero {
+        assert!(d.allowed_entries.is_empty(), "expected no entries: {d:?}");
+        assert_eq!(d.blocked_entries.len(), 2);
+        assert_eq!(d.total_exposure_after, 0.0);
+    }
+
+    let mut exec = Executor::new(&ir_zero).unwrap();
+    exec.step(b1[0]).unwrap();
+    assert_eq!(exec.portfolio_bar(), Some((100.0, Some(5), Some(0.0))));
+
+    // 2. Held positions with NaN or <= 0.0 weights fall back to default_position_weight (0.5),
+    // preventing NaN poisoning of current_exposure.
+    let cands = vec![
+        PortfolioCandidate {
+            symbol: "HELD_NAN".into(),
+            rank: 50.0,
+            entry_signal: false,
+            exit_signal: false,
+            in_position: true,
+            position_weight: f64::NAN,
+            score: None,
+        },
+        PortfolioCandidate {
+            symbol: "HELD_ZERO".into(),
+            rank: 40.0,
+            entry_signal: false,
+            exit_signal: false,
+            in_position: true,
+            position_weight: 0.0,
+            score: None,
+        },
+        PortfolioCandidate {
+            symbol: "CAND_NEW".into(),
+            rank: 95.0,
+            entry_signal: true,
+            exit_signal: false,
+            in_position: false,
+            position_weight: -0.1,
+            score: None,
+        },
+    ];
+    // Held exposure = 0.5 + 0.5 = 1.0, so CAND_NEW (fallback 0.5) must be blocked under cap 1.0.
+    let dec = evaluate_portfolio_bar(1_700_000_000, &cands, Some(5), Some(1.0), 0.5);
+    assert!(dec.allowed_entries.is_empty(), "got {dec:?}");
+    assert_eq!(dec.blocked_entries, vec!["CAND_NEW"]);
+    assert!((dec.total_exposure_after - 1.0).abs() < 1e-12);
+}

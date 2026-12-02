@@ -51,6 +51,19 @@ pub fn evaluate_portfolio_bar(
     max_exposure: Option<f64>,
     default_position_weight: f64,
 ) -> PortfolioDecision {
+    let fallback_weight = if default_position_weight.is_finite() && default_position_weight > 0.0 {
+        default_position_weight
+    } else {
+        0.0
+    };
+    let resolve_weight = |w: f64| -> f64 {
+        if w.is_finite() && w > 0.0 {
+            w
+        } else {
+            fallback_weight
+        }
+    };
+
     let mut exits = Vec::new();
     let mut current_exposure = 0.0_f64;
 
@@ -58,7 +71,7 @@ pub fn evaluate_portfolio_bar(
         if c.exit_signal {
             exits.push(c.symbol.clone());
         } else if c.in_position {
-            current_exposure += c.position_weight;
+            current_exposure += resolve_weight(c.position_weight);
         }
     }
     exits.sort();
@@ -85,12 +98,9 @@ pub fn evaluate_portfolio_bar(
             continue;
         }
         selected.push(c.symbol.clone());
-        let w = if c.position_weight > 0.0 {
-            c.position_weight
-        } else {
-            default_position_weight
-        };
+        let w = resolve_weight(c.position_weight);
         if let Some(cap) = max_exposure {
+            let cap = if cap.is_finite() { cap.max(0.0) } else { 0.0 };
             if current_exposure + w > cap + 1e-12 {
                 blocked_entries.push(c.symbol.clone());
                 continue;

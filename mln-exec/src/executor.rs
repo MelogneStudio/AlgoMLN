@@ -424,8 +424,8 @@ impl Executor {
         });
         let max_exposure = p.max_exposure.and_then(|id| {
             let v = num_at(&self.vals, id.0 as usize);
-            if v.is_finite() && v > 0.0 {
-                Some(v)
+            if v.is_finite() {
+                Some(v.max(0.0))
             } else {
                 None
             }
