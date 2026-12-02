@@ -79,3 +79,58 @@ portfolio:
     assert!(e0201.iter().any(|d| d.message.contains("trend")));
     assert!(e0201.iter().any(|d| d.message.contains("portfolio")));
 }
+
+#[test]
+fn score_locals_enforce_shadowing_redefinition_types_and_unused_warnings() {
+    let src = r#"
+outer_unused = close > 0
+score s weight 1:
+    close = 10
+    x = 1
+    x = 2
+    pos = position
+    unused_local = 42
+    outer_unused = 5
+    points x + outer_unused
+"#;
+    let parsed = parse(src);
+    assert!(parsed.diags.is_empty(), "parse diags: {:?}", parsed.diags);
+    let out = check_default(&parsed.program);
+    assert!(!out.is_ok());
+
+    assert!(
+        out.diags
+            .iter()
+            .any(|d| d.code == "E0203" && d.message.contains("close")),
+        "expected E0203 for shadowing builtin `close`: {:?}",
+        out.diags
+    );
+    assert!(
+        out.diags
+            .iter()
+            .any(|d| d.code == "E0201" && d.message.contains('x')),
+        "expected E0201 for redefining `x`: {:?}",
+        out.diags
+    );
+    assert!(
+        out.diags
+            .iter()
+            .any(|d| d.code == "E0300" && d.message.contains("Position")),
+        "expected E0300 for assigning `position`: {:?}",
+        out.diags
+    );
+    assert!(
+        out.diags
+            .iter()
+            .any(|d| d.code == "W0201" && d.message.contains("unused_local")),
+        "expected W0201 for `unused_local`: {:?}",
+        out.diags
+    );
+    assert!(
+        out.diags
+            .iter()
+            .any(|d| d.code == "W0201" && d.message.contains("outer_unused")),
+        "expected W0201 for shadowed outer global `outer_unused`: {:?}",
+        out.diags
+    );
+}

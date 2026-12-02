@@ -472,23 +472,62 @@ impl<'a> Checker<'a> {
                             weight.span,
                         );
                     }
-                    let saved_globals = self.globals.clone();
+                    let scope = HashMap::new();
+                    let mut declared = HashMap::new();
+                    for stmt in &score_blk.body {
+                        if let ScoreStmt::Assign { name, .. } = stmt {
+                            declared.entry(name.name.clone()).or_insert(name.span);
+                        }
+                    }
+                    self.scopes.push(scope);
+                    self.local_declared.push(declared);
                     let mut body = Vec::new();
                     for stmt in &score_blk.body {
                         match stmt {
                             ScoreStmt::Assign { name, value, span } => {
-                                let expr = self.check_expr(value, ambient, None);
-                                self.globals.insert(
-                                    name.name.clone(),
-                                    Binding {
-                                        ty: expr.ty,
-                                        clock: expr.clock,
-                                        const_val: expr.const_val.clone(),
-                                        warmups: expr.warmups.clone(),
-                                        span: name.span,
-                                        used: false,
-                                    },
-                                );
+                                let mut expr = self.check_expr(value, ambient, Some(&name.name));
+                                if matches!(expr.ty, Ty::Position | Ty::Symbol) {
+                                    self.emit_error(
+                                        "E0300",
+                                        format!(
+                                            "values of type `{}` cannot be assigned directly",
+                                            expr.ty
+                                        ),
+                                        expr.span,
+                                    );
+                                    expr = self.err_expr(expr.span);
+                                }
+                                let is_builtin = self.is_builtin(&name.name);
+                                let already_defined = self
+                                    .scopes
+                                    .last()
+                                    .expect("active scope")
+                                    .contains_key(&name.name);
+                                if is_builtin {
+                                    self.emit_error(
+                                        "E0203",
+                                        format!("cannot shadow built-in `{}`", name.name),
+                                        name.span,
+                                    );
+                                } else if already_defined {
+                                    self.emit_error(
+                                        "E0201",
+                                        format!("redefinition of `{}`", name.name),
+                                        name.span,
+                                    );
+                                } else {
+                                    self.scopes.last_mut().expect("active scope").insert(
+                                        name.name.clone(),
+                                        Binding {
+                                            ty: expr.ty,
+                                            clock: expr.clock,
+                                            const_val: expr.const_val.clone(),
+                                            warmups: expr.warmups.clone(),
+                                            span: name.span,
+                                            used: false,
+                                        },
+                                    );
+                                }
                                 body.push(CheckedScoreStmt::Assign {
                                     name: name.name.clone(),
                                     expr,
@@ -595,11 +634,17 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
-                    // Restore outer globals while preserving `used` marks from inside the score block.
-                    let after_globals = std::mem::replace(&mut self.globals, saved_globals);
-                    for (k, b) in &mut self.globals {
-                        if after_globals.get(k).is_some_and(|ab| ab.used) {
-                            b.used = true;
+                    let finished_scope = self.scopes.pop().expect("active scope");
+                    self.local_declared.pop();
+                    if !stmt_has_error(stmt) {
+                        let mut unused_locals: Vec<(Span, String)> = finished_scope
+                            .into_iter()
+                            .filter(|(_, b)| !b.used && b.ty != Ty::Error)
+                            .map(|(name, b)| (b.span, name))
+                            .collect();
+                        unused_locals.sort_by_key(|(s, _)| s.start);
+                        for (span, name) in unused_locals {
+                            self.emit_warning("W0201", format!("unused variable `{name}`"), span);
                         }
                     }
                     checked_stmts.push(CheckedStmt::Score {
