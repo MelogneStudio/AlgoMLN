@@ -251,7 +251,9 @@ impl<'a> Lowerer<'a> {
                                     let val = self.lower_expr(value, self.base_clock)?;
                                     let cond_id = cond
                                         .as_ref()
-                                        .map(|c| self.lower_expr(c, self.base_clock).map(|v| v.node))
+                                        .map(|c| {
+                                            self.lower_expr(c, self.base_clock).map(|v| v.node)
+                                        })
                                         .transpose()?;
                                     clauses.push(IrScoreClause {
                                         kind: IrScoreClauseKind::Points,
@@ -263,7 +265,9 @@ impl<'a> Lowerer<'a> {
                                     let msg = self.lower_expr(message, self.base_clock)?;
                                     let cond_id = cond
                                         .as_ref()
-                                        .map(|c| self.lower_expr(c, self.base_clock).map(|v| v.node))
+                                        .map(|c| {
+                                            self.lower_expr(c, self.base_clock).map(|v| v.node)
+                                        })
                                         .transpose()?;
                                     clauses.push(IrScoreClause {
                                         kind: IrScoreClauseKind::Note,
@@ -275,7 +279,9 @@ impl<'a> Lowerer<'a> {
                                     let msg = self.lower_expr(message, self.base_clock)?;
                                     let cond_id = cond
                                         .as_ref()
-                                        .map(|c| self.lower_expr(c, self.base_clock).map(|v| v.node))
+                                        .map(|c| {
+                                            self.lower_expr(c, self.base_clock).map(|v| v.node)
+                                        })
                                         .transpose()?;
                                     clauses.push(IrScoreClause {
                                         kind: IrScoreClauseKind::Warn,

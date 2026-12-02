@@ -27,7 +27,10 @@ portfolio:
     assert!(out.is_ok(), "check diags: {:?}", out.diags);
     assert!(matches!(out.program.stmts[1], CheckedStmt::Score { .. }));
     assert!(matches!(out.program.stmts[2], CheckedStmt::Score { .. }));
-    assert!(matches!(out.program.stmts[3], CheckedStmt::Portfolio { .. }));
+    assert!(matches!(
+        out.program.stmts[3],
+        CheckedStmt::Portfolio { .. }
+    ));
 }
 
 #[test]

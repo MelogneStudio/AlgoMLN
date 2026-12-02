@@ -531,7 +531,10 @@ impl<'a> Checker<'a> {
                                     if cc.ty != Ty::Bool && cc.ty != Ty::Error {
                                         self.emit_error(
                                             "E0300",
-                                            format!("`note` condition must be Bool, found {}", cc.ty),
+                                            format!(
+                                                "`note` condition must be Bool, found {}",
+                                                cc.ty
+                                            ),
                                             cc.span,
                                         );
                                     }
@@ -561,7 +564,10 @@ impl<'a> Checker<'a> {
                                     if cc.ty != Ty::Bool && cc.ty != Ty::Error {
                                         self.emit_error(
                                             "E0300",
-                                            format!("`warn` condition must be Bool, found {}", cc.ty),
+                                            format!(
+                                                "`warn` condition must be Bool, found {}",
+                                                cc.ty
+                                            ),
                                             cc.span,
                                         );
                                     }
@@ -620,7 +626,10 @@ impl<'a> Checker<'a> {
                         if !matches!(cm.ty, Ty::Num | Ty::Dec | Ty::Error) {
                             self.emit_error(
                                 "E0300",
-                                format!("`portfolio` max_exposure must be numeric, found {}", cm.ty),
+                                format!(
+                                    "`portfolio` max_exposure must be numeric, found {}",
+                                    cm.ty
+                                ),
                                 cm.span,
                             );
                         }

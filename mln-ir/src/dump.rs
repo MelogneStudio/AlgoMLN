@@ -2,9 +2,7 @@ use std::fmt::Write;
 
 use mln_lang::{BinOp, UnOp};
 
-use crate::ir::{
-    IrClock, IrConst, IrGraph, IrNode, IrOp, IrReset, IrScoreClauseKind, IrTrigger,
-};
+use crate::ir::{IrClock, IrConst, IrGraph, IrNode, IrOp, IrReset, IrScoreClauseKind, IrTrigger};
 
 /// Formats an [`IrGraph`] into its canonical deterministic text dump.
 pub fn dump_ir(graph: &IrGraph) -> String {

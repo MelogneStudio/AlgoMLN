@@ -2078,7 +2078,8 @@ mod tests {
 
         let score_out = parse("score vol weight 0.3:\n    a = 1\n    points 20 if a > 0\n    note \"ok\" if a > 0\n    warn \"low\" if a < 0\n");
         assert!(score_out.diags.is_empty(), "diags: {:?}", score_out.diags);
-        let port_out = parse("portfolio:\n    rank weighted_score()\n    take 5\n    max_exposure 0.8\n");
+        let port_out =
+            parse("portfolio:\n    rank weighted_score()\n    take 5\n    max_exposure 0.8\n");
         assert!(port_out.diags.is_empty(), "diags: {:?}", port_out.diags);
     }
 

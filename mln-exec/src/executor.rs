@@ -413,9 +413,7 @@ impl Executor {
     /// defines a `portfolio:` block.
     pub fn portfolio_bar(&self) -> Option<(f64, Option<usize>, Option<f64>)> {
         let p = self.portfolio.as_ref()?;
-        let rank = p
-            .rank
-            .map_or(0.0, |id| num_at(&self.vals, id.0 as usize));
+        let rank = p.rank.map_or(0.0, |id| num_at(&self.vals, id.0 as usize));
         let take = p.take.and_then(|id| {
             let v = num_at(&self.vals, id.0 as usize);
             if v.is_finite() && v >= 0.0 {
@@ -2018,11 +2016,7 @@ fn compile_builtin(
             let h = num(0)?;
             let l = num(1)?;
             let n = const_usize(node, 0, 1)?;
-            Ok((
-                CompiledOp::Nr(h, l),
-                NodeState::Nr(NrWindow::new(n)),
-                init,
-            ))
+            Ok((CompiledOp::Nr(h, l), NodeState::Nr(NrWindow::new(n)), init))
         }
         "base_detect" => {
             expect_ty(node, IrTy::Bool)?;

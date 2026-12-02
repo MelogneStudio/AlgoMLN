@@ -765,11 +765,11 @@ pub fn op_last(x: &[f64], n: usize) -> Vec<f64> {
     if n == 0 {
         return out;
     }
-    for t in 0..x.len() {
+    for (t, slot) in out.iter_mut().enumerate() {
         let start = (t + 1).saturating_sub(n);
         for j in (start..=t).rev() {
             if x[j].is_finite() {
-                out[t] = x[j];
+                *slot = x[j];
                 break;
             }
         }

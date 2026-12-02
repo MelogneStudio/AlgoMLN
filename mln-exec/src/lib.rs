@@ -39,9 +39,7 @@ pub use executor::Executor;
 pub use oracle::{
     eval_oracle, eval_source_oracle, ExecError, OracleOutput, SeriesInputs, ValueSeries,
 };
-pub use portfolio::{
-    evaluate_portfolio_bar, run_portfolio, PortfolioCandidate, PortfolioDecision,
-};
+pub use portfolio::{evaluate_portfolio_bar, run_portfolio, PortfolioCandidate, PortfolioDecision};
 pub use scoring::{Grade, ScoreEvaluator, ScoreRecord};
 pub use state::{
     align_symbol_bars, Bar, BarOutput, ExecutorSnapshot, NodeVal, PositionSide, PositionTracker,
