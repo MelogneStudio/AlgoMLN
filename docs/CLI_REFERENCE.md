@@ -266,6 +266,7 @@ cargo run -p algomln-cli -- data bulk \
   [--symbols <path/to/symbols.txt>] \
   [--symbols-only] \
   [--strict] \
+  [--listing-dates <path/to/EQUITY_L.csv>] \
   [--budget <N>] \
   [--concurrency <N>] \
   [--reference <SYMBOL>] \
@@ -284,6 +285,7 @@ cargo run -p algomln-cli -- data bulk \
 | `--symbols` | No | All universe | Path to a text file with newline-separated trading symbols to prioritize first. |
 | `--symbols-only` | No | Flag | Download/plan only the symbols resolved from `--symbols`, skipping the rest of the universe. Requires `--symbols`. |
 | `--strict` | No | Flag | Fail on any unresolved symbol in `--symbols` instead of warning and continuing. |
+| `--listing-dates` | No | NSE fetch/cache | Local `EQUITY_L.csv` override for listing-date clamping (otherwise cached 24h from NSE). |
 | `--budget` | No | `90000` | Daily request cap for IST day (Dhan hard cap is 100,000). |
 | `--concurrency`| No | `4` | Worker threads across symbols. Request start spacing is strictly enforced at ≥250 ms by the shared rate limiter. |
 | `--dry-run` | No | Flag | Runs the planner without sending HTTP requests. Prints symbol count, planned requests per timeframe, estimated duration at 4 req/s, and budget fit. |

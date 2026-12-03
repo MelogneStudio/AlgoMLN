@@ -38,7 +38,7 @@ pub struct Updater {
 }
 
 impl Updater {
-    fn budget_guard(&self, today: &str) -> Result<(), DataError> {
+    pub(crate) fn budget_guard(&self, today: &str) -> Result<(), DataError> {
         let used = self.catalog.budget_used(today)?;
         if used >= self.budget_cap {
             return Err(DataError::BudgetExhausted {
@@ -80,7 +80,10 @@ impl Updater {
         to: NaiveDate,
         do_reconcile: bool,
     ) -> Result<bool, DataError> {
-        let today = chrono::Utc::now().with_timezone(&Kolkata).date_naive().to_string();
+        let today = chrono::Utc::now()
+            .with_timezone(&Kolkata)
+            .date_naive()
+            .to_string();
         self.budget_guard(&today)?;
         let run = self.catalog.runs_start()?;
         let mut requests = 0;
@@ -130,6 +133,10 @@ impl Updater {
                         Ok(rows) => rows,
                         Err(error)
                             if tf == Tf::D1
+                                && !matches!(
+                                    error,
+                                    DataError::Api(dhan_api::ApiError::DataUnavailable(_))
+                                )
                                 && (request_to - request_from).num_days() + 1 > 1825 =>
                         {
                             eprintln!("daily request failed for {request_from}..={request_to}; retrying in 5-year fallback chunks: {error}");
@@ -179,11 +186,10 @@ impl Updater {
                             .with_timezone(&Kolkata);
                         bars.into_iter()
                             .filter(|b| {
-                                let session_date =
-                                    DateTime::<Utc>::from_timestamp(b.ts, 0)
-                                        .unwrap_or(DateTime::UNIX_EPOCH)
-                                        .with_timezone(&Kolkata)
-                                        .date_naive();
+                                let session_date = DateTime::<Utc>::from_timestamp(b.ts, 0)
+                                    .unwrap_or(DateTime::UNIX_EPOCH)
+                                    .with_timezone(&Kolkata)
+                                    .date_naive();
                                 let ready_at = session_date
                                     .and_hms_opt(16, 0, 0)
                                     .unwrap()
@@ -200,7 +206,9 @@ impl Updater {
                     if saved.is_empty() {
                         continue;
                     }
-                    let existing_all: Vec<Bar> = if let Ok(sid) = self.catalog.series(security_id, tf) {
+                    let existing_all: Vec<Bar> = if let Ok(sid) =
+                        self.catalog.series(security_id, tf)
+                    {
                         let min_ts = saved.iter().map(|b| b.ts).min().unwrap_or(0);
                         let max_ts = saved.iter().map(|b| b.ts).max().unwrap_or(0);
                         let mut q = self
@@ -208,7 +216,9 @@ impl Updater {
                             .conn
                             .prepare("SELECT path FROM partitions WHERE series_id=?1 AND last_ts >= ?2 AND first_ts <= ?3")?;
                         let paths = q
-                            .query_map(rusqlite::params![sid, min_ts, max_ts], |r| r.get::<_, String>(0))?
+                            .query_map(rusqlite::params![sid, min_ts, max_ts], |r| {
+                                r.get::<_, String>(0)
+                            })?
                             .collect::<Result<Vec<_>, _>>()?;
                         let mut all = Vec::new();
                         for rel in paths {

@@ -1,14 +1,17 @@
 use crate::catalog::Catalog;
 use crate::error::DataError;
 use crate::history::HistoryApi;
+use crate::listing::FirstDataCache;
+use crate::session::ts_to_ist_date;
 use crate::store::Store;
 use crate::types::Tf;
-use crate::updater::{plan_requests, Updater, DEFAULT_BUDGET_CAP};
+use crate::updater::{instrument_interval, plan_requests, Updater, DEFAULT_BUDGET_CAP};
 use chrono::NaiveDate;
 use chrono_tz::Asia::Kolkata;
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use dhan_api::ApiError;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Configuration for a `data bulk` run.
 #[derive(Clone, Debug)]
@@ -38,6 +41,8 @@ pub struct BulkConfig {
     pub strict: bool,
     /// Optional map of uppercased symbol -> exclusion reason from scrip master parsing.
     pub excluded_reasons: HashMap<String, String>,
+    /// Optional map of `SECURITY_ID -> listing_date` joined by ISIN from NSE `EQUITY_L.csv`.
+    pub listing_dates: HashMap<String, NaiveDate>,
 }
 
 impl BulkConfig {
@@ -56,6 +61,7 @@ impl BulkConfig {
             concurrency: 1,
             strict: false,
             excluded_reasons: HashMap::new(),
+            listing_dates: HashMap::new(),
         }
     }
 }
@@ -65,6 +71,9 @@ impl BulkConfig {
 pub struct BulkReport {
     pub symbols_completed: usize,
     pub symbols_total: usize,
+    pub symbols_clamped: usize,
+    pub symbols_bisected: usize,
+    pub symbols_failed: usize,
     pub requests_used: u64,
     pub failures: u64,
     /// Planned request count per timeframe, populated on `--dry-run`.
@@ -93,7 +102,10 @@ pub struct BulkDownloader<F: Fn() -> Box<dyn HistoryApi>> {
 
 impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
     fn today(&self) -> String {
-        chrono::Utc::now().with_timezone(&Kolkata).date_naive().to_string()
+        chrono::Utc::now()
+            .with_timezone(&Kolkata)
+            .date_naive()
+            .to_string()
     }
 
     /// Resolve the processing order: priority symbols first (in file order),
@@ -149,21 +161,222 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
         Ok(out)
     }
 
+    fn first_data_cache_path(&self) -> PathBuf {
+        self.store_root.join("first_data_dates.json")
+    }
+
+    fn effective_from_for(
+        &self,
+        id: &str,
+        tf: Tf,
+        cache: &FirstDataCache,
+    ) -> (NaiveDate, Option<NaiveDate>) {
+        let mut eff = self.config.from;
+        let listing = self.config.listing_dates.get(id).copied();
+        if let Some(ld) = listing {
+            if ld > eff {
+                eff = ld;
+            }
+        }
+        if let Some(cached) = cache.get(id, tf.as_str()) {
+            if cached > eff {
+                eff = cached;
+            }
+        }
+        (eff, listing)
+    }
+
+    fn probe_window(
+        updater: &mut Updater,
+        id: &str,
+        tf: Tf,
+        instrument: &str,
+        probe_from: NaiveDate,
+        probe_to: NaiveDate,
+        today: &str,
+    ) -> Result<Option<NaiveDate>, DataError> {
+        updater.budget_guard(today)?;
+        let res = if tf == Tf::D1 {
+            updater.client.daily(id, instrument, probe_from, probe_to)
+        } else {
+            updater.client.intraday(
+                id,
+                instrument,
+                instrument_interval(tf),
+                probe_from,
+                probe_to,
+            )
+        };
+        updater.catalog.budget_add(today, 1)?;
+        match res {
+            Ok(bars) if bars.is_empty() => Ok(None),
+            Ok(bars) => Ok(bars.iter().map(|b| ts_to_ist_date(b.ts)).min()),
+            Err(DataError::Api(ApiError::DataUnavailable(_))) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn bisect_first_data_date(
+        updater: &mut Updater,
+        id: &str,
+        tf: Tf,
+        instrument: &str,
+        from: NaiveDate,
+        search_hi: NaiveDate,
+        today: &str,
+    ) -> Result<NaiveDate, DataError> {
+        let recent_start = (search_hi - chrono::Days::new(7)).max(from);
+        let Some(first_recent) =
+            Self::probe_window(updater, id, tf, instrument, recent_start, search_hi, today)?
+        else {
+            return Err(DataError::Api(ApiError::DataUnavailable(format!(
+                "no data available in recent window {recent_start}..={search_hi}"
+            ))));
+        };
+
+        let mut lo = from;
+        let mut hi = first_recent;
+        let mut best = first_recent;
+
+        while hi > lo {
+            let half = ((hi - lo).num_days() / 2) as u64;
+            let mid = lo + chrono::Days::new(half);
+            let probe_to = (mid + chrono::Days::new(7)).min(search_hi);
+            match Self::probe_window(updater, id, tf, instrument, mid, probe_to, today)? {
+                Some(first_mid) => {
+                    if first_mid < best {
+                        best = first_mid;
+                    }
+                    hi = mid;
+                }
+                None => {
+                    lo = (mid + chrono::Days::new(1)).min(hi);
+                }
+            }
+        }
+
+        if lo < best {
+            let probe_to = (lo + chrono::Days::new(7)).min(search_hi);
+            if let Some(first_edge) =
+                Self::probe_window(updater, id, tf, instrument, lo, probe_to, today)?
+            {
+                if first_edge < best {
+                    best = first_edge;
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_symbol_tf(
+        &self,
+        updater: &mut Updater,
+        id: &str,
+        symbol: &str,
+        instrument: &str,
+        tf: Tf,
+        today: &str,
+        today_date: NaiveDate,
+        cache: &Mutex<FirstDataCache>,
+        cache_path: &Path,
+        clamped_set: &Mutex<HashSet<String>>,
+        bisected_set: &Mutex<HashSet<String>>,
+    ) -> Result<(), DataError> {
+        let (effective_from, listing_date) = {
+            let guard = cache.lock().unwrap();
+            self.effective_from_for(id, tf, &guard)
+        };
+        if let Some(ld) = listing_date {
+            if ld > self.config.from && clamped_set.lock().unwrap().insert(id.to_string()) {
+                eprintln!(
+                    "clamped {symbol} ({id}) from {} to listing date {ld}",
+                    self.config.from
+                );
+            }
+        }
+        if effective_from > self.config.to {
+            return Ok(());
+        }
+
+        match updater.update_without_reconcile(id, tf, instrument, effective_from, self.config.to) {
+            Ok(_) => {
+                if let Some(ld) = listing_date {
+                    if ld > self.config.from {
+                        let mut guard = cache.lock().unwrap();
+                        if guard.get(id, tf.as_str()).is_none() {
+                            guard.insert(id, tf.as_str(), effective_from);
+                            let _ = guard.save(cache_path);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Err(DataError::Api(ApiError::DataUnavailable(_))) => {
+                let search_hi = today_date.max(self.config.to);
+                let discovered = Self::bisect_first_data_date(
+                    updater,
+                    id,
+                    tf,
+                    instrument,
+                    effective_from,
+                    search_hi,
+                    today,
+                )?;
+                {
+                    let mut guard = cache.lock().unwrap();
+                    guard.insert(id, tf.as_str(), discovered);
+                    let _ = guard.save(cache_path);
+                }
+                bisected_set.lock().unwrap().insert(id.to_string());
+                eprintln!(
+                    "bisected {symbol} ({id}) {}: earliest data {discovered}",
+                    tf.as_str()
+                );
+                if discovered <= self.config.to {
+                    updater.update_without_reconcile(
+                        id,
+                        tf,
+                        instrument,
+                        discovered,
+                        self.config.to,
+                    )?;
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Compute the planned request count per timeframe without sending anything.
     pub fn dry_run(&self) -> Result<BulkReport, DataError> {
         let cat = Catalog::open(&self.catalog_path)?;
         let order = self.order(&cat)?;
+        let cache = FirstDataCache::load(&self.first_data_cache_path());
+        let mut clamped_syms = HashSet::new();
         let mut report = BulkReport {
             symbols_total: order.len(),
             ..Default::default()
         };
         for tf in &self.config.tfs {
             let mut total = 0usize;
-            for (id, _, _) in &order {
-                total += plan_requests(&cat, id, *tf, self.config.from, self.config.to)?;
+            for (id, symbol, _) in &order {
+                let (eff_from, listing) = self.effective_from_for(id, *tf, &cache);
+                if let Some(ld) = listing {
+                    if ld > self.config.from && clamped_syms.insert(id.clone()) {
+                        eprintln!(
+                            "clamped {symbol} ({id}) from {} to listing date {ld}",
+                            self.config.from
+                        );
+                    }
+                }
+                if eff_from <= self.config.to {
+                    total += plan_requests(&cat, id, *tf, eff_from, self.config.to)?;
+                }
             }
             report.planned.push((tf.as_str().to_string(), total));
         }
+        report.symbols_clamped = clamped_syms.len();
         Ok(report)
     }
 
@@ -195,6 +408,12 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
         };
         let start = std::time::Instant::now();
         let today = self.today();
+        let today_date = chrono::Utc::now().with_timezone(&Kolkata).date_naive();
+        let cache_path = self.first_data_cache_path();
+        let cache = Mutex::new(FirstDataCache::load(&cache_path));
+        let clamped_set = Mutex::new(HashSet::new());
+        let bisected_set = Mutex::new(HashSet::new());
+        let failed_set = Mutex::new(HashSet::new());
         let mut report = BulkReport {
             symbols_total: order.len(),
             ..Default::default()
@@ -230,7 +449,19 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                     budget_cap: self.config.budget_cap,
                 };
                 let before = updater.catalog.budget_used(&today)?;
-                let outcome = updater.update_without_reconcile(id, *tf, instrument, self.config.from, self.config.to);
+                let outcome = self.fetch_symbol_tf(
+                    &mut updater,
+                    id,
+                    symbol,
+                    instrument,
+                    *tf,
+                    &today,
+                    today_date,
+                    &cache,
+                    &cache_path,
+                    &clamped_set,
+                    &bisected_set,
+                );
                 let after = updater.catalog.budget_used(&today)?;
                 report.requests_used += after.saturating_sub(before);
                 match outcome {
@@ -248,6 +479,7 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                         return Err(e);
                     }
                     Err(e) => {
+                        failed_set.lock().unwrap().insert(id.clone());
                         let cat = Catalog::open(&self.catalog_path)?;
                         let next_retry = chrono::Utc::now().with_timezone(&Kolkata).date_naive()
                             + chrono::Days::new(self.config.failure_backoff_days);
@@ -282,6 +514,9 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                 });
             }
         }
+        report.symbols_clamped = clamped_set.into_inner().unwrap().len();
+        report.symbols_bisected = bisected_set.into_inner().unwrap().len();
+        report.symbols_failed = failed_set.into_inner().unwrap().len();
         Ok(report)
     }
 
@@ -317,6 +552,12 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
         let total = order.len();
         let start = std::time::Instant::now();
         let today = self.today();
+        let today_date = chrono::Utc::now().with_timezone(&Kolkata).date_naive();
+        let cache_path = self.first_data_cache_path();
+        let cache = Mutex::new(FirstDataCache::load(&cache_path));
+        let clamped_set = Mutex::new(HashSet::new());
+        let bisected_set = Mutex::new(HashSet::new());
+        let failed_set = Mutex::new(HashSet::new());
         let mut initial = BulkReport {
             symbols_total: total,
             ..Default::default()
@@ -388,12 +629,18 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                                 }
                             };
                             let before = updater.catalog.budget_used(&today).unwrap_or(0);
-                            let outcome = updater.update_without_reconcile(
+                            let outcome = self.fetch_symbol_tf(
+                                &mut updater,
                                 id,
-                                *tf,
+                                symbol,
                                 instrument,
-                                self.config.from,
-                                self.config.to,
+                                *tf,
+                                &today,
+                                today_date,
+                                &cache,
+                                &cache_path,
+                                &clamped_set,
+                                &bisected_set,
                             );
                             let after = updater
                                 .catalog
@@ -422,8 +669,11 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                                     stop_all.store(true, Ordering::SeqCst);
                                 }
                                 Err(e) => {
+                                    failed_set.lock().unwrap().insert(id.clone());
                                     if let Ok(cat) = Catalog::open(&self.catalog_path) {
-                                        let next_retry = chrono::Utc::now().with_timezone(&Kolkata).date_naive()
+                                        let next_retry = chrono::Utc::now()
+                                            .with_timezone(&Kolkata)
+                                            .date_naive()
                                             + chrono::Days::new(self.config.failure_backoff_days);
                                         let _ = cat.record_failure(
                                             id,
@@ -482,7 +732,11 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
         if let Some(e) = fatal.lock().unwrap().take() {
             return Err(e);
         }
-        Ok(report.into_inner().unwrap())
+        let mut final_report = report.into_inner().unwrap();
+        final_report.symbols_clamped = clamped_set.into_inner().unwrap().len();
+        final_report.symbols_bisected = bisected_set.into_inner().unwrap().len();
+        final_report.symbols_failed = failed_set.into_inner().unwrap().len();
+        Ok(final_report)
     }
 }
 

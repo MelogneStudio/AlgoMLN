@@ -50,7 +50,10 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             for row in cat.quality_rows()? {
-                println!("quality {} {} {} {}", row.symbol, row.tf, row.date, row.kind);
+                println!(
+                    "quality {} {} {} {}",
+                    row.symbol, row.tf, row.date, row.kind
+                );
             }
         }
         "verify" => {
@@ -83,7 +86,10 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(|e| format!("failed to compile strategy {strat_path}: {e}"))?;
                 prog.strategy().trade_in.clone()
             } else if let Some(syms) = opts.get("--symbols") {
-                if let Some(rest) = syms.strip_prefix("INDEX ").or_else(|| syms.strip_prefix("index ")) {
+                if let Some(rest) = syms
+                    .strip_prefix("INDEX ")
+                    .or_else(|| syms.strip_prefix("index "))
+                {
                     algomln::ast::TradeIn::Index(rest.trim().to_string())
                 } else if let Some(idx) = algomln_data::IndexAlias::from_keyword(syms) {
                     algomln::ast::TradeIn::Index(idx.dsl_keyword().to_string())
@@ -97,7 +103,10 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                     )
                 }
             } else {
-                return Err("data update requires --symbols A,B or --index <alias> or --strategy <file>".into());
+                return Err(
+                    "data update requires --symbols A,B or --index <alias> or --strategy <file>"
+                        .into(),
+                );
             };
 
             let (resolved_instruments, report) = resolver
@@ -163,7 +172,11 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             if did_work {
                 println!("updated {} for {} symbol(s)", tf.as_str(), symbols.len())
             } else {
-                println!("already up to date: {} symbol(s) {}", symbols.len(), tf.as_str())
+                println!(
+                    "already up to date: {} symbol(s) {}",
+                    symbols.len(),
+                    tf.as_str()
+                )
             }
         }
         "import" => {
@@ -286,6 +299,16 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| format!("invalid --concurrency: {e}"))?
                 .unwrap_or(4)
                 .max(1);
+            let today_date = Utc::now().with_timezone(&Kolkata).date_naive();
+            let listing_cache = root.join("equity_l.csv");
+            let listing_by_isin = algomln_data::load_listing_dates(
+                &listing_cache,
+                opts.get("--listing-dates").map(std::path::Path::new),
+                today_date,
+            )?;
+            let listing_dates =
+                algomln_data::join_listing_dates_by_isin(&parsed.isin_by_id, &listing_by_isin);
+
             let mut config = BulkConfig::new(from, to, tfs);
             config.budget_cap = budget_cap;
             config.priority_symbols = priority_symbols;
@@ -294,6 +317,7 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             config.concurrency = concurrency;
             config.strict = opts.contains_key("--strict");
             config.excluded_reasons = parsed.excluded_reasons;
+            config.listing_dates = listing_dates;
             let db = db.clone();
             let root = root.clone();
             let (client, base) = client()?;
@@ -332,7 +356,10 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 let today = Utc::now().with_timezone(&Kolkata).date_naive().to_string();
                 let remaining = cat.budget_used(&today)?;
                 let budget_left = budget_cap.saturating_sub(remaining);
-                println!("dry-run: {} symbols", report.symbols_total);
+                println!(
+                    "dry-run: {} symbols (clamped {})",
+                    report.symbols_total, report.symbols_clamped
+                );
                 let mut total = 0usize;
                 for (tf, n) in &report.planned {
                     let minutes = (*n as f64) / 4.0 / 60.0;
@@ -352,11 +379,14 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             eprintln!();
             let today = Utc::now().with_timezone(&Kolkata).date_naive().to_string();
             println!(
-                "bulk finished: {}/{} symbols | requests used {} | failures {} | budget {}/{}",
+                "bulk finished: {}/{} symbols | clamped {} | bisected {} | failed {} (total failures {}) | requests used {} | budget {}/{}",
                 report.symbols_completed,
                 report.symbols_total,
-                report.requests_used,
+                report.symbols_clamped,
+                report.symbols_bisected,
+                report.symbols_failed,
                 report.failures,
+                report.requests_used,
                 cat.budget_used(&today)?,
                 budget_cap,
             );

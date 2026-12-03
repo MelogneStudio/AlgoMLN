@@ -1,6 +1,6 @@
 use super::*;
-use dhan_api::Scrip;
 use chrono::TimeZone;
+use dhan_api::Scrip;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -26,13 +26,7 @@ impl HistoryApi for CountingHistory {
         Ok(Vec::new())
     }
 
-    fn daily(
-        &self,
-        _: &str,
-        _: &str,
-        _: NaiveDate,
-        _: NaiveDate,
-    ) -> Result<Vec<Bar>, DataError> {
+    fn daily(&self, _: &str, _: &str, _: NaiveDate, _: NaiveDate) -> Result<Vec<Bar>, DataError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(Vec::new())
     }
@@ -408,11 +402,7 @@ fn daily_candle_with_midnight_timestamp_preserves_session_date() {
     let db = root.join("catalog.sqlite");
     let d = NaiveDate::from_ymd_opt(2020, 1, 2).unwrap();
     // Midnight UTC: 2020-01-02 00:00:00 UTC (05:30:00 IST)
-    let ts = d
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp();
+    let ts = d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
     let mut cat = Catalog::open(&db).unwrap();
     cat.refresh_instruments(
         &[Scrip {
@@ -886,9 +876,7 @@ fn dry_run_reports_per_tf_plan_and_sends_zero_requests() {
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
     let bulk = BulkDownloader {
-        make_client: move || {
-            Box::new(CountingHistory { calls: c.clone() }) as Box<dyn HistoryApi>
-        },
+        make_client: move || Box::new(CountingHistory { calls: c.clone() }) as Box<dyn HistoryApi>,
         catalog_path: db.clone(),
         store_root: root.clone(),
         config: BulkConfig::new(from, to, vec![Tf::D1, Tf::M1]),
@@ -1056,7 +1044,10 @@ fn bulk_stops_at_soft_cap_and_budget_survives_restart() {
     cat.refresh_instruments(&[scrip("1", "AAA"), scrip("2", "BBB")], 0)
         .unwrap();
     // Pre-seed today's budget so the cap is reached after the first symbol.
-    let today = chrono::Utc::now().with_timezone(&Kolkata).date_naive().to_string();
+    let today = chrono::Utc::now()
+        .with_timezone(&Kolkata)
+        .date_naive()
+        .to_string();
     cat.budget_add(&today, 1).unwrap();
     drop(cat);
     let from = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
@@ -1165,11 +1156,19 @@ fn last_complete_bar_daily_cutoff_regression() {
         .timestamp();
     let res_before = last_complete_bar(before_cutoff, Tf::D1, 0, 0);
     let expected_before = Kolkata
-        .from_local_datetime(&NaiveDate::from_ymd_opt(2024, 6, 9).unwrap().and_hms_opt(9, 15, 0).unwrap())
+        .from_local_datetime(
+            &NaiveDate::from_ymd_opt(2024, 6, 9)
+                .unwrap()
+                .and_hms_opt(9, 15, 0)
+                .unwrap(),
+        )
         .single()
         .unwrap()
         .timestamp();
-    assert_eq!(res_before, expected_before, "before 16:00 cutoff should return yesterday 09:15 IST");
+    assert_eq!(
+        res_before, expected_before,
+        "before 16:00 cutoff should return yesterday 09:15 IST"
+    );
 
     // 16:05 IST (after 16:00 cutoff)
     let after_cutoff = Kolkata
@@ -1183,7 +1182,10 @@ fn last_complete_bar_daily_cutoff_regression() {
         .single()
         .unwrap()
         .timestamp();
-    assert_eq!(res_after, expected_after, "after 16:00 cutoff should return today 09:15 IST");
+    assert_eq!(
+        res_after, expected_after,
+        "after 16:00 cutoff should return today 09:15 IST"
+    );
 }
 
 #[test]
@@ -1191,7 +1193,8 @@ fn bulk_concurrent_does_not_generate_false_orphans() {
     let root = temp("bulk-concurrent");
     let db = root.join("catalog.sqlite");
     let mut cat = Catalog::open(&db).unwrap();
-    cat.refresh_instruments(&[scrip("1", "AAA"), scrip("2", "BBB")], 0).unwrap();
+    cat.refresh_instruments(&[scrip("1", "AAA"), scrip("2", "BBB")], 0)
+        .unwrap();
     drop(cat);
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1204,7 +1207,11 @@ fn bulk_concurrent_does_not_generate_false_orphans() {
     let bulk = BulkDownloader {
         make_client: {
             let calls = calls.clone();
-            move || Box::new(CountingHistory { calls: calls.clone() })
+            move || {
+                Box::new(CountingHistory {
+                    calls: calls.clone(),
+                })
+            }
         },
         catalog_path: db.clone(),
         store_root: root.clone(),
@@ -1223,7 +1230,10 @@ fn bulk_concurrent_does_not_generate_false_orphans() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(orphans, 0, "concurrent downloads should not flag sibling files as orphans");
+    assert_eq!(
+        orphans, 0,
+        "concurrent downloads should not flag sibling files as orphans"
+    );
     let _ = fs::remove_dir_all(root);
 }
 
@@ -1251,28 +1261,58 @@ fn kway_merge_deterministic_symbol_tie_break() {
     fs::create_dir_all(&root).unwrap();
     let db = root.join("catalog.sqlite");
     let mut cat = Catalog::open(&db).unwrap();
-    cat.refresh_instruments(&[scrip("1", "AAPL"), scrip("2", "MSFT")], 0).unwrap();
+    cat.refresh_instruments(&[scrip("1", "AAPL"), scrip("2", "MSFT")], 0)
+        .unwrap();
     let store = Store::new(&root);
     let mon = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
-    let ts = Kolkata.from_local_datetime(&mon.and_hms_opt(9, 15, 0).unwrap()).single().unwrap().timestamp();
-    let bar_a = Bar { ts, open: 10.0, high: 11.0, low: 9.0, close: 10.5, volume: 100.0 };
-    let bar_m = Bar { ts, open: 20.0, high: 21.0, low: 19.0, close: 20.5, volume: 200.0 };
+    let ts = Kolkata
+        .from_local_datetime(&mon.and_hms_opt(9, 15, 0).unwrap())
+        .single()
+        .unwrap()
+        .timestamp();
+    let bar_a = Bar {
+        ts,
+        open: 10.0,
+        high: 11.0,
+        low: 9.0,
+        close: 10.5,
+        volume: 100.0,
+    };
+    let bar_m = Bar {
+        ts,
+        open: 20.0,
+        high: 21.0,
+        low: 19.0,
+        close: 20.5,
+        volume: 200.0,
+    };
     let parts_a = store.write_partitions("1", Tf::M1, &[bar_a]).unwrap();
     let parts_m = store.write_partitions("2", Tf::M1, &[bar_m]).unwrap();
     let sid_a = cat.series_for_import("1", Tf::M1).unwrap();
     let sid_m = cat.series_for_import("2", Tf::M1).unwrap();
-    for p in &parts_a { cat.record_partition(sid_a, &store, p).unwrap(); }
-    for p in &parts_m { cat.record_partition(sid_m, &store, p).unwrap(); }
+    for p in &parts_a {
+        cat.record_partition(sid_a, &store, p).unwrap();
+    }
+    for p in &parts_m {
+        cat.record_partition(sid_m, &store, p).unwrap();
+    }
     cat.record_session(sid_a, mon, ts, ts, 1).unwrap();
     cat.record_session(sid_m, mon, ts, ts, 1).unwrap();
-    cat.record_coverage("1", Tf::M1, ts - 60, ts + 3600, "data").unwrap();
-    cat.record_coverage("2", Tf::M1, ts - 60, ts + 3600, "data").unwrap();
+    cat.record_coverage("1", Tf::M1, ts - 60, ts + 3600, "data")
+        .unwrap();
+    cat.record_coverage("2", Tf::M1, ts - 60, ts + 3600, "data")
+        .unwrap();
     drop(cat);
 
     let source = CatalogSource::new(Store::new(&root), &db);
     let syms = vec!["MSFT".to_string(), "AAPL".to_string()]; // unsorted input
-    let range = algomln::sim::DateRange { from: Some(ts), to: Some(ts) };
-    let stream = source.open(&syms, algomln::sim::Timeframe::M1, range).unwrap();
+    let range = algomln::sim::DateRange {
+        from: Some(ts),
+        to: Some(ts),
+    };
+    let stream = source
+        .open(&syms, algomln::sim::Timeframe::M1, range)
+        .unwrap();
     let results: Vec<_> = stream.map(|r| r.unwrap()).collect();
     assert_eq!(results.len(), 2);
     // Even though both have identical timestamp, AAPL must come before MSFT due to symbol tie-break
@@ -1287,7 +1327,11 @@ fn write_partitions_checksum_matches_file_content() {
     fs::create_dir_all(&root).unwrap();
     let store = Store::new(&root);
     let mon = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
-    let ts = Kolkata.from_local_datetime(&mon.and_hms_opt(9, 15, 0).unwrap()).single().unwrap().timestamp();
+    let ts = Kolkata
+        .from_local_datetime(&mon.and_hms_opt(9, 15, 0).unwrap())
+        .single()
+        .unwrap()
+        .timestamp();
     let bars: Vec<Bar> = (0..100)
         .map(|i| Bar {
             ts: ts + i * 60,
@@ -1304,7 +1348,10 @@ fn write_partitions_checksum_matches_file_content() {
         let full_path = store.root.join(&p.path);
         let actual_bytes = fs::read(&full_path).unwrap();
         let expected_hash = format!("{:x}", Sha256::digest(&actual_bytes));
-        assert_eq!(p.checksum, expected_hash, "streaming checksum must match on-disk file sha256");
+        assert_eq!(
+            p.checksum, expected_hash,
+            "streaming checksum must match on-disk file sha256"
+        );
     }
     let _ = fs::remove_dir_all(root);
 }
@@ -1315,7 +1362,10 @@ fn catalog_schema_composite_indexes_exist() {
     fs::create_dir_all(&root).unwrap();
     let db = root.join("catalog.sqlite");
     let cat = Catalog::open(&db).unwrap();
-    let mut stmt = cat.conn.prepare("SELECT name FROM sqlite_master WHERE type='index'").unwrap();
+    let mut stmt = cat
+        .conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='index'")
+        .unwrap();
     let indexes: Vec<String> = stmt
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -1341,7 +1391,9 @@ fn store_path_traversal_is_rejected() {
     };
     for bad_id in &["../evil", "foo/bar", "evil\\traversal", "..", ".hidden", ""] {
         assert!(
-            store.write_partitions(bad_id, Tf::M1, &[bar.clone()]).is_err(),
+            store
+                .write_partitions(bad_id, Tf::M1, &[bar.clone()])
+                .is_err(),
             "write_partitions must reject bad id: {bad_id}"
         );
         assert!(
@@ -1370,5 +1422,300 @@ fn test_concurrent_catalog_open() {
     for h in handles {
         h.join().unwrap();
     }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn bulk_clamps_to_listing_date_only_when_after_from() {
+    struct CaptureFromHistory {
+        seen_froms: std::sync::Mutex<Vec<(String, NaiveDate, NaiveDate)>>,
+    }
+    impl HistoryApi for CaptureFromHistory {
+        fn intraday(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: NaiveDate,
+            _: NaiveDate,
+        ) -> Result<Vec<Bar>, DataError> {
+            Ok(Vec::new())
+        }
+
+        fn daily(
+            &self,
+            id: &str,
+            _: &str,
+            from: NaiveDate,
+            to: NaiveDate,
+        ) -> Result<Vec<Bar>, DataError> {
+            self.seen_froms
+                .lock()
+                .unwrap()
+                .push((id.to_string(), from, to));
+            let mut bars = Vec::new();
+            let mut d = from;
+            while d <= to {
+                bars.push(Bar {
+                    ts: local_midnight(d) + 33300,
+                    open: 100.0,
+                    high: 101.0,
+                    low: 99.0,
+                    close: 100.5,
+                    volume: 1000.0,
+                });
+                d += chrono::TimeDelta::days(1);
+            }
+            Ok(bars)
+        }
+    }
+
+    let root = temp("bulk-clamp-listing");
+    let db = root.join("catalog.sqlite");
+    let mut cat = Catalog::open(&db).unwrap();
+    cat.refresh_instruments(&[scrip("1", "NEWCO"), scrip("2", "OLDCO")], 0)
+        .unwrap();
+    drop(cat);
+
+    let from = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+    let to = NaiveDate::from_ymd_opt(2024, 6, 30).unwrap();
+    let mut cfg = BulkConfig::new(from, to, vec![Tf::D1]);
+    // NEWCO listed after --from -> clamped; OLDCO listed before --from -> unchanged
+    cfg.listing_dates
+        .insert("1".into(), NaiveDate::from_ymd_opt(2024, 4, 15).unwrap());
+    cfg.listing_dates
+        .insert("2".into(), NaiveDate::from_ymd_opt(2008, 10, 6).unwrap());
+
+    let hist = Arc::new(CaptureFromHistory {
+        seen_froms: std::sync::Mutex::new(Vec::new()),
+    });
+    let hist_clone = hist.clone();
+    let bulk = BulkDownloader {
+        make_client: move || {
+            struct Wrap(Arc<CaptureFromHistory>);
+            impl HistoryApi for Wrap {
+                fn intraday(
+                    &self,
+                    s: &str,
+                    i: &str,
+                    iv: &str,
+                    f: NaiveDate,
+                    t: NaiveDate,
+                ) -> Result<Vec<Bar>, DataError> {
+                    self.0.intraday(s, i, iv, f, t)
+                }
+                fn daily(
+                    &self,
+                    s: &str,
+                    i: &str,
+                    f: NaiveDate,
+                    t: NaiveDate,
+                ) -> Result<Vec<Bar>, DataError> {
+                    self.0.daily(s, i, f, t)
+                }
+            }
+            Box::new(Wrap(hist_clone.clone()))
+        },
+        catalog_path: db,
+        store_root: root.clone(),
+        config: cfg,
+        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+
+    let report = bulk.run(|_| {}).unwrap();
+    assert_eq!(report.symbols_clamped, 1);
+    assert_eq!(report.symbols_bisected, 0);
+    assert_eq!(report.symbols_completed, 2);
+
+    let seen = hist.seen_froms.lock().unwrap();
+    assert!(seen
+        .iter()
+        .any(|(id, f, _)| id == "1" && *f == NaiveDate::from_ymd_opt(2024, 4, 15).unwrap()));
+    assert!(seen.iter().any(|(id, f, _)| id == "2" && *f == from));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn bulk_bisects_on_data_unavailable_caches_result_and_skips_non_unavailable() {
+    struct MockListingHistory {
+        true_listing: HashMap<String, NaiveDate>,
+        calls: std::sync::Mutex<Vec<(String, NaiveDate, NaiveDate)>>,
+    }
+    impl HistoryApi for MockListingHistory {
+        fn intraday(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: NaiveDate,
+            _: NaiveDate,
+        ) -> Result<Vec<Bar>, DataError> {
+            Ok(Vec::new())
+        }
+
+        fn daily(
+            &self,
+            id: &str,
+            _: &str,
+            from: NaiveDate,
+            to: NaiveDate,
+        ) -> Result<Vec<Bar>, DataError> {
+            self.calls.lock().unwrap().push((id.to_string(), from, to));
+            if id == "ERR_SRV" {
+                return Err(dhan_api::ApiError::Server("boom".into()).into());
+            }
+            if id == "DEAD" {
+                return Err(dhan_api::ApiError::DataUnavailable("dead".into()).into());
+            }
+            let listed = self.true_listing[id];
+            if from < listed {
+                return Err(dhan_api::ApiError::DataUnavailable("pre-listing".into()).into());
+            }
+            let mut bars = Vec::new();
+            let mut d = from.max(listed);
+            while d <= to {
+                bars.push(Bar {
+                    ts: local_midnight(d) + 33300,
+                    open: 100.0,
+                    high: 101.0,
+                    low: 99.0,
+                    close: 100.5,
+                    volume: 1000.0,
+                });
+                d += chrono::TimeDelta::days(1);
+            }
+            Ok(bars)
+        }
+    }
+
+    let root = temp("bulk-bisect");
+    let db = root.join("catalog.sqlite");
+    let mut cat = Catalog::open(&db).unwrap();
+    cat.refresh_instruments(
+        &[
+            scrip("REIT1", "BAGMANE"),
+            scrip("DEAD", "DEADCO"),
+            scrip("ERR_SRV", "SRVCO"),
+        ],
+        0,
+    )
+    .unwrap();
+    drop(cat);
+
+    let true_start = NaiveDate::from_ymd_opt(2023, 6, 15).unwrap();
+    let from = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+    let to = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+
+    let mut true_listing = HashMap::new();
+    true_listing.insert("REIT1".to_string(), true_start);
+
+    let mock = Arc::new(MockListingHistory {
+        true_listing,
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let mock_clone = mock.clone();
+    let cfg = BulkConfig::new(from, to, vec![Tf::D1]);
+    let bulk = BulkDownloader {
+        make_client: move || {
+            struct Wrap(Arc<MockListingHistory>);
+            impl HistoryApi for Wrap {
+                fn intraday(
+                    &self,
+                    s: &str,
+                    i: &str,
+                    iv: &str,
+                    f: NaiveDate,
+                    t: NaiveDate,
+                ) -> Result<Vec<Bar>, DataError> {
+                    self.0.intraday(s, i, iv, f, t)
+                }
+                fn daily(
+                    &self,
+                    s: &str,
+                    i: &str,
+                    f: NaiveDate,
+                    t: NaiveDate,
+                ) -> Result<Vec<Bar>, DataError> {
+                    self.0.daily(s, i, f, t)
+                }
+            }
+            Box::new(Wrap(mock_clone.clone()))
+        },
+        catalog_path: db.clone(),
+        store_root: root.clone(),
+        config: cfg.clone(),
+        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+
+    let report = bulk.run(|_| {}).unwrap();
+    assert_eq!(report.symbols_bisected, 1);
+    assert_eq!(report.symbols_completed, 1);
+    assert_eq!(report.symbols_failed, 2);
+
+    let calls = mock.calls.lock().unwrap();
+    // ERR_SRV gets 1 attempt (+ 5y chunk fallback because > 5y) but NEVER bisects
+    let srv_calls: Vec<_> = calls.iter().filter(|(id, _, _)| id == "ERR_SRV").collect();
+    assert!(
+        srv_calls.len() <= 3,
+        "non-unavailable error must not bisect: {srv_calls:?}"
+    );
+    // DEAD gets 1 initial attempt (+ 5y? no, DataUnavailable skips 5y fallback) + 1 recent probe = 2 calls
+    let dead_calls: Vec<_> = calls.iter().filter(|(id, _, _)| id == "DEAD").collect();
+    assert_eq!(dead_calls.len(), 2, "DEAD calls: {dead_calls:?}");
+
+    // Verify first_data_dates.json was persisted with REIT1:1d = 2023-06-15
+    let persisted = FirstDataCache::load(&root.join("first_data_dates.json"));
+    assert_eq!(persisted.get("REIT1", "1d"), Some(true_start));
+    drop(calls);
+
+    // Rerun skips probing for REIT1 completely!
+    mock.calls.lock().unwrap().clear();
+    let cfg_rerun = BulkConfig::new(from, to, vec![Tf::D1]);
+    let mock_clone2 = mock.clone();
+    let bulk_rerun = BulkDownloader {
+        make_client: move || {
+            struct Wrap(Arc<MockListingHistory>);
+            impl HistoryApi for Wrap {
+                fn intraday(
+                    &self,
+                    s: &str,
+                    i: &str,
+                    iv: &str,
+                    f: NaiveDate,
+                    t: NaiveDate,
+                ) -> Result<Vec<Bar>, DataError> {
+                    self.0.intraday(s, i, iv, f, t)
+                }
+                fn daily(
+                    &self,
+                    s: &str,
+                    i: &str,
+                    f: NaiveDate,
+                    t: NaiveDate,
+                ) -> Result<Vec<Bar>, DataError> {
+                    self.0.daily(s, i, f, t)
+                }
+            }
+            Box::new(Wrap(mock_clone2.clone()))
+        },
+        catalog_path: db,
+        store_root: root.clone(),
+        config: cfg_rerun,
+        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let rerun_report = bulk_rerun.run(|_| {}).unwrap();
+    assert_eq!(rerun_report.symbols_bisected, 0);
+    let reit_calls_rerun: Vec<_> = mock
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(id, _, _)| id == "REIT1")
+        .cloned()
+        .collect();
+    assert!(
+        reit_calls_rerun.is_empty(),
+        "rerun should have coverage & cached first-data date, got {reit_calls_rerun:?}"
+    );
     let _ = fs::remove_dir_all(root);
 }
