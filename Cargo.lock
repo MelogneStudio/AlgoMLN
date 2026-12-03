@@ -1428,10 +1428,12 @@ dependencies = [
 name = "mln-exec"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "mln-check",
  "mln-ir",
  "mln-lang",
  "mln-std",
+ "proptest",
  "rust_decimal",
 ]
 

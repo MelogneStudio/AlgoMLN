@@ -9,3 +9,8 @@ data/candles/
 run-output/
 data/catalog.sqlite-shm
 data/catalog.sqlite-wal
+api-scrip-master-detailed.csv
+plans/LangMelogne Spec multi-phase plan (draft v0.3).md
+FEATURES.md
+data/first_data_dates.json
+data/equity_l.csv
