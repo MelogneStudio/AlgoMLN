@@ -47,6 +47,8 @@ pub struct ParsedScripMaster {
     pub all_nse_equity: Vec<Scrip>,
     /// Symbols present in the master CSV that were excluded by the `nse-eq` filter, mapped to reason.
     pub excluded_reasons: std::collections::HashMap<String, String>,
+    /// Map from `SECURITY_ID` to uppercased `ISIN` (if the `ISIN` column is present and non-empty).
+    pub isin_by_id: std::collections::HashMap<String, String>,
 }
 
 /// Parses Dhan's detailed scrip master CSV, returning only the `nse-eq` universe.
@@ -81,10 +83,12 @@ pub fn parse_scrip_master_detailed<R: std::io::Read>(
     let series = idx("SERIES")?;
     let lot = idx("LOT_SIZE")?;
     let tick = idx("TICK_SIZE")?;
+    let isin_col = headers.iter().position(|x| x.trim() == "ISIN");
 
     let mut universe = Vec::new();
     let mut all_nse_equity = Vec::new();
     let mut excluded_reasons = std::collections::HashMap::new();
+    let mut isin_by_id = std::collections::HashMap::new();
     let mut fno_ids = std::collections::HashSet::new();
     let mut fno_symbols = std::collections::HashSet::new();
 
@@ -159,11 +163,18 @@ pub fn parse_scrip_master_detailed<R: std::io::Read>(
                     .entry(scrip.symbol.clone())
                     .or_insert_with(|| format!("excluded by series filter: {ser}"));
             }
+            if let Some(col) = isin_col {
+                if let Some(isin_val) = r.get(col).map(str::trim).filter(|s| !s.is_empty()) {
+                    isin_by_id.insert(sec_id.to_string(), isin_val.to_ascii_uppercase());
+                }
+            }
             all_nse_equity.push(scrip);
         } else if let Some(sym) = r.get(symbol).map(str::trim).filter(|s| !s.is_empty()) {
             excluded_reasons
                 .entry(sym.to_ascii_uppercase())
-                .or_insert_with(|| format!("excluded by exchange/instrument filter: {exch}/{inst}"));
+                .or_insert_with(|| {
+                    format!("excluded by exchange/instrument filter: {exch}/{inst}")
+                });
         }
     }
 
@@ -182,6 +193,7 @@ pub fn parse_scrip_master_detailed<R: std::io::Read>(
         universe,
         all_nse_equity,
         excluded_reasons,
+        isin_by_id,
     })
 }
 
