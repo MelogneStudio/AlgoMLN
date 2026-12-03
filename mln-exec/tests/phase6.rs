@@ -653,3 +653,112 @@ portfolio:
         Err(ExecError::SnapshotMismatch)
     ));
 }
+
+#[test]
+fn weighted_score_works_inside_on_and_while_blocks_and_rejects_bad_ir() {
+    use mln_exec::{eval_oracle, ExecError};
+    use mln_ir::{IrClock, IrExecStep, IrOp, IrTy};
+
+    let src = r#"
+state captured:
+    init = 0.0
+
+score s weight 1.0:
+    points close
+
+on close > 100:
+    captured = weighted_score()
+
+while flat:
+    captured = weighted_score() + 1
+
+entry = captured >= 111
+exit = false
+"#;
+    let parsed = parse(src);
+    assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+    let ir = lower_default(&parsed.program).unwrap();
+
+    let bars = make_bars(&[90.0, 105.0, 110.0]);
+    let mut exec = Executor::new(&ir).unwrap();
+
+    // Bar 0 (close 90, flat): `while flat` runs -> captured = 90 + 1 = 91 (< 111)
+    let o0 = exec.step(bars[0]).unwrap();
+    assert_eq!(o0.entry_signal, 0);
+    assert!((exec.last_score().unwrap().total - 90.0).abs() < 1e-12);
+
+    // Bar 1 (close 105, flat): `on close > 100` sets 105, then `while flat` sets 105 + 1 = 106
+    let o1 = exec.step(bars[1]).unwrap();
+    assert_eq!(o1.entry_signal, 0);
+    assert!((exec.last_score().unwrap().total - 105.0).abs() < 1e-12);
+
+    // Bar 2 (close 110, flat): `while flat` sets 110 + 1 = 111 (>= 111 -> entry_signal = 1)
+    let o2 = exec.step(bars[2]).unwrap();
+    assert_eq!(o2.entry_signal, 1);
+    assert!((exec.last_score().unwrap().total - 110.0).abs() < 1e-12);
+
+    // Non-base clock WeightedScore node must be rejected by Executor::new.
+    let ok_ir = lower_default(
+        &parse(
+            "score s weight 1:\n    points close\nentry = weighted_score() >= 50\nexit = false\n",
+        )
+        .program,
+    )
+    .unwrap();
+    let mut bad_tf_ir = ok_ir.clone();
+    let ws_node = bad_tf_ir
+        .nodes
+        .iter_mut()
+        .find(|n| matches!(n.op, IrOp::Builtin("weighted_score")))
+        .unwrap();
+    ws_node.clock = IrClock::Tf(mln_check::Tf::new(1, mln_lang::TfUnit::Day));
+    assert!(matches!(
+        Executor::new(&bad_tf_ir),
+        Err(ExecError::InvalidNode(_))
+    ));
+
+    // Malformed IR where weighted_score() is placed before score nodes must error in eval_oracle.
+    let mut malformed = mln_ir::IrGraph::new(mln_check::Tf::new(1, mln_lang::TfUnit::Minute));
+    let n0 = malformed.intern(
+        IrOp::Builtin("weighted_score"),
+        vec![],
+        vec![],
+        IrClock::Base,
+        IrTy::Num,
+    );
+    let n1 = malformed.intern(
+        IrOp::Const(mln_ir::IrConst::Dec {
+            value: 80.into(),
+            pct: false,
+        }),
+        vec![],
+        vec![],
+        IrClock::Constant,
+        IrTy::Dec,
+    );
+    let n2 = malformed.intern(
+        IrOp::Const(mln_ir::IrConst::Bool(false)),
+        vec![],
+        vec![],
+        IrClock::Constant,
+        IrTy::Bool,
+    );
+    malformed.scores.push(mln_ir::IrScoreModule {
+        name: "s".into(),
+        weight: n1,
+        clauses: vec![mln_ir::IrScoreClause {
+            kind: mln_ir::IrScoreClauseKind::Points,
+            expr: n1,
+            cond: None,
+        }],
+    });
+    malformed.entry = n2;
+    malformed.exit = n2;
+    malformed.schedule = vec![
+        IrExecStep::EvalNode(n0),
+        IrExecStep::EvalNode(n1),
+        IrExecStep::EvalNode(n2),
+    ];
+    let err = eval_oracle(&malformed, &to_series(&bars)).unwrap_err();
+    assert!(matches!(err, ExecError::InvalidNode(_)), "got {err:?}");
+}

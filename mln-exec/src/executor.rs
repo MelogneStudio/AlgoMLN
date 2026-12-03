@@ -459,23 +459,15 @@ impl Executor {
     }
 
     fn ensure_bar_score(&mut self) -> f64 {
-        let target_bar = self.bar_count + 1;
-        if self.score_computed_bar != target_bar {
-            let vals = &self.vals;
-            let strings = &self.strings;
-            let rec = self.score_eval.eval_bar(
-                &self.scores,
-                |id| num_at(vals, id.0 as usize),
-                |id| bool_at(vals, id.0 as usize),
-                |id| match vals.get(id.0 as usize) {
-                    Some(NodeVal::Str(sid)) => strings.get(*sid as usize).map(String::as_str),
-                    _ => None,
-                },
-            );
-            self.last_score = Some(rec);
-            self.score_computed_bar = target_bar;
-        }
-        self.last_score.as_ref().map_or(f64::NAN, |s| s.total)
+        ensure_bar_score_inner(
+            self.bar_count,
+            &mut self.score_computed_bar,
+            &mut self.last_score,
+            &mut self.score_eval,
+            &self.scores,
+            &self.vals,
+            &self.strings,
+        )
     }
 
     /// Processes one validated bar using flat position context and no secondary symbols.
@@ -877,25 +869,38 @@ impl Executor {
                         CompiledTrigger::WhileFlat => pos.side == PositionSide::Flat,
                     };
                     if active {
-                        let eval_input = EvalInput {
-                            bar: &bar,
-                            pos: &pos,
-                            symbol_states: &self.symbol_states,
-                            state_slots: &self.state_slots,
-                        };
-                        for &nidx in &blk.nodes {
+                        let block_nodes = &self.state_blocks[bidx].nodes;
+                        for &nidx in block_nodes {
                             if self.node_is_base[nidx] {
-                                let val = eval_compiled(
-                                    self.ops[nidx],
-                                    &mut self.states[nidx],
-                                    &self.vals,
-                                    &self.strings,
-                                    &eval_input,
-                                );
+                                let val = if matches!(self.ops[nidx], CompiledOp::WeightedScore) {
+                                    NodeVal::Num(ensure_bar_score_inner(
+                                        self.bar_count,
+                                        &mut self.score_computed_bar,
+                                        &mut self.last_score,
+                                        &mut self.score_eval,
+                                        &self.scores,
+                                        &self.vals,
+                                        &self.strings,
+                                    ))
+                                } else {
+                                    let eval_input = EvalInput {
+                                        bar: &bar,
+                                        pos: &pos,
+                                        symbol_states: &self.symbol_states,
+                                        state_slots: &self.state_slots,
+                                    };
+                                    eval_compiled(
+                                        self.ops[nidx],
+                                        &mut self.states[nidx],
+                                        &self.vals,
+                                        &self.strings,
+                                        &eval_input,
+                                    )
+                                };
                                 self.vals[nidx] = val;
                             }
                         }
-                        for &(sid, vidx) in &blk.updates {
+                        for &(sid, vidx) in &self.state_blocks[bidx].updates {
                             self.state_slots[sid] = self.vals[vidx];
                         }
                     }
@@ -908,6 +913,32 @@ impl Executor {
         }
         self.finish_output(bar.timestamp, pos.side)
     }
+}
+
+fn ensure_bar_score_inner(
+    bar_count: u64,
+    score_computed_bar: &mut u64,
+    last_score: &mut Option<ScoreRecord>,
+    score_eval: &mut ScoreEvaluator,
+    scores: &[IrScoreModule],
+    vals: &[NodeVal],
+    strings: &[String],
+) -> f64 {
+    let target_bar = bar_count + 1;
+    if *score_computed_bar != target_bar {
+        let rec = score_eval.eval_bar(
+            scores,
+            |id| num_at(vals, id.0 as usize),
+            |id| bool_at(vals, id.0 as usize),
+            |id| match vals.get(id.0 as usize) {
+                Some(NodeVal::Str(sid)) => strings.get(*sid as usize).map(String::as_str),
+                _ => None,
+            },
+        );
+        *last_score = Some(rec);
+        *score_computed_bar = target_bar;
+    }
+    last_score.as_ref().map_or(f64::NAN, |s| s.total)
 }
 
 #[inline]
@@ -2091,6 +2122,16 @@ fn compile_builtin(
             ))
         }
         "weighted_score" => {
+            if !node.inputs.is_empty() {
+                return Err(ExecError::InvalidNode(
+                    "weighted_score takes no inputs".into(),
+                ));
+            }
+            if node.clock != IrClock::Base {
+                return Err(ExecError::InvalidNode(
+                    "weighted_score must have Base clock".into(),
+                ));
+            }
             expect_ty(node, IrTy::Num)?;
             Ok((CompiledOp::WeightedScore, NodeState::Stateless, init))
         }

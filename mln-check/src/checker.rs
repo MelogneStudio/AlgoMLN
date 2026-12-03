@@ -87,6 +87,8 @@ struct Checker<'a> {
     local_declared: Vec<HashMap<String, Span>>,
     seen_score_names: HashSet<String>,
     seen_portfolio: bool,
+    remaining_score_blocks: usize,
+    in_score_block: bool,
     checked_stmts: Vec<CheckedStmt>,
     def_instances: Vec<DefInstance>,
     warned_local_spans: HashSet<(u32, u32)>,
@@ -110,6 +112,8 @@ impl<'a> Checker<'a> {
             local_declared: Vec::new(),
             seen_score_names: HashSet::new(),
             seen_portfolio: false,
+            remaining_score_blocks: 0,
+            in_score_block: false,
             checked_stmts: Vec::new(),
             def_instances: Vec::new(),
             warned_local_spans: HashSet::new(),
@@ -266,6 +270,12 @@ impl<'a> Checker<'a> {
     fn run(&mut self) {
         self.collect_top_declarations();
         self.detect_def_recursion();
+        self.remaining_score_blocks = self
+            .program
+            .stmts
+            .iter()
+            .filter(|s| matches!(s, Stmt::Score(_)))
+            .count();
 
         let ambient = self.config.base_clock;
         let mut checked_stmts = Vec::with_capacity(self.program.stmts.len());
@@ -457,6 +467,9 @@ impl<'a> Checker<'a> {
                     });
                 }
                 Stmt::Score(score_blk) => {
+                    self.remaining_score_blocks = self.remaining_score_blocks.saturating_sub(1);
+                    let prev_in_score = self.in_score_block;
+                    self.in_score_block = true;
                     if !self.seen_score_names.insert(score_blk.name.name.clone()) {
                         self.emit_error(
                             "E0201",
@@ -653,6 +666,7 @@ impl<'a> Checker<'a> {
                         body,
                         span: score_blk.span,
                     });
+                    self.in_score_block = prev_in_score;
                 }
                 Stmt::Portfolio(port_blk) => {
                     if self.seen_portfolio {
@@ -1765,6 +1779,36 @@ impl<'a> Checker<'a> {
         else {
             return self.err_expr(span);
         };
+
+        if op.name == "weighted_score" {
+            if self.in_score_block {
+                self.emit_error(
+                    "E0300",
+                    "`weighted_score()` cannot be used inside a `score` block",
+                    span,
+                );
+                return self.err_expr(span);
+            }
+            if self.remaining_score_blocks > 0 {
+                self.emit_error(
+                    "E0202",
+                    "`weighted_score()` cannot be called before all `score` blocks are defined",
+                    span,
+                );
+                return self.err_expr(span);
+            }
+            if ambient.minutes() != self.config.base_clock.minutes() {
+                self.emit_error(
+                    "E0401",
+                    format!(
+                        "`weighted_score()` can only be evaluated on base clock `{}`, not inside `{ambient}`",
+                        self.config.base_clock
+                    ),
+                    span,
+                );
+                return self.err_expr(span);
+            }
+        }
 
         let mut int_args: Vec<Option<u64>> = vec![None; param_count];
         let mut series_clocks: Vec<Clock> = Vec::new();

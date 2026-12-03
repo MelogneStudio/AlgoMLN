@@ -112,6 +112,8 @@ struct Lowerer<'a> {
     locals: Vec<HashMap<String, IrValue>>,
     active_defs: Vec<String>,
     call_depth: usize,
+    in_score_block: bool,
+    saw_weighted_score: bool,
 }
 
 impl<'a> Lowerer<'a> {
@@ -129,6 +131,8 @@ impl<'a> Lowerer<'a> {
             locals: Vec::new(),
             active_defs: Vec::new(),
             call_depth: 0,
+            in_score_block: false,
+            saw_weighted_score: false,
         }
     }
 
@@ -237,72 +241,84 @@ impl<'a> Lowerer<'a> {
                     self.lower_state_block(trigger, &while_blk.body)?;
                 }
                 Stmt::Score(score_blk) => {
-                    let weight = self.lower_expr(&score_blk.weight, self.base_clock)?;
-                    let saved_globals = self.globals.clone();
-                    let mut clauses = Vec::new();
+                    if self.saw_weighted_score {
+                        return Err(IrError::Unsupported(
+                            "score block cannot appear after weighted_score()",
+                        ));
+                    }
+                    let prev_in_score = self.in_score_block;
+                    self.in_score_block = true;
                     let res = (|| -> Result<(), IrError> {
-                        for stmt in &score_blk.body {
-                            match stmt {
-                                ScoreStmt::Assign { name, value, .. } => {
-                                    let val = self.lower_expr(value, self.base_clock)?;
-                                    self.globals.insert(name.name.clone(), val);
-                                }
-                                ScoreStmt::Points { value, cond, .. } => {
-                                    let val = self.lower_expr(value, self.base_clock)?;
-                                    let cond_id = cond
-                                        .as_ref()
-                                        .map(|c| {
-                                            self.lower_expr(c, self.base_clock).map(|v| v.node)
-                                        })
-                                        .transpose()?;
-                                    clauses.push(IrScoreClause {
-                                        kind: IrScoreClauseKind::Points,
-                                        expr: val.node,
-                                        cond: cond_id,
-                                    });
-                                }
-                                ScoreStmt::Note { message, cond, .. } => {
-                                    let msg = self.lower_expr(message, self.base_clock)?;
-                                    let cond_id = cond
-                                        .as_ref()
-                                        .map(|c| {
-                                            self.lower_expr(c, self.base_clock).map(|v| v.node)
-                                        })
-                                        .transpose()?;
-                                    clauses.push(IrScoreClause {
-                                        kind: IrScoreClauseKind::Note,
-                                        expr: msg.node,
-                                        cond: cond_id,
-                                    });
-                                }
-                                ScoreStmt::Warn { message, cond, .. } => {
-                                    let msg = self.lower_expr(message, self.base_clock)?;
-                                    let cond_id = cond
-                                        .as_ref()
-                                        .map(|c| {
-                                            self.lower_expr(c, self.base_clock).map(|v| v.node)
-                                        })
-                                        .transpose()?;
-                                    clauses.push(IrScoreClause {
-                                        kind: IrScoreClauseKind::Warn,
-                                        expr: msg.node,
-                                        cond: cond_id,
-                                    });
-                                }
-                                ScoreStmt::Error(_) => {
-                                    return Err(IrError::Unsupported("parse error node"));
+                        let weight = self.lower_expr(&score_blk.weight, self.base_clock)?;
+                        let saved_globals = self.globals.clone();
+                        let mut clauses = Vec::new();
+                        let body_res = (|| -> Result<(), IrError> {
+                            for stmt in &score_blk.body {
+                                match stmt {
+                                    ScoreStmt::Assign { name, value, .. } => {
+                                        let val = self.lower_expr(value, self.base_clock)?;
+                                        self.globals.insert(name.name.clone(), val);
+                                    }
+                                    ScoreStmt::Points { value, cond, .. } => {
+                                        let val = self.lower_expr(value, self.base_clock)?;
+                                        let cond_id = cond
+                                            .as_ref()
+                                            .map(|c| {
+                                                self.lower_expr(c, self.base_clock).map(|v| v.node)
+                                            })
+                                            .transpose()?;
+                                        clauses.push(IrScoreClause {
+                                            kind: IrScoreClauseKind::Points,
+                                            expr: val.node,
+                                            cond: cond_id,
+                                        });
+                                    }
+                                    ScoreStmt::Note { message, cond, .. } => {
+                                        let msg = self.lower_expr(message, self.base_clock)?;
+                                        let cond_id = cond
+                                            .as_ref()
+                                            .map(|c| {
+                                                self.lower_expr(c, self.base_clock).map(|v| v.node)
+                                            })
+                                            .transpose()?;
+                                        clauses.push(IrScoreClause {
+                                            kind: IrScoreClauseKind::Note,
+                                            expr: msg.node,
+                                            cond: cond_id,
+                                        });
+                                    }
+                                    ScoreStmt::Warn { message, cond, .. } => {
+                                        let msg = self.lower_expr(message, self.base_clock)?;
+                                        let cond_id = cond
+                                            .as_ref()
+                                            .map(|c| {
+                                                self.lower_expr(c, self.base_clock).map(|v| v.node)
+                                            })
+                                            .transpose()?;
+                                        clauses.push(IrScoreClause {
+                                            kind: IrScoreClauseKind::Warn,
+                                            expr: msg.node,
+                                            cond: cond_id,
+                                        });
+                                    }
+                                    ScoreStmt::Error(_) => {
+                                        return Err(IrError::Unsupported("parse error node"));
+                                    }
                                 }
                             }
-                        }
+                            Ok(())
+                        })();
+                        self.globals = saved_globals;
+                        body_res?;
+                        self.graph.scores.push(IrScoreModule {
+                            name: score_blk.name.name.clone(),
+                            weight: weight.node,
+                            clauses,
+                        });
                         Ok(())
                     })();
-                    self.globals = saved_globals;
+                    self.in_score_block = prev_in_score;
                     res?;
-                    self.graph.scores.push(IrScoreModule {
-                        name: score_blk.name.name.clone(),
-                        weight: weight.node,
-                        clauses,
-                    });
                 }
                 Stmt::Portfolio(port_blk) => {
                     let rank = port_blk
@@ -721,6 +737,18 @@ impl<'a> Lowerer<'a> {
     ) -> Result<IrValue, IrError> {
         let param_names: Vec<&str> = op.params.iter().map(|p| p.name).collect();
         let bound = bind_call_args(&param_names, args)?;
+
+        if op.name == "weighted_score" {
+            if self.in_score_block {
+                return Err(IrError::Unsupported(
+                    "weighted_score() cannot be used inside a score block",
+                ));
+            }
+            if ambient.minutes() != self.base_clock.minutes() {
+                return Err(IrError::Unsupported("weighted_score() requires base clock"));
+            }
+            self.saw_weighted_score = true;
+        }
 
         let mut inputs = Vec::new();
         let mut const_args = Vec::new();

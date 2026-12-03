@@ -156,6 +156,18 @@ pub fn eval_oracle(graph: &IrGraph, inputs: &SeriesInputs) -> Result<OracleOutpu
             )));
         }
         let val = if matches!(node.op, IrOp::Builtin("weighted_score")) {
+            let ready = graph.scores.iter().all(|m| {
+                (m.weight.0 as usize) < values.len()
+                    && m.clauses.iter().all(|c| {
+                        (c.expr.0 as usize) < values.len()
+                            && c.cond.map_or(true, |cid| (cid.0 as usize) < values.len())
+                    })
+            });
+            if !ready {
+                return Err(ExecError::InvalidNode(
+                    "weighted_score() evaluated before score module nodes".into(),
+                ));
+            }
             let scores = cached_scores
                 .get_or_insert_with(|| eval_scores_series(&graph.scores, &values, len));
             ValueSeries::Num(scores.iter().map(|r| r.total).collect())

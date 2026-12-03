@@ -134,3 +134,73 @@ score s weight 1:
         out.diags
     );
 }
+
+#[test]
+fn weighted_score_placement_and_clock_rules() {
+    // 1. Inside a score block (directly or in weight or via def) -> E0300
+    let inside_src = r#"
+def helper() = weighted_score()
+score a weight weighted_score():
+    points weighted_score()
+    note "h" if helper() > 0
+"#;
+    let out_inside = check_default(&parse(inside_src).program);
+    assert!(!out_inside.is_ok());
+    let e0300_count = out_inside
+        .diags
+        .iter()
+        .filter(|d| d.code == "E0300" && d.message.contains("weighted_score"))
+        .count();
+    assert_eq!(e0300_count, 3, "diags: {:?}", out_inside.diags);
+
+    // 2. Forward use before or between score blocks -> E0202
+    let before_src = r#"
+entry = weighted_score() >= 70
+exit = false
+
+score a weight 0.5:
+    points 80
+
+mid = weighted_score()
+
+score b weight 0.5:
+    points 60
+"#;
+    let out_before = check_default(&parse(before_src).program);
+    assert!(!out_before.is_ok());
+    let e0202_count = out_before
+        .diags
+        .iter()
+        .filter(|d| d.code == "E0202" && d.message.contains("weighted_score"))
+        .count();
+    assert_eq!(e0202_count, 2, "diags: {:?}", out_before.diags);
+
+    // 3. Non-base clock @ 1d -> E0401
+    let at_tf_src = r#"
+score a weight 1.0:
+    points 80
+entry = (weighted_score() @ 1d) >= 70
+exit = false
+"#;
+    let out_tf = check_default(&parse(at_tf_src).program);
+    assert!(!out_tf.is_ok());
+    assert!(
+        out_tf
+            .diags
+            .iter()
+            .any(|d| d.code == "E0401" && d.message.contains("weighted_score")),
+        "diags: {:?}",
+        out_tf.diags
+    );
+
+    // 4. Forward def declared before score but called after all score blocks -> valid
+    let def_ok_src = r#"
+def is_strong() = weighted_score() >= 70
+score a weight 1.0:
+    points 80
+entry = is_strong()
+exit = false
+"#;
+    let out_ok = check_default(&parse(def_ok_src).program);
+    assert!(out_ok.is_ok(), "diags: {:?}", out_ok.diags);
+}
