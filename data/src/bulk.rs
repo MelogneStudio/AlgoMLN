@@ -186,6 +186,7 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
         (eff, listing)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn probe_window(
         updater: &mut Updater,
         id: &str,
@@ -194,6 +195,7 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
         probe_from: NaiveDate,
         probe_to: NaiveDate,
         today: &str,
+        requests_made: &mut u64,
     ) -> Result<Option<NaiveDate>, DataError> {
         updater.budget_guard(today)?;
         let res = if tf == Tf::D1 {
@@ -207,6 +209,7 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                 probe_to,
             )
         };
+        *requests_made += 1;
         updater.catalog.budget_add(today, 1)?;
         match res {
             Ok(bars) if bars.is_empty() => Ok(None),
@@ -216,6 +219,7 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bisect_first_data_date(
         updater: &mut Updater,
         id: &str,
@@ -224,10 +228,19 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
         from: NaiveDate,
         search_hi: NaiveDate,
         today: &str,
+        requests_made: &mut u64,
     ) -> Result<NaiveDate, DataError> {
         let recent_start = (search_hi - chrono::Days::new(7)).max(from);
-        let Some(first_recent) =
-            Self::probe_window(updater, id, tf, instrument, recent_start, search_hi, today)?
+        let Some(first_recent) = Self::probe_window(
+            updater,
+            id,
+            tf,
+            instrument,
+            recent_start,
+            search_hi,
+            today,
+            requests_made,
+        )?
         else {
             return Err(DataError::Api(ApiError::DataUnavailable(format!(
                 "no data available in recent window {recent_start}..={search_hi}"
@@ -242,7 +255,16 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
             let half = ((hi - lo).num_days() / 2) as u64;
             let mid = lo + chrono::Days::new(half);
             let probe_to = (mid + chrono::Days::new(7)).min(search_hi);
-            match Self::probe_window(updater, id, tf, instrument, mid, probe_to, today)? {
+            match Self::probe_window(
+                updater,
+                id,
+                tf,
+                instrument,
+                mid,
+                probe_to,
+                today,
+                requests_made,
+            )? {
                 Some(first_mid) => {
                     if first_mid < best {
                         best = first_mid;
@@ -257,9 +279,16 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
 
         if lo < best {
             let probe_to = (lo + chrono::Days::new(7)).min(search_hi);
-            if let Some(first_edge) =
-                Self::probe_window(updater, id, tf, instrument, lo, probe_to, today)?
-            {
+            if let Some(first_edge) = Self::probe_window(
+                updater,
+                id,
+                tf,
+                instrument,
+                lo,
+                probe_to,
+                today,
+                requests_made,
+            )? {
                 if first_edge < best {
                     best = first_edge;
                 }
@@ -268,6 +297,11 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
         Ok(best)
     }
 
+    /// Fetch a single `(symbol, tf)` and accumulate into `requests_made` the
+    /// number of `HistoryApi` calls issued (matching `Catalog::budget_add`
+    /// one-for-one, including `Updater` retries, fallbacks, and bisection
+    /// probes; internal `DhanClient` transport/DH-904 retries are not surfaced
+    /// by `HistoryApi` and are not counted in `budget_add`).
     #[allow(clippy::too_many_arguments)]
     fn fetch_symbol_tf(
         &self,
@@ -282,6 +316,7 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
         cache_path: &Path,
         clamped_set: &Mutex<HashSet<String>>,
         bisected_set: &Mutex<HashSet<String>>,
+        requests_made: &mut u64,
     ) -> Result<(), DataError> {
         let (effective_from, listing_date) = {
             let guard = cache.lock().unwrap();
@@ -299,7 +334,14 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
             return Ok(());
         }
 
-        match updater.update_without_reconcile(id, tf, instrument, effective_from, self.config.to) {
+        match updater.update_without_reconcile_counting(
+            id,
+            tf,
+            instrument,
+            effective_from,
+            self.config.to,
+            requests_made,
+        ) {
             Ok(_) => {
                 if let Some(ld) = listing_date {
                     if ld > self.config.from {
@@ -322,6 +364,7 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                     effective_from,
                     search_hi,
                     today,
+                    requests_made,
                 )?;
                 {
                     let mut guard = cache.lock().unwrap();
@@ -334,12 +377,13 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                     tf.as_str()
                 );
                 if discovered <= self.config.to {
-                    updater.update_without_reconcile(
+                    updater.update_without_reconcile_counting(
                         id,
                         tf,
                         instrument,
                         discovered,
                         self.config.to,
+                        requests_made,
                     )?;
                 }
                 Ok(())
@@ -448,7 +492,7 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                     reference_symbol_id: self.config.reference_symbol_id.clone(),
                     budget_cap: self.config.budget_cap,
                 };
-                let before = updater.catalog.budget_used(&today)?;
+                let mut reqs = 0u64;
                 let outcome = self.fetch_symbol_tf(
                     &mut updater,
                     id,
@@ -461,9 +505,9 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                     &cache_path,
                     &clamped_set,
                     &bisected_set,
+                    &mut reqs,
                 );
-                let after = updater.catalog.budget_used(&today)?;
-                report.requests_used += after.saturating_sub(before);
+                report.requests_used += reqs;
                 match outcome {
                     Ok(_) => {
                         done += 1;
@@ -500,6 +544,7 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                         );
                     }
                 }
+                let budget_used = updater.catalog.budget_used(&today)?;
                 let elapsed = start.elapsed().as_secs_f64().max(1e-3);
                 let rate = report.requests_used as f64 / elapsed;
                 progress(&Progress {
@@ -508,7 +553,7 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                     total: order.len(),
                     requests: report.requests_used,
                     budget_cap: self.config.budget_cap,
-                    budget_used: after,
+                    budget_used,
                     rate,
                     failures: report.failures,
                 });
@@ -628,7 +673,7 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                                     break;
                                 }
                             };
-                            let before = updater.catalog.budget_used(&today).unwrap_or(0);
+                            let mut reqs = 0u64;
                             let outcome = self.fetch_symbol_tf(
                                 &mut updater,
                                 id,
@@ -641,13 +686,10 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                                 &cache_path,
                                 &clamped_set,
                                 &bisected_set,
+                                &mut reqs,
                             );
-                            let after = updater
-                                .catalog
-                                .budget_used(&today)
-                                .unwrap_or(before)
-                                .max(before);
-                            report.lock().unwrap().requests_used += after.saturating_sub(before);
+                            report.lock().unwrap().requests_used += reqs;
+                            let budget_used = updater.catalog.budget_used(&today).unwrap_or(0);
                             match outcome {
                                 Ok(_) => {
                                     report.lock().unwrap().symbols_completed += 1;
@@ -708,7 +750,7 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                                 total,
                                 requests: requests_used,
                                 budget_cap: self.config.budget_cap,
-                                budget_used: after,
+                                budget_used,
                                 rate,
                                 failures,
                             };

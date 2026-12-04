@@ -57,7 +57,8 @@ impl Updater {
         from: NaiveDate,
         to: NaiveDate,
     ) -> Result<bool, DataError> {
-        self.update_internal(security_id, tf, instrument, from, to, true)
+        let mut requests = 0;
+        self.update_internal(security_id, tf, instrument, from, to, true, &mut requests)
     }
 
     pub fn update_without_reconcile(
@@ -68,9 +69,26 @@ impl Updater {
         from: NaiveDate,
         to: NaiveDate,
     ) -> Result<bool, DataError> {
-        self.update_internal(security_id, tf, instrument, from, to, false)
+        let mut requests = 0;
+        self.update_internal(security_id, tf, instrument, from, to, false, &mut requests)
     }
 
+    /// Same as [`Self::update_without_reconcile`], but accumulates into `requests_out`
+    /// the number of `HistoryApi` calls made (including retries and fallbacks),
+    /// matching `Catalog::budget_add` one-for-one even if an error is returned mid-run.
+    pub(crate) fn update_without_reconcile_counting(
+        &mut self,
+        security_id: &str,
+        tf: Tf,
+        instrument: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+        requests_out: &mut u64,
+    ) -> Result<bool, DataError> {
+        self.update_internal(security_id, tf, instrument, from, to, false, requests_out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn update_internal(
         &mut self,
         security_id: &str,
@@ -79,6 +97,7 @@ impl Updater {
         from: NaiveDate,
         to: NaiveDate,
         do_reconcile: bool,
+        requests_out: &mut u64,
     ) -> Result<bool, DataError> {
         let today = chrono::Utc::now()
             .with_timezone(&Kolkata)
@@ -128,6 +147,7 @@ impl Updater {
                         )
                     };
                     requests += 1;
+                    *requests_out += 1;
                     self.catalog.budget_add(&today, 1)?;
                     let candles = match fetch {
                         Ok(rows) => rows,
@@ -152,6 +172,7 @@ impl Updater {
                                     fallback_to,
                                 );
                                 requests += 1;
+                                *requests_out += 1;
                                 self.catalog.budget_add(&today, 1)?;
                                 rows.extend(part?);
                             }
@@ -248,6 +269,7 @@ impl Updater {
                                 )?
                             };
                             requests += 1;
+                            *requests_out += 1;
                             self.catalog.budget_add(&today, 1)?;
                             let complete = if tf == Tf::D1 {
                                 full
@@ -377,6 +399,7 @@ impl Updater {
                                     )?
                                 };
                                 requests += 1;
+                                *requests_out += 1;
                                 self.catalog.budget_add(&today, 1)?;
                                 if !retry.is_empty() {
                                     let retry_bars: Vec<Bar> = retry;

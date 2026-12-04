@@ -1719,3 +1719,173 @@ fn bulk_bisects_on_data_unavailable_caches_result_and_skips_non_unavailable() {
     );
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn bulk_concurrent_requests_used_matches_serial_and_actual_http_calls_with_retries() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct OverlapAndRetryHistory {
+        calls: Arc<AtomicUsize>,
+        per_symbol_calls: Mutex<HashMap<String, usize>>,
+    }
+
+    impl HistoryApi for OverlapAndRetryHistory {
+        fn intraday(
+            &self,
+            id: &str,
+            _: &str,
+            _: &str,
+            from: NaiveDate,
+            to: NaiveDate,
+        ) -> Result<Vec<Bar>, DataError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            // Sleep briefly so concurrent workers overlap in flight.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let n = {
+                let mut map = self.per_symbol_calls.lock().unwrap();
+                let entry = map.entry(id.to_string()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            let ts_for = |d: NaiveDate| {
+                d.and_hms_opt(9, 15, 0)
+                    .unwrap()
+                    .and_local_timezone(Kolkata)
+                    .single()
+                    .unwrap()
+                    .timestamp()
+            };
+            // Symbol "1" triggers Updater's per-symbol retry loop on `to`:
+            // call 1 (range from..=to): returns only `from` -> `to` is missing
+            // call 2 (retry 1 for `to`): returns empty
+            // call 3 (retry 2 for `to`): returns `to`
+            if id == "1" {
+                if n == 1 {
+                    return Ok(vec![bar(ts_for(from), 100.0)]);
+                } else if n == 2 {
+                    return Ok(Vec::new());
+                } else {
+                    return Ok(vec![bar(ts_for(to), 101.0)]);
+                }
+            }
+            let mut out = Vec::new();
+            let mut d = from;
+            while d <= to {
+                out.push(bar(ts_for(d), 100.0));
+                d = d + chrono::Days::new(1);
+            }
+            Ok(out)
+        }
+
+        fn daily(
+            &self,
+            _: &str,
+            _: &str,
+            _: NaiveDate,
+            _: NaiveDate,
+        ) -> Result<Vec<Bar>, DataError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
+
+    let run_with_concurrency = |concurrency: usize| {
+        let root = temp(&format!("bulk-req-count-c{concurrency}"));
+        let db = root.join("catalog.sqlite");
+        let mut cat = Catalog::open(&db).unwrap();
+        let scrips: Vec<_> = (1..=8)
+            .map(|i| scrip(&i.to_string(), &format!("SYM{i}")))
+            .collect();
+        cat.refresh_instruments(&scrips, 0).unwrap();
+        drop(cat);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let shared = Arc::new(OverlapAndRetryHistory {
+            calls: calls.clone(),
+            per_symbol_calls: Mutex::new(HashMap::new()),
+        });
+        let mon = NaiveDate::from_ymd_opt(2024, 6, 3).unwrap();
+        let tue = NaiveDate::from_ymd_opt(2024, 6, 4).unwrap();
+        let mut cfg = BulkConfig::new(mon, tue, vec![Tf::M1]);
+        cfg.concurrency = concurrency;
+        cfg.max_retries = 2;
+
+        struct Wrap(Arc<OverlapAndRetryHistory>);
+        impl HistoryApi for Wrap {
+            fn intraday(
+                &self,
+                s: &str,
+                i: &str,
+                iv: &str,
+                f: NaiveDate,
+                t: NaiveDate,
+            ) -> Result<Vec<Bar>, DataError> {
+                self.0.intraday(s, i, iv, f, t)
+            }
+            fn daily(
+                &self,
+                s: &str,
+                i: &str,
+                f: NaiveDate,
+                t: NaiveDate,
+            ) -> Result<Vec<Bar>, DataError> {
+                self.0.daily(s, i, f, t)
+            }
+        }
+
+        let bulk = BulkDownloader {
+            make_client: {
+                let shared = shared.clone();
+                move || Box::new(Wrap(shared.clone()))
+            },
+            catalog_path: db.clone(),
+            store_root: root.clone(),
+            config: cfg,
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+
+        let progress_snapshots: Mutex<Vec<(u64, f64)>> = Mutex::new(Vec::new());
+        let t0 = std::time::Instant::now();
+        let report = bulk
+            .run(|p| {
+                progress_snapshots.lock().unwrap().push((p.requests, p.rate));
+            })
+            .unwrap();
+        let total_elapsed = t0.elapsed().as_secs_f64();
+
+        let today = chrono::Utc::now()
+            .with_timezone(&Kolkata)
+            .date_naive()
+            .to_string();
+        let budget_used = Catalog::open(&db).unwrap().budget_used(&today).unwrap();
+        let actual_calls = calls.load(Ordering::SeqCst) as u64;
+        let snaps = progress_snapshots.into_inner().unwrap();
+        let _ = fs::remove_dir_all(root);
+        (report, actual_calls, budget_used, snaps, total_elapsed)
+    };
+
+    let (rep1, calls1, budget1, snaps1, _) = run_with_concurrency(1);
+    let (rep4, calls4, budget4, snaps4, elapsed4) = run_with_concurrency(4);
+
+    // 7 normal symbols * 1 call + 1 retried symbol * 3 calls = 10 calls.
+    assert_eq!(calls1, 10);
+    assert_eq!(calls4, 10);
+    assert_eq!(rep1.requests_used, calls1);
+    assert_eq!(rep4.requests_used, calls4);
+    assert_eq!(rep1.requests_used, rep4.requests_used);
+    assert_eq!(rep1.requests_used, budget1);
+    assert_eq!(rep4.requests_used, budget4);
+
+    // Progress updates use the corrected counter and compute rate from it.
+    assert_eq!(snaps1.len(), 8);
+    assert_eq!(snaps4.len(), 8);
+    let (last_req4, last_rate4) = *snaps4.last().unwrap();
+    assert_eq!(last_req4, rep4.requests_used);
+    assert!(last_rate4 > 0.0);
+    let implied_elapsed = last_req4 as f64 / last_rate4;
+    assert!(
+        implied_elapsed <= elapsed4 + 0.05,
+        "rate {last_rate4} should be computed from corrected requests {last_req4} (implied_elapsed={implied_elapsed}, actual={elapsed4})"
+    );
+}
