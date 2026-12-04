@@ -1,0 +1,250 @@
+AlgoMLN Non-Commercial Software License v2.0
+
+Copyright (c) 2026 WTRMLNv1 / Melogne Studio
+
+## 1. Grant of Permission
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to use, copy, modify, merge, publish, and distribute the Software solely for non-commercial purposes, subject to the conditions and restrictions of this License.
+
+This License does not grant permission for commercial exploitation of the Software.
+
+## 2. Copyright and Attribution
+
+The above copyright notice and this License must be included in all copies or substantial portions of the Software, including modified versions and redistributed components.
+
+Any modified version of the Software must:
+- Clearly indicate that modifications have been made.
+- Retain the original copyright notice.
+- Include a copy of this License.
+- Not misrepresent itself as the original, unmodified Software.
+
+## 3. Non-Commercial Use
+
+The Software may only be used for non-commercial purposes.
+
+Permitted uses include:
+- Personal and private projects.
+- Educational and academic projects.
+- Non-commercial research.
+- Personal experimentation and development.
+- Non-commercial distribution.
+- Open-source projects that do not commercially exploit the Software.
+
+Non-commercial permission does not automatically extend to activities conducted through a commercial organization or for commercial advantage.
+
+## 4. Commercial Use Restrictions
+
+Commercial use of the Software is strictly prohibited without prior written permission from the copyright holder.
+
+Commercial Use includes, but is not limited to:
+
+- Selling the Software or any substantial portion of it.
+- Charging users for access to the Software.
+- Including the Software in paid products or services.
+- Offering the Software through paid subscriptions or memberships.
+- Using the Software to generate direct or indirect revenue.
+- Redistributing the Software for financial gain.
+- Offering paid support, maintenance, consulting, or managed services primarily based on the Software.
+- Commercially exploiting modified versions or derivative works of the Software.
+- Using the Software as part of a commercial product, platform, or business operation.
+
+Commercial Use is prohibited regardless of whether the Software itself is provided free of charge.
+
+## 5. SaaS, Hosting and API Restrictions
+
+Without prior written permission, you may not:
+
+- Offer the Software as a paid Software-as-a-Service (SaaS) product.
+- Provide paid API access to the Software or its functionality.
+- Operate paid cloud-hosted instances of the Software for third parties.
+- Offer the Software through commercial platforms or hosted services.
+- Provide remote execution or managed access to the Software in exchange for payment.
+- Use the Software as a commercially monetized backend or infrastructure component.
+
+Changing the delivery method, interface, branding, or distribution model does not remove these restrictions.
+
+## 6. Redistribution and Sublicensing
+
+You may redistribute the Software free of charge for non-commercial purposes, provided that:
+
+- This License accompanies every redistribution.
+- The original copyright notice is preserved.
+- Recipients are informed of the applicable licensing restrictions.
+- Modified versions comply with the requirements of this License.
+
+You may not:
+
+- Sell or commercially redistribute the Software.
+- Grant recipients commercial rights that you do not possess.
+- Re-license the original Software under terms that remove or override this License.
+- Remove or conceal copyright or licensing notices.
+- Represent yourself as the original copyright holder.
+
+No sublicensing rights are granted beyond the limited permission to redistribute the Software under this License.
+
+## 7. Modifications and Derivative Works
+
+You are permitted to modify, adapt, and create derivative works of the Software for non-commercial purposes.
+
+However:
+
+- Modifications containing or incorporating the original Software remain subject to this License to the extent permitted by applicable copyright law.
+- You must clearly identify material modifications.
+- You must preserve applicable copyright and licensing notices.
+- You may not commercially distribute modified versions without prior written permission.
+- You may not use modifications to circumvent the commercial restrictions of this License.
+
+Nothing in this section claims ownership of independently created code that does not incorporate protected portions of the Software.
+
+## 8. Bundling and Integration
+
+You may incorporate the Software into non-commercial projects, applications, and other software collections.
+
+However, you may not use bundling, integration, packaging, or redistribution as a means of commercially exploiting the Software.
+
+The inclusion of the Software in a larger product does not remove the licensing obligations applicable to the Software itself.
+
+Independent components that do not incorporate the Software are not automatically subject to this License.
+
+## 9. Trademark and Branding
+
+This License does not grant permission to use the WTRMLN name, logo, trademarks, branding, or other identifying marks for promotional or commercial purposes.
+
+You may not:
+
+- Imply official endorsement or affiliation with WTRMLN.
+- Present modified versions as official releases.
+- Use WTRMLN branding to mislead users about the origin of modified software.
+
+Trademark rights are reserved by their respective owners.
+
+## 10. No Transfer of Ownership
+
+All rights, title, and interest in the original Software remain with the copyright holder.
+
+Receiving, using, modifying, or redistributing the Software does not transfer ownership of the original Software.
+
+No rights are granted except those expressly provided in this License.
+
+## 11. Commercial Licensing
+
+Commercial permissions may be requested directly from the copyright holder.
+
+Such permissions:
+- Must be granted in writing.
+- May be subject to separate licensing terms.
+- May include additional fees or conditions.
+- Apply only to the scope expressly authorized.
+
+Possessing a copy of the Software does not imply permission for commercial use.
+
+## 12. License Termination
+
+Any violation of the terms or restrictions of this License automatically terminates the permissions granted to the violating party, subject to applicable law.
+
+Upon termination, the violating party must cease all activities authorized by this License, including use and redistribution of the Software.
+
+Permissions may be reinstated if the violation is appropriately remedied and the copyright holder expressly authorizes reinstatement.
+
+Termination does not affect any rights or remedies that accrued before termination.
+
+## 13. No Warranty
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
+
+THE AUTHORS AND COPYRIGHT HOLDERS MAKE NO GUARANTEES REGARDING THE FUNCTIONALITY, RELIABILITY, SECURITY, OR SUITABILITY OF THE SOFTWARE.
+
+## 14. Limitation of Liability
+
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, LOSSES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+THIS LIMITATION APPLIES TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW.
+
+## 15. Severability
+
+If any provision of this License is determined to be invalid, unlawful, or unenforceable, the remaining provisions shall continue in effect to the maximum extent permitted by applicable law.
+
+## 16. Applicable Law
+
+This License shall be interpreted and enforced subject to applicable laws and regulations.
+
+Nothing in this License excludes or limits any rights or protections that cannot legally be excluded or limited under applicable law.
+
+## 17. Entire Agreement
+
+This License constitutes the licensing terms governing the Software version distributed under it.
+
+No modification, waiver, or additional permission is valid unless expressly authorized in writing by the copyright holder.
+
+---
+
+## 18. Software Development Status and Experimental Features
+
+The Software may be distributed in different development stages, including alpha, beta, preview, experimental, release candidate, and stable releases.
+
+Depending on its development stage, the Software may contain incomplete features, bugs, defects, errors, compatibility issues, or unexpected behavior.
+
+The Software may:
+- Produce inaccurate or incomplete results.
+- Experience interruptions, crashes, or unexpected failures.
+- Receive updates that introduce new defects or change existing functionality.
+- Lose compatibility with third-party services or software.
+- Experience data processing, synchronization, or connectivity issues.
+
+The copyright holder makes no guarantee that the Software will be error-free, uninterrupted, or suitable for any particular purpose, regardless of its development stage.
+
+The restrictions and disclaimers in this License apply regardless of whether the Software is classified as beta, experimental, or stable.
+
+## 19. Financial and Trading Risk Disclaimer
+
+AlgoMLN is software designed for financial market analysis, trading-related functionality, and/or algorithmic trading purposes.
+
+The Software does not guarantee profitable trading results, successful execution of trading strategies, or protection against financial losses.
+
+You acknowledge that:
+- Financial markets are inherently unpredictable.
+- Trading may result in partial or total loss of capital.
+- Signals, indicators, calculations, predictions, and analysis generated by the Software may be inaccurate.
+- Historical performance does not guarantee future results.
+- Technical failures may result in incorrect, delayed, duplicated, or missing information.
+- Automated trading functionality, if available, may fail or behave unexpectedly.
+- Third-party brokers, exchanges, APIs, market data providers, and network services may experience failures.
+
+You are responsible for independently evaluating the risks associated with any trading activity.
+
+## 20. No Financial or Investment Advice
+
+The Software and its outputs are provided for informational, analytical, educational, and technical purposes only.
+
+Nothing generated or provided by the Software constitutes financial advice, investment advice, trading advice, or a recommendation to buy, sell, or hold any financial instrument.
+
+The Software does not guarantee returns, profitability, accuracy, or investment performance.
+
+You should not treat Software-generated outputs as a substitute for independent research or professional financial advice.
+
+## 21. User Responsibility
+
+You are solely responsible for:
+- Your trading and investment decisions.
+- Your trading strategies and configurations.
+- Your selection of financial instruments and trading platforms.
+- Reviewing and verifying Software-generated information.
+- Monitoring automated trading operations, where applicable.
+- Maintaining appropriate risk-management measures.
+- Ensuring that your use of the Software complies with applicable laws and regulations.
+
+You acknowledge that using AlgoMLN does not transfer responsibility for trading decisions to the Software, its developers, or copyright holders.
+
+## 22. Financial Loss and Limitation of Liability
+
+To the maximum extent permitted by applicable law, the copyright holder and contributors shall not be liable for financial losses, lost profits, trading losses, missed opportunities, or other damages arising from:
+
+- Software errors, defects, or malfunctions.
+- Incorrect signals, calculations, or predictions.
+- Software downtime or interruptions.
+- Inaccurate, delayed, or unavailable market data.
+- Unexpected automated trading behavior.
+- Broker, exchange, API, network, or third-party service failures.
+- User configurations or reliance on Software-generated information.
+
+Nothing in this section excludes or limits liability that cannot legally be excluded or limited under applicable law.
