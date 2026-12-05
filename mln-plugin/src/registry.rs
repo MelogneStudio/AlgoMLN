@@ -262,6 +262,7 @@ impl PluginRegistry {
         }
 
         // Validate all names before mutating state (atomic registration).
+        let mut seen_ops = HashSet::new();
         for op in &reg.operators {
             if is_core_name_collision(&op.namespace) || is_core_name_collision(op.spec.name) {
                 return Err(Diagnostic::error(
@@ -274,7 +275,7 @@ impl PluginRegistry {
                 ));
             }
             let key = (op.namespace.clone(), op.spec.name.to_string());
-            if self.operators.contains_key(&key) {
+            if self.operators.contains_key(&key) || !seen_ops.insert(key) {
                 return Err(Diagnostic::error(
                     "E0700",
                     format!(
@@ -286,10 +287,12 @@ impl PluginRegistry {
             }
         }
 
+        let mut seen_suffixes = HashSet::new();
         for suf in &reg.suffixes {
             if CORE_SUFFIXES.contains(&suf.suffix.as_str())
                 || is_core_name_collision(&suf.suffix)
                 || self.suffixes.contains_key(&suf.suffix)
+                || !seen_suffixes.insert(suf.suffix.as_str())
             {
                 return Err(Diagnostic::error(
                     "E0700",
@@ -302,8 +305,12 @@ impl PluginRegistry {
             }
         }
 
+        let mut seen_cmps = HashSet::new();
         for cmp in &reg.comparators {
-            if is_core_name_collision(&cmp.name) || self.comparators.contains_key(&cmp.name) {
+            if is_core_name_collision(&cmp.name)
+                || self.comparators.contains_key(&cmp.name)
+                || !seen_cmps.insert(cmp.name.as_str())
+            {
                 return Err(Diagnostic::error(
                     "E0700",
                     format!(
@@ -315,8 +322,12 @@ impl PluginRegistry {
             }
         }
 
+        let mut seen_blocks = HashSet::new();
         for blk in &reg.blocks {
-            if is_core_name_collision(&blk.keyword) || self.blocks.contains_key(&blk.keyword) {
+            if is_core_name_collision(&blk.keyword)
+                || self.blocks.contains_key(&blk.keyword)
+                || !seen_blocks.insert(blk.keyword.as_str())
+            {
                 return Err(Diagnostic::error(
                     "E0700",
                     format!(
