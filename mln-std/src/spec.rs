@@ -118,6 +118,17 @@ pub enum NanRule {
     Stateful,
 }
 
+/// Backtest execution support level declared by an operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BacktestSupport {
+    /// Operator executes natively/deterministically in backtests.
+    Full,
+    /// Operator uses a simulated approximation in backtests.
+    Simulated,
+    /// Operator is skipped in backtests (requires optional default).
+    None,
+}
+
 /// Full metadata specification for a built-in (or plugin) operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpSpec {
@@ -128,6 +139,7 @@ pub struct OpSpec {
     pub state_bytes: usize,
     pub cost: CostClass,
     pub nan_rule: NanRule,
+    pub backtest_support: BacktestSupport,
     pub doc_example: &'static str,
     pub fixture_path: &'static str,
 }

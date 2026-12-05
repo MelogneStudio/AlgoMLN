@@ -1,5 +1,6 @@
 use crate::spec::{
-    CostClass, NanRule, OpRegistry, OpSpec, ParamDefault, ParamSpec, ParamTy, ReturnTy, WarmupRule,
+    BacktestSupport, CostClass, NanRule, OpRegistry, OpSpec, ParamDefault, ParamSpec, ParamTy,
+    ReturnTy, WarmupRule,
 };
 
 const P_X: &[ParamSpec] = &[ParamSpec {
@@ -299,6 +300,7 @@ macro_rules! op {
             state_bytes: $state,
             cost: $cost,
             nan_rule: $nan,
+            backtest_support: BacktestSupport::Full,
             doc_example: $ex,
             fixture_path: $fix,
         }
