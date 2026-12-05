@@ -1164,6 +1164,8 @@ impl<'a> Parser<'a> {
         let mut body = Vec::new();
         let mut end_span = colon_span;
         loop {
+            self.stmt_has_error = false;
+            self.saw_err_token_in_stmt = false;
             match self.peek_kind() {
                 TokenKind::Ded => {
                     self.bump();
