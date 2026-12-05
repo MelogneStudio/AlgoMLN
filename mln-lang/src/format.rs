@@ -121,7 +121,7 @@ struct CommentFormatter<'a> {
 impl<'a> CommentFormatter<'a> {
     fn emit_leading_comments_before(&mut self, offset: u32, indent: usize) {
         while let Some(c) = self.comments.get(self.idx) {
-            if c.offset >= offset || c.inline {
+            if c.offset >= offset {
                 break;
             }
             push_indent(&mut self.out, indent);
@@ -155,7 +155,7 @@ impl<'a> CommentFormatter<'a> {
         let (start_line, _) = line_col(self.src, span.start);
 
         match stmt {
-            Stmt::Assign { .. } | Stmt::State(_) | Stmt::Portfolio(_) => {
+            Stmt::Assign { .. } => {
                 format_stmt(stmt, indent, &mut self.out);
                 if let Some(inline) = self.take_inline_comment_on_line(start_line) {
                     if self.out.ends_with('\n') {
@@ -164,6 +164,94 @@ impl<'a> CommentFormatter<'a> {
                     self.out.push_str("  ");
                     self.out.push_str(&inline);
                     self.out.push('\n');
+                }
+            }
+            Stmt::State(state) => {
+                push_indent(&mut self.out, indent);
+                let _ = write!(self.out, "state {}:", state.name.name);
+                if let Some(inline) = self.take_inline_comment_on_line(start_line) {
+                    self.out.push_str("  ");
+                    self.out.push_str(&inline);
+                }
+                self.out.push('\n');
+
+                self.emit_leading_comments_before(state.init.span().start, indent + 1);
+                let (init_line, _) = line_col(self.src, state.init.span().start);
+                push_indent(&mut self.out, indent + 1);
+                self.out.push_str("init = ");
+                format_expr(&state.init, 0, &mut self.out);
+                if let Some(inline) = self.take_inline_comment_on_line(init_line) {
+                    self.out.push_str("  ");
+                    self.out.push_str(&inline);
+                }
+                self.out.push('\n');
+
+                if let Some(reset) = &state.reset {
+                    match reset {
+                        StateReset::Expr(e) => {
+                            self.emit_leading_comments_before(e.span().start, indent + 1);
+                            let (r_line, _) = line_col(self.src, e.span().start);
+                            push_indent(&mut self.out, indent + 1);
+                            self.out.push_str("reset = ");
+                            format_expr(e, 0, &mut self.out);
+                            if let Some(inline) = self.take_inline_comment_on_line(r_line) {
+                                self.out.push_str("  ");
+                                self.out.push_str(&inline);
+                            }
+                            self.out.push('\n');
+                        }
+                        StateReset::Enter | StateReset::Exit => {
+                            while let Some(c) = self.comments.get(self.idx) {
+                                if c.offset >= state.span.end || c.inline {
+                                    break;
+                                }
+                                push_indent(&mut self.out, indent + 1);
+                                self.out.push_str(&c.text);
+                                self.out.push('\n');
+                                self.idx += 1;
+                            }
+                            push_indent(&mut self.out, indent + 1);
+                            self.out.push_str(match reset {
+                                StateReset::Enter => "reset = enter",
+                                StateReset::Exit => "reset = exit",
+                                StateReset::Expr(_) => unreachable!(),
+                            });
+                            let (reset_line, _) =
+                                line_col(self.src, state.span.end.saturating_sub(1));
+                            if let Some(inline) = self.take_inline_comment_on_line(reset_line) {
+                                self.out.push_str("  ");
+                                self.out.push_str(&inline);
+                            }
+                            self.out.push('\n');
+                        }
+                    }
+                }
+            }
+            Stmt::Portfolio(port) => {
+                push_indent(&mut self.out, indent);
+                self.out.push_str("portfolio:");
+                if let Some(inline) = self.take_inline_comment_on_line(start_line) {
+                    self.out.push_str("  ");
+                    self.out.push_str(&inline);
+                }
+                self.out.push('\n');
+                for (kw, expr_opt) in [
+                    ("rank ", &port.rank),
+                    ("take ", &port.take),
+                    ("max_exposure ", &port.max_exposure),
+                ] {
+                    if let Some(e) = expr_opt {
+                        self.emit_leading_comments_before(e.span().start, indent + 1);
+                        let (e_line, _) = line_col(self.src, e.span().start);
+                        push_indent(&mut self.out, indent + 1);
+                        self.out.push_str(kw);
+                        format_expr(e, 0, &mut self.out);
+                        if let Some(inline) = self.take_inline_comment_on_line(e_line) {
+                            self.out.push_str("  ");
+                            self.out.push_str(&inline);
+                        }
+                        self.out.push('\n');
+                    }
                 }
             }
             Stmt::Def(def) if def.body.is_empty() => {
@@ -363,12 +451,12 @@ fn format_state(state: &StateDecl, indent: usize, out: &mut String) {
     push_indent(out, indent);
     let _ = writeln!(out, "state {}:", state.name.name);
     push_indent(out, indent + 1);
-    out.push_str("init ");
+    out.push_str("init = ");
     format_expr(&state.init, 0, out);
     out.push('\n');
     if let Some(reset) = &state.reset {
         push_indent(out, indent + 1);
-        out.push_str("reset ");
+        out.push_str("reset = ");
         match reset {
             StateReset::Enter => out.push_str("enter"),
             StateReset::Exit => out.push_str("exit"),
@@ -639,5 +727,52 @@ fn format_expr(expr: &Expr, min_prec: u8, out: &mut String) {
     }
     if need_parens {
         out.push(')');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_source;
+
+    #[test]
+    fn preserves_comments_in_state_and_portfolio_blocks() {
+        let src = "\
+# leading comment
+state cnt:  # header comment
+    # before init
+    init = 0  # init inline
+    # before reset
+    reset = enter  # reset inline
+
+portfolio:  # port header
+    # rank comment
+    rank close  # rank inline
+    take 5
+
+# trailing comment
+entry = close > open  # entry inline
+exit = false
+";
+        let formatted = format_source(src).expect("format");
+        for expected in [
+            "# leading comment",
+            "state cnt:  # header comment",
+            "# before init",
+            "init = 0  # init inline",
+            "# before reset",
+            "reset = enter  # reset inline",
+            "portfolio:  # port header",
+            "# rank comment",
+            "rank close  # rank inline",
+            "# trailing comment",
+            "entry = close > open  # entry inline",
+        ] {
+            assert!(
+                formatted.contains(expected),
+                "missing `{expected}` in:\n{formatted}"
+            );
+        }
+        let reformatted = format_source(&formatted).expect("idempotent");
+        assert_eq!(formatted, reformatted);
     }
 }
