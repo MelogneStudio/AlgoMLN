@@ -98,10 +98,10 @@ impl ExpandedExpr {
 
 pub type OpExpander =
     Arc<dyn Fn(&[Arg], &mut HygieneCtx, Span) -> Result<ExpandedExpr, Diagnostic> + Send + Sync>;
-pub type SuffixExpander =
-    Arc<dyn Fn(Decimal, Span) -> Result<Expr, Diagnostic> + Send + Sync>;
-pub type ComparatorExpander =
-    Arc<dyn Fn(Expr, Expr, &mut HygieneCtx, Span) -> Result<ExpandedExpr, Diagnostic> + Send + Sync>;
+pub type SuffixExpander = Arc<dyn Fn(Decimal, Span) -> Result<Expr, Diagnostic> + Send + Sync>;
+pub type ComparatorExpander = Arc<
+    dyn Fn(Expr, Expr, &mut HygieneCtx, Span) -> Result<ExpandedExpr, Diagnostic> + Send + Sync,
+>;
 pub type BlockExpander =
     Arc<dyn Fn(&PluginBlock, &mut HygieneCtx) -> Result<Vec<Stmt>, Diagnostic> + Send + Sync>;
 
@@ -157,10 +157,41 @@ pub struct PluginRegistry {
 }
 
 const CORE_KEYWORDS: &[&str] = &[
-    "def", "return", "and", "or", "not", "if", "else", "true", "false", "state", "on", "while",
-    "score", "portfolio", "use", "for", "break", "continue", "class", "import", "lambda", "try",
-    "except", "with", "global", "nonlocal", "pass", "del", "yield", "async", "await", "raise",
-    "assert", "is", "in",
+    "def",
+    "return",
+    "and",
+    "or",
+    "not",
+    "if",
+    "else",
+    "true",
+    "false",
+    "state",
+    "on",
+    "while",
+    "score",
+    "portfolio",
+    "use",
+    "for",
+    "break",
+    "continue",
+    "class",
+    "import",
+    "lambda",
+    "try",
+    "except",
+    "with",
+    "global",
+    "nonlocal",
+    "pass",
+    "del",
+    "yield",
+    "async",
+    "await",
+    "raise",
+    "assert",
+    "is",
+    "in",
 ];
 
 const CORE_BUILTINS: &[&str] = &[

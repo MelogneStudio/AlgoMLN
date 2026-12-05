@@ -37,21 +37,13 @@ impl SyntaxExtensions {
     }
 
     /// Records a known-plugin suggestion for an uninstalled suffix.
-    pub fn suggest_suffix_plugin(
-        &mut self,
-        suffix: impl Into<String>,
-        plugin: impl Into<String>,
-    ) {
+    pub fn suggest_suffix_plugin(&mut self, suffix: impl Into<String>, plugin: impl Into<String>) {
         self.known_suffix_plugins
             .insert(suffix.into(), plugin.into());
     }
 
     /// Records a known-plugin suggestion for an uninstalled block keyword.
-    pub fn suggest_block_plugin(
-        &mut self,
-        keyword: impl Into<String>,
-        plugin: impl Into<String>,
-    ) {
+    pub fn suggest_block_plugin(&mut self, keyword: impl Into<String>, plugin: impl Into<String>) {
         self.known_block_plugins
             .insert(keyword.into(), plugin.into());
     }

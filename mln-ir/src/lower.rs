@@ -344,7 +344,9 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 Stmt::PluginBlock(_) => {
-                    return Err(IrError::Unsupported("unexpanded plugin block in IR lowering"))
+                    return Err(IrError::Unsupported(
+                        "unexpanded plugin block in IR lowering",
+                    ))
                 }
                 Stmt::Error(_) => return Err(IrError::Unsupported("parse error node")),
             }

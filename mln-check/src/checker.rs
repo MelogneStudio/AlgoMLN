@@ -192,7 +192,10 @@ impl<'a> Checker<'a> {
                 Stmt::PluginBlock(blk) => {
                     self.emit_error(
                         "E0300",
-                        format!("unexpanded plugin block `{}` reached checker", blk.keyword.name),
+                        format!(
+                            "unexpanded plugin block `{}` reached checker",
+                            blk.keyword.name
+                        ),
                         blk.span,
                     );
                 }
@@ -763,7 +766,10 @@ impl<'a> Checker<'a> {
                 Stmt::PluginBlock(blk) => {
                     self.emit_error(
                         "E0300",
-                        format!("unexpanded plugin block `{}` reached checker", blk.keyword.name),
+                        format!(
+                            "unexpanded plugin block `{}` reached checker",
+                            blk.keyword.name
+                        ),
                         blk.span,
                     );
                     checked_stmts.push(CheckedStmt::Error(blk.span));

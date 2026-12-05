@@ -635,6 +635,17 @@ impl Executor {
         Ok(())
     }
 
+    /// Returns the deterministic fingerprint of the compiled IR graph.
+    pub fn ir_fingerprint(&self) -> u64 {
+        self.ir_fingerprint
+    }
+
+    /// Computes a deterministic run fingerprint combining the IR graph fingerprint
+    /// with active plugin `(id, version, content_hash)` tuples (T7-08).
+    pub fn run_fingerprint(&self, plugins: &[(&str, &str, &str)]) -> u64 {
+        compute_run_fingerprint(self.ir_fingerprint, plugins)
+    }
+
     /// Captures a point-in-time snapshot of all per-node, state-var, symbol, and TF state.
     pub fn snapshot(&self) -> ExecutorSnapshot {
         ExecutorSnapshot {
@@ -2211,6 +2222,20 @@ fn fingerprint_ir(ir: &IrGraph) -> u64 {
         node.const_args.hash(&mut h);
         node.clock.hash(&mut h);
         node.ty.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Computes a deterministic run fingerprint from an IR fingerprint and active
+/// plugin `(id, version, content_hash)` tuples.
+pub fn compute_run_fingerprint(ir_fingerprint: u64, plugins: &[(&str, &str, &str)]) -> u64 {
+    let mut h = Fnv1a64::new();
+    ir_fingerprint.hash(&mut h);
+    plugins.len().hash(&mut h);
+    for (id, version, content_hash) in plugins {
+        id.hash(&mut h);
+        version.hash(&mut h);
+        content_hash.hash(&mut h);
     }
     h.finish()
 }

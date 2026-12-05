@@ -21,13 +21,19 @@ fn t7_03_unknown_suffix_and_block_suggest_installing_plugin() {
     assert_eq!(suf_out.diags.len(), 1);
     assert_eq!(suf_out.diags[0].code, "E0004");
     let help = suf_out.diags[0].help.as_deref().unwrap_or("");
-    assert!(help.contains("install") && help.contains("basis-points"), "{help}");
+    assert!(
+        help.contains("install") && help.contains("basis-points"),
+        "{help}"
+    );
 
     let blk_out = parse_with_extensions("risk 5%:\n    limit = 100\n", &ext);
     assert_eq!(blk_out.diags.len(), 1);
     assert_eq!(blk_out.diags[0].code, "E0140");
     let help = blk_out.diags[0].help.as_deref().unwrap_or("");
-    assert!(help.contains("install") && help.contains("risk-guard"), "{help}");
+    assert!(
+        help.contains("install") && help.contains("risk-guard"),
+        "{help}"
+    );
 
     // Even without a catalog entry, unknown suffix/block suggests installing the providing plugin.
     let gen_out = parse_with_extensions("alert:\n    msg = \"hi\"\n", &SyntaxExtensions::new());
@@ -72,7 +78,11 @@ exit = false
 
     let formatted = format(&parsed1.program);
     let parsed2 = parse_with_extensions(&formatted, &ext);
-    assert!(parsed2.diags.is_empty(), "reparse diags: {:?}", parsed2.diags);
+    assert!(
+        parsed2.diags.is_empty(),
+        "reparse diags: {:?}",
+        parsed2.diags
+    );
     assert_eq!(dump(&parsed1.program), dump(&parsed2.program));
 
     // Idempotent second format pass
