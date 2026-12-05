@@ -6,6 +6,7 @@
 pub mod error;
 pub mod loader;
 pub mod manifest;
+pub mod sandbox;
 
 pub use error::{Diagnostic, Severity};
 pub use loader::{
@@ -16,4 +17,7 @@ pub use manifest::{
     ConfigType, DslExtendCap, ExecuteCap, FaultAction, HostCeilings, KeyStoreCap, Limits, LogCap,
     Manifest, MarketDataCap, PluginMeta, PluginStateCap, PortfolioReadCap, ReadScope, SkipDefault,
     TimersCap, ToastCap, TradesReadCap, MAX_MANIFEST_BYTES, MAX_MODULE_BYTES, SUPPORTED_SCHEMA,
+};
+pub use sandbox::{
+    build_engine, EpochTicker, HostRuntimeConfig, PluginResourceLimiter, ABI_VERSION,
 };
