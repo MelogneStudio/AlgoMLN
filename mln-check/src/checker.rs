@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use mln_lang::{
-    Arg, CmpOp, Def, Diagnostic, EventSpec, Expr, GuardSpec, Program, ScoreStmt, Severity, Span,
-    StateReset, Stmt,
+    Arg, CmpOp, CompareOp, Def, Diagnostic, EventSpec, Expr, GuardSpec, Program, ScoreStmt,
+    Severity, Span, StateReset, Stmt,
 };
 use mln_std::{std_registry, OpRegistry, OpSpec, ParamTy, ReturnTy};
 
@@ -187,6 +187,13 @@ impl<'a> Checker<'a> {
                             poisoned_name: assigned_earlier,
                             checked_defaults: vec![None; d.params.len()],
                         },
+                    );
+                }
+                Stmt::PluginBlock(blk) => {
+                    self.emit_error(
+                        "E0300",
+                        format!("unexpanded plugin block `{}` reached checker", blk.keyword.name),
+                        blk.span,
                     );
                 }
                 Stmt::Error(_) => {
@@ -753,6 +760,14 @@ impl<'a> Checker<'a> {
                         span: d.span,
                     });
                 }
+                Stmt::PluginBlock(blk) => {
+                    self.emit_error(
+                        "E0300",
+                        format!("unexpanded plugin block `{}` reached checker", blk.keyword.name),
+                        blk.span,
+                    );
+                    checked_stmts.push(CheckedStmt::Error(blk.span));
+                }
                 Stmt::Error(span) => {
                     self.has_parse_error = true;
                     checked_stmts.push(CheckedStmt::Error(*span));
@@ -1237,6 +1252,14 @@ impl<'a> Checker<'a> {
                     span: *span,
                 }
             }
+            Expr::NumSuffix { suffix, span, .. } => {
+                self.emit_error(
+                    "E0300",
+                    format!("unexpanded number suffix `{suffix}` reached checker"),
+                    *span,
+                );
+                self.err_expr(*span)
+            }
             Expr::Compare { first, rest, span } => {
                 let c0 = self.check_expr(first, ambient, self_assign_target);
                 let mut checked_rest = Vec::with_capacity(rest.len());
@@ -1246,7 +1269,7 @@ impl<'a> Checker<'a> {
                     if cr.ty == Ty::Error {
                         any_err = true;
                     }
-                    checked_rest.push((*op, cr));
+                    checked_rest.push((op, cr));
                 }
                 if any_err {
                     return self.err_expr(*span);
@@ -1256,7 +1279,15 @@ impl<'a> Checker<'a> {
                 let mut all_const = c0.const_val.is_some();
                 let mut const_acc = true;
                 for (op, cr) in &checked_rest {
-                    if !types_comparable(*op, prev.ty, cr.ty) {
+                    let CompareOp::Builtin(cmp_op) = op else {
+                        self.emit_error(
+                            "E0300",
+                            format!("unexpanded comparator `{}` reached checker", op.as_str()),
+                            *span,
+                        );
+                        return self.err_expr(*span);
+                    };
+                    if !types_comparable(*cmp_op, prev.ty, cr.ty) {
                         self.emit_error(
                             "E0300",
                             format!("cannot compare {} and {}", prev.ty, cr.ty),
@@ -1266,7 +1297,7 @@ impl<'a> Checker<'a> {
                     }
                     if all_const {
                         if let (Some(lv), Some(rv)) = (&prev.const_val, &cr.const_val) {
-                            if let Some(b) = fold_compare_pair(*op, lv, rv) {
+                            if let Some(b) = fold_compare_pair(*cmp_op, lv, rv) {
                                 const_acc = const_acc && b;
                             } else {
                                 all_const = false;
@@ -2124,6 +2155,7 @@ impl<'a> Checker<'a> {
                 | Stmt::While(_)
                 | Stmt::Score(_)
                 | Stmt::Portfolio(_)
+                | Stmt::PluginBlock(_)
                 | Stmt::Error(_) => {}
             }
         }
@@ -2247,6 +2279,7 @@ fn collect_calls_in_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
             collect_calls_in_expr(index, out);
         }
         Expr::Num { .. }
+        | Expr::NumSuffix { .. }
         | Expr::Timeframe(_)
         | Expr::Str(_, _)
         | Expr::Bool(_, _)
@@ -2295,6 +2328,7 @@ fn expr_has_error(root: &Expr) -> bool {
                 stack.push(index);
             }
             Expr::Num { .. }
+            | Expr::NumSuffix { .. }
             | Expr::Timeframe(_)
             | Expr::Str(_, _)
             | Expr::Bool(_, _)
@@ -2339,6 +2373,9 @@ fn stmt_has_error(stmt: &Stmt) -> bool {
             port_blk.rank.as_ref().is_some_and(expr_has_error)
                 || port_blk.take.as_ref().is_some_and(expr_has_error)
                 || port_blk.max_exposure.as_ref().is_some_and(expr_has_error)
+        }
+        Stmt::PluginBlock(blk) => {
+            blk.header.iter().any(expr_has_error) || blk.body.iter().any(stmt_has_error)
         }
     }
 }

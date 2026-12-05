@@ -1,8 +1,8 @@
 use std::fmt::Write;
 
 use crate::ast::{
-    BinOp, Def, EventSpec, Expr, GuardSpec, OnBlock, PortfolioBlock, Program, ScoreBlock,
-    ScoreStmt, StateDecl, StateReset, Stmt, UnOp, WhileBlock,
+    BinOp, Def, EventSpec, Expr, GuardSpec, OnBlock, PluginBlock, PortfolioBlock, Program,
+    ScoreBlock, ScoreStmt, StateDecl, StateReset, Stmt, UnOp, WhileBlock,
 };
 use crate::lexer::TfUnit;
 
@@ -31,8 +31,22 @@ fn dump_stmt(stmt: &Stmt, out: &mut String) {
         Stmt::While(while_blk) => dump_while(while_blk, out),
         Stmt::Score(score_blk) => dump_score(score_blk, out),
         Stmt::Portfolio(port_blk) => dump_portfolio(port_blk, out),
+        Stmt::PluginBlock(plugin_blk) => dump_plugin_block(plugin_blk, out),
         Stmt::Error(_) => out.push_str("(error)"),
     }
+}
+
+fn dump_plugin_block(blk: &PluginBlock, out: &mut String) {
+    let _ = write!(out, "(plugin-block {}", blk.keyword.name);
+    for h in &blk.header {
+        out.push(' ');
+        dump_expr(h, out);
+    }
+    for s in &blk.body {
+        out.push(' ');
+        dump_stmt(s, out);
+    }
+    out.push(')');
 }
 
 fn dump_score(score: &ScoreBlock, out: &mut String) {
@@ -198,6 +212,9 @@ pub fn dump_expr(expr: &Expr, out: &mut String) {
                         out.push('%');
                     }
                 }
+                Expr::NumSuffix { value, suffix, .. } => {
+                    let _ = write!(out, "{}{}", value.normalize(), suffix);
+                }
                 Expr::Timeframe(tf) => {
                     let _ = write!(out, "{}{}", tf.n, tf.unit);
                 }
@@ -245,7 +262,7 @@ pub fn dump_expr(expr: &Expr, out: &mut String) {
                     for (op, rhs) in rest.iter().rev() {
                         stack.push(DumpTask::Expr(rhs));
                         stack.push(DumpTask::Char(' '));
-                        stack.push(DumpTask::Str(op.as_str()));
+                        stack.push(DumpTask::Ident(op.as_str()));
                         stack.push(DumpTask::Char(' '));
                     }
                     stack.push(DumpTask::Expr(first));

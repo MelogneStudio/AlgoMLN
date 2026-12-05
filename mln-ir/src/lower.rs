@@ -6,7 +6,8 @@ use mln_check::const_eval::{
 };
 use mln_check::{check, CheckConfig, CheckedProgram, ConstVal, Tf};
 use mln_lang::{
-    Arg, CmpOp, Def, Diagnostic, EventSpec, Expr, GuardSpec, Program, ScoreStmt, StateReset, Stmt,
+    Arg, CmpOp, CompareOp, Def, Diagnostic, EventSpec, Expr, GuardSpec, Program, ScoreStmt,
+    StateReset, Stmt,
 };
 use mln_std::{std_registry, OpRegistry, OpSpec, ParamTy};
 use rust_decimal::Decimal;
@@ -342,6 +343,9 @@ impl<'a> Lowerer<'a> {
                         max_exposure,
                     });
                 }
+                Stmt::PluginBlock(_) => {
+                    return Err(IrError::Unsupported("unexpanded plugin block in IR lowering"))
+                }
                 Stmt::Error(_) => return Err(IrError::Unsupported("parse error node")),
             }
         }
@@ -528,10 +532,13 @@ impl<'a> Lowerer<'a> {
                 let mut all_const = prev.const_val.is_some();
                 let mut const_acc = true;
                 for (op, rhs) in rest {
+                    let CompareOp::Builtin(cmp_op) = op else {
+                        return Err(IrError::Unsupported("unexpanded comparator in IR lowering"));
+                    };
                     let cur = self.lower_expr(rhs, ambient)?;
                     if all_const {
                         if let (Some(a), Some(b)) = (&prev.const_val, &cur.const_val) {
-                            if let Some(res) = fold_ir_cmp(*op, a, b) {
+                            if let Some(res) = fold_ir_cmp(*cmp_op, a, b) {
                                 const_acc = const_acc && res;
                             } else {
                                 all_const = false;
@@ -541,7 +548,7 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                     let cclock = combine_ir_clocks(&[prev.clock, cur.clock], self.base_clock);
-                    cmp_pairs.push((prev.node, cur.node, *op, cclock));
+                    cmp_pairs.push((prev.node, cur.node, *cmp_op, cclock));
                     prev = cur;
                 }
                 if all_const {
@@ -704,6 +711,9 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Call { callee, args, .. } => self.lower_call(callee, args, ambient),
             Expr::Attr { base, name, .. } => self.lower_attr(base, &name.name, ambient),
+            Expr::NumSuffix { .. } => Err(IrError::Unsupported(
+                "unexpanded number suffix in IR lowering",
+            )),
             Expr::Error(_) => Err(IrError::Unsupported("error node")),
         }
     }
@@ -994,10 +1004,13 @@ impl<'a> Lowerer<'a> {
                 };
                 let mut acc = true;
                 for (op, rhs) in rest {
+                    let CompareOp::Builtin(cmp_op) = op else {
+                        return Ok(None);
+                    };
                     let Some(cur) = self.eval_const_only(rhs)? else {
                         return Ok(None);
                     };
-                    let Some(res) = fold_ir_cmp(*op, &prev, &cur) else {
+                    let Some(res) = fold_ir_cmp(*cmp_op, &prev, &cur) else {
                         return Ok(None);
                     };
                     acc = acc && res;

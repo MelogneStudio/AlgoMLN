@@ -4,7 +4,8 @@ use proptest::prelude::*;
 use rust_decimal::Decimal;
 
 use mln_lang::{
-    dump, lex, parse, Arg, BinOp, CmpOp, Expr, Ident, Program, Span, Stmt, TfUnit, Timeframe, UnOp,
+    dump, lex, parse, Arg, BinOp, CmpOp, CompareOp, Expr, Ident, Program, Span, Stmt, TfUnit,
+    Timeframe, UnOp,
 };
 
 fn check_expr_spans(expr: &Expr, parent_span: Span, src: &str) {
@@ -58,6 +59,7 @@ fn check_expr_spans(expr: &Expr, parent_span: Span, src: &str) {
             assert!(tf.span.start >= span.start && tf.span.end <= span.end);
         }
         Expr::Num { .. }
+        | Expr::NumSuffix { .. }
         | Expr::Timeframe(_)
         | Expr::Str(_, _)
         | Expr::Bool(_, _)
@@ -174,6 +176,16 @@ fn check_stmt_spans(stmt: &Stmt, src: &str) {
                 check_expr_spans(m, span, src);
             }
         }
+        Stmt::PluginBlock(b) => {
+            assert!(b.keyword.span.start >= span.start && b.keyword.span.end <= span.end);
+            for h in &b.header {
+                check_expr_spans(h, span, src);
+            }
+            for s in &b.body {
+                assert!(s.span().start >= span.start && s.span().end <= span.end);
+                check_stmt_spans(s, src);
+            }
+        }
         Stmt::Error(_) => {}
     }
 }
@@ -252,12 +264,12 @@ fn arb_expr() -> impl Strategy<Value = Expr> {
                 prop::collection::vec(
                     (
                         prop::sample::select(vec![
-                            CmpOp::Eq,
-                            CmpOp::NotEq,
-                            CmpOp::Lt,
-                            CmpOp::LtEq,
-                            CmpOp::Gt,
-                            CmpOp::GtEq,
+                            CompareOp::Builtin(CmpOp::Eq),
+                            CompareOp::Builtin(CmpOp::NotEq),
+                            CompareOp::Builtin(CmpOp::Lt),
+                            CompareOp::Builtin(CmpOp::LtEq),
+                            CompareOp::Builtin(CmpOp::Gt),
+                            CompareOp::Builtin(CmpOp::GtEq),
                         ]),
                         inner.clone(),
                     ),
@@ -451,6 +463,7 @@ fn print_fully_parens(expr: &Expr) -> String {
         Expr::At { base, tf, .. } => {
             format!("({} @ {}{})", print_fully_parens(base), tf.n, tf.unit)
         }
+        Expr::NumSuffix { value, suffix, .. } => format!("{}{}", value.normalize(), suffix),
         Expr::Error(_) => unreachable!(),
     }
 }
@@ -474,6 +487,7 @@ fn prec(expr: &Expr) -> u8 {
         Expr::Binary { op: BinOp::Pow, .. } => 8,
         Expr::Call { .. } | Expr::Index { .. } | Expr::Attr { .. } | Expr::At { .. } => 9,
         Expr::Num { .. }
+        | Expr::NumSuffix { .. }
         | Expr::Timeframe(_)
         | Expr::Str(_, _)
         | Expr::Bool(_, _)
@@ -586,6 +600,7 @@ fn print_minimal_parens(expr: &Expr) -> String {
             let bs = wrap_if(print_minimal_parens(base), prec(base) < 9);
             format!("{bs} @ {}{}", tf.n, tf.unit)
         }
+        Expr::NumSuffix { value, suffix, .. } => format!("{}{}", value.normalize(), suffix),
         Expr::Error(_) => unreachable!(),
     }
 }

@@ -30,6 +30,7 @@ pub enum Stmt {
     While(WhileBlock),
     Score(ScoreBlock),
     Portfolio(PortfolioBlock),
+    PluginBlock(PluginBlock),
     Error(Span),
 }
 
@@ -44,8 +45,18 @@ impl Stmt {
             Stmt::While(b) => b.span,
             Stmt::Score(s) => s.span,
             Stmt::Portfolio(p) => p.span,
+            Stmt::PluginBlock(p) => p.span,
         }
     }
+}
+
+/// A generic plugin block (`<keyword> [header...]:`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginBlock {
+    pub keyword: Ident,
+    pub header: Vec<Expr>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
 }
 
 /// A scoring module (`score <name> weight <expr>:`).
@@ -210,6 +221,23 @@ impl CmpOp {
     }
 }
 
+/// Comparison operator in `Expr::Compare` (built-in or plugin-named comparator).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompareOp {
+    Builtin(CmpOp),
+    Named(Ident),
+}
+
+impl CompareOp {
+    /// Returns the source spelling of this comparison operator.
+    pub fn as_str(&self) -> &str {
+        match self {
+            CompareOp::Builtin(op) => op.as_str(),
+            CompareOp::Named(id) => &id.name,
+        }
+    }
+}
+
 /// A call argument, positional or keyword (`name = expr`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arg {
@@ -224,6 +252,11 @@ pub enum Expr {
     Num {
         value: Decimal,
         pct: bool,
+        span: Span,
+    },
+    NumSuffix {
+        value: Decimal,
+        suffix: String,
         span: Span,
     },
     Timeframe(Timeframe),
@@ -243,7 +276,7 @@ pub enum Expr {
     },
     Compare {
         first: Box<Expr>,
-        rest: Vec<(CmpOp, Expr)>,
+        rest: Vec<(CompareOp, Expr)>,
         span: Span,
     },
     Not(Box<Expr>, Span),
@@ -283,6 +316,7 @@ impl Expr {
     pub fn span(&self) -> Span {
         match self {
             Expr::Num { span, .. }
+            | Expr::NumSuffix { span, .. }
             | Expr::Str(_, span)
             | Expr::Bool(_, span)
             | Expr::Unary { span, .. }
@@ -353,6 +387,7 @@ fn drain_children(expr: &mut Expr, stack: &mut Vec<Expr>) {
             stack.push(std::mem::replace(base.as_mut(), dummy()));
         }
         Expr::Num { .. }
+        | Expr::NumSuffix { .. }
         | Expr::Timeframe(_)
         | Expr::Str(_, _)
         | Expr::Bool(_, _)

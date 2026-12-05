@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 
 use crate::ast::{
-    Arg, BinOp, CmpOp, Def, EventSpec, Expr, GuardSpec, Ident, OnBlock, Param, PortfolioBlock,
-    Program, ScoreBlock, ScoreStmt, StateDecl, StateReset, Stmt, Timeframe, UnOp, WhileBlock,
+    Arg, BinOp, CmpOp, CompareOp, Def, EventSpec, Expr, GuardSpec, Ident, OnBlock, Param,
+    PluginBlock, PortfolioBlock, Program, ScoreBlock, ScoreStmt, StateDecl, StateReset, Stmt,
+    Timeframe, UnOp, WhileBlock,
 };
 use crate::diag::{finalize_diagnostics, Diagnostic};
-use crate::lexer::{lex, Kw, Token, TokenKind};
+use crate::ext::SyntaxExtensions;
+use crate::lexer::{lex_with_extensions, Kw, Token, TokenKind};
 use crate::span::Span;
 
 /// Maximum expression nesting depth before `E0120` is emitted.
@@ -22,9 +24,14 @@ pub struct ParseOutput {
 ///
 /// Always returns a `Program` (with `Error` nodes where recovery occurred) and never panics.
 pub fn parse(src: &str) -> ParseOutput {
-    let lex_out = lex(src);
+    parse_with_extensions(src, &SyntaxExtensions::default())
+}
+
+/// Parses `src` with plugin-registered [`SyntaxExtensions`].
+pub fn parse_with_extensions(src: &str, ext: &SyntaxExtensions) -> ParseOutput {
+    let lex_out = lex_with_extensions(src, ext);
     let eof_offset = lex_out.tokens.last().map_or(0, |t| t.span.end);
-    let mut parser = Parser::new(lex_out.tokens, lex_out.diags);
+    let mut parser = Parser::new(lex_out.tokens, lex_out.diags, ext);
     let program = parser.parse_program();
     finalize_diagnostics(&mut parser.diags, eof_offset);
     ParseOutput {
@@ -41,8 +48,9 @@ fn is_phase5_block_keyword(word: &str) -> bool {
     matches!(word, "state" | "on" | "while" | "score" | "portfolio")
 }
 
-struct Parser {
+struct Parser<'a> {
     tokens: Vec<Token>,
+    ext: &'a SyntaxExtensions,
     pos: usize,
     diags: Vec<Diagnostic>,
     lex_diag_starts: HashSet<u32>,
@@ -51,11 +59,12 @@ struct Parser {
     saw_err_token_in_stmt: bool,
 }
 
-impl Parser {
-    fn new(tokens: Vec<Token>, lex_diags: Vec<Diagnostic>) -> Self {
+impl<'a> Parser<'a> {
+    fn new(tokens: Vec<Token>, lex_diags: Vec<Diagnostic>, ext: &'a SyntaxExtensions) -> Self {
         let lex_diag_starts = lex_diags.iter().map(|d| d.span.start).collect();
         Self {
             tokens,
+            ext,
             pos: 0,
             diags: lex_diags,
             lex_diag_starts,
@@ -275,6 +284,26 @@ impl Parser {
                 }
             }
             TokenKind::Ident(ref word)
+                if self.ext.block_keywords.contains(word.as_str())
+                    && !matches!(
+                        self.peek_second_kind(),
+                        Some(TokenKind::Eq | TokenKind::Aug(_))
+                    ) =>
+            {
+                if in_def {
+                    let kw_tok = self.bump();
+                    self.emit_stmt_error(Diagnostic::error(
+                        "E0119",
+                        "only assignments are allowed in a `def` block",
+                        kw_tok.span,
+                    ));
+                    self.recover_to_stmt_end();
+                    self.skip_indented_block();
+                    return Stmt::Error(kw_tok.span);
+                }
+                self.parse_plugin_block()
+            }
+            TokenKind::Ident(ref word)
                 if is_block_keyword(word)
                     && !matches!(
                         self.peek_second_kind(),
@@ -286,11 +315,37 @@ impl Parser {
                     TokenKind::Ident(s) => s,
                     _ => unreachable!(),
                 };
-                self.emit_stmt_error(Diagnostic::error(
-                    "E0140",
-                    format!("`{word}` blocks are not available in this version"),
-                    kw_tok.span,
-                ));
+                self.emit_stmt_error(
+                    Diagnostic::error(
+                        "E0140",
+                        format!("`{word}` blocks are not available in this version"),
+                        kw_tok.span,
+                    )
+                    .with_help(self.ext.block_install_help(&word)),
+                );
+                self.recover_to_stmt_end();
+                self.skip_indented_block();
+                Stmt::Error(kw_tok.span)
+            }
+            TokenKind::Ident(ref word)
+                if !matches!(
+                    self.peek_second_kind(),
+                    Some(TokenKind::Eq | TokenKind::Aug(_))
+                ) && self.line_has_block_colon() =>
+            {
+                let kw_tok = self.bump();
+                let word = match kw_tok.kind {
+                    TokenKind::Ident(s) => s,
+                    _ => unreachable!(),
+                };
+                self.emit_stmt_error(
+                    Diagnostic::error(
+                        "E0140",
+                        format!("unknown block keyword `{word}`"),
+                        kw_tok.span,
+                    )
+                    .with_help(self.ext.block_install_help(&word)),
+                );
                 self.recover_to_stmt_end();
                 self.skip_indented_block();
                 Stmt::Error(kw_tok.span)
@@ -1058,6 +1113,81 @@ impl Parser {
         })
     }
 
+    fn line_has_block_colon(&self) -> bool {
+        let mut idx = self.pos + 1;
+        while let Some(tok) = self.tokens.get(idx) {
+            match tok.kind {
+                TokenKind::Colon => {
+                    return matches!(
+                        self.tokens.get(idx + 1).map(|t| &t.kind),
+                        Some(TokenKind::Nl)
+                    ) && matches!(
+                        self.tokens.get(idx + 2).map(|t| &t.kind),
+                        Some(TokenKind::Ind)
+                    );
+                }
+                TokenKind::Nl | TokenKind::Eof | TokenKind::Ded => return false,
+                _ => idx += 1,
+            }
+        }
+        false
+    }
+
+    fn parse_plugin_block(&mut self) -> Stmt {
+        let kw_tok = self.bump();
+        let kw_name = match kw_tok.kind {
+            TokenKind::Ident(s) => s,
+            _ => unreachable!(),
+        };
+        let keyword = Ident {
+            name: kw_name.clone(),
+            span: kw_tok.span,
+        };
+        let mut header = Vec::new();
+        while !self.stmt_has_error
+            && !matches!(
+                self.peek_kind(),
+                TokenKind::Colon | TokenKind::Nl | TokenKind::Eof | TokenKind::Ded
+            )
+        {
+            let expr = self.parse_expr();
+            header.push(expr);
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+            }
+        }
+        let label = format!("`{kw_name}`");
+        let Some(colon_span) = self.expect_block_header_colon(kw_tok.span, &label) else {
+            return Stmt::Error(kw_tok.span);
+        };
+        self.bump(); // `IND`
+        let mut body = Vec::new();
+        let mut end_span = colon_span;
+        loop {
+            match self.peek_kind() {
+                TokenKind::Ded => {
+                    self.bump();
+                    break;
+                }
+                TokenKind::Eof => break,
+                TokenKind::Nl => {
+                    self.bump();
+                }
+                _ => {
+                    let stmt = self.parse_stmt(false);
+                    end_span = end_span.join(stmt.span());
+                    body.push(stmt);
+                }
+            }
+        }
+        Stmt::PluginBlock(PluginBlock {
+            keyword,
+            header,
+            body,
+            span: kw_tok.span.join(end_span),
+        })
+    }
+
     fn expect_block_header_colon(&mut self, kw_span: Span, kind: &str) -> Option<Span> {
         if self.stmt_has_error {
             self.recover_to_stmt_end();
@@ -1375,18 +1505,40 @@ impl Parser {
         let first = self.parse_arith();
         let mut rest = Vec::new();
         while !self.stmt_has_error {
-            let Some(op) = (match self.peek_kind() {
-                TokenKind::EqEq => Some(CmpOp::Eq),
-                TokenKind::BangEq => Some(CmpOp::NotEq),
-                TokenKind::Lt => Some(CmpOp::Lt),
-                TokenKind::LtEq => Some(CmpOp::LtEq),
-                TokenKind::Gt => Some(CmpOp::Gt),
-                TokenKind::GtEq => Some(CmpOp::GtEq),
-                _ => None,
-            }) else {
-                break;
+            let op = match self.peek_kind().clone() {
+                TokenKind::EqEq => {
+                    self.bump();
+                    CompareOp::Builtin(CmpOp::Eq)
+                }
+                TokenKind::BangEq => {
+                    self.bump();
+                    CompareOp::Builtin(CmpOp::NotEq)
+                }
+                TokenKind::Lt => {
+                    self.bump();
+                    CompareOp::Builtin(CmpOp::Lt)
+                }
+                TokenKind::LtEq => {
+                    self.bump();
+                    CompareOp::Builtin(CmpOp::LtEq)
+                }
+                TokenKind::Gt => {
+                    self.bump();
+                    CompareOp::Builtin(CmpOp::Gt)
+                }
+                TokenKind::GtEq => {
+                    self.bump();
+                    CompareOp::Builtin(CmpOp::GtEq)
+                }
+                TokenKind::Ident(name) if self.ext.comparators.contains(name.as_str()) => {
+                    let tok = self.bump();
+                    CompareOp::Named(Ident {
+                        name,
+                        span: tok.span,
+                    })
+                }
+                _ => break,
             };
-            self.bump();
             let rhs = self.parse_arith();
             rest.push((op, rhs));
         }
@@ -1719,6 +1871,14 @@ impl Parser {
                 Expr::Num {
                     value,
                     pct,
+                    span: tok.span,
+                }
+            }
+            TokenKind::NumSuffix { value, suffix } => {
+                self.bump();
+                Expr::NumSuffix {
+                    value,
+                    suffix,
                     span: tok.span,
                 }
             }

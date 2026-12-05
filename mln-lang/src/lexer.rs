@@ -4,6 +4,7 @@ use std::str::FromStr;
 use rust_decimal::Decimal;
 
 use crate::diag::{finalize_diagnostics, Diagnostic, MAX_DIAGNOSTICS};
+use crate::ext::SyntaxExtensions;
 use crate::span::Span;
 
 /// Maximum allowed source size in bytes (1 MiB).
@@ -84,6 +85,7 @@ impl AugOp {
 pub enum TokenKind {
     Ident(String),
     Num { value: Decimal, pct: bool },
+    NumSuffix { value: Decimal, suffix: String },
     Timeframe { n: u32, unit: TfUnit },
     Str(String),
     Kw(Kw),
@@ -147,6 +149,10 @@ pub fn tokens_str(tokens: &[Token]) -> String {
                     out.push_str(&format!("NUM({norm})"));
                 }
             }
+            TokenKind::NumSuffix { value, suffix } => {
+                let norm = value.normalize();
+                out.push_str(&format!("NUM({norm}{suffix})"));
+            }
             TokenKind::Timeframe { n, unit } => out.push_str(&format!("TF({n}{unit})")),
             TokenKind::Str(s) => out.push_str(&format!("STR({s})")),
             TokenKind::Kw(k) => out.push_str(&format!("KW({})", k.as_str())),
@@ -184,6 +190,11 @@ pub fn tokens_str(tokens: &[Token]) -> String {
 
 /// Tokenizes `src` into tokens and diagnostics. Total: never panics or hangs.
 pub fn lex(src: &str) -> LexOutput {
+    lex_with_extensions(src, &SyntaxExtensions::default())
+}
+
+/// Tokenizes `src` with plugin-registered [`SyntaxExtensions`].
+pub fn lex_with_extensions(src: &str, ext: &SyntaxExtensions) -> LexOutput {
     if src.len() > MAX_SOURCE_BYTES {
         let diag = Diagnostic::error(
             "E0017",
@@ -204,7 +215,7 @@ pub fn lex(src: &str) -> LexOutput {
     }
 
     let eof_offset = src.len() as u32;
-    let mut lexer = Lexer::new(src);
+    let mut lexer = Lexer::new(src, ext);
     lexer.run();
     finalize_diagnostics(&mut lexer.diags, eof_offset);
     LexOutput {
@@ -216,6 +227,7 @@ pub fn lex(src: &str) -> LexOutput {
 struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
+    ext: &'a SyntaxExtensions,
     pos: usize,
     tokens: Vec<Token>,
     diags: Vec<Diagnostic>,
@@ -228,11 +240,12 @@ struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new(src: &'a str, ext: &'a SyntaxExtensions) -> Self {
         let pos = if src.starts_with('\u{FEFF}') { 3 } else { 0 };
         Self {
             src,
             bytes: src.as_bytes(),
+            ext,
             pos,
             tokens: Vec::new(),
             diags: Vec::new(),
@@ -933,12 +946,24 @@ impl<'a> Lexer<'a> {
                     Span::new(start as u32, self.pos as u32),
                 ));
                 self.push_token(TokenKind::Err, start, self.pos);
+            } else if self.ext.suffixes.contains(suffix) {
+                self.push_token(
+                    TokenKind::NumSuffix {
+                        value,
+                        suffix: suffix.to_string(),
+                    },
+                    start,
+                    self.pos,
+                );
             } else {
-                self.diags.push(Diagnostic::error(
-                    "E0004",
-                    format!("unknown number suffix `{suffix}`"),
-                    Span::new(start as u32, self.pos as u32),
-                ));
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0004",
+                        format!("unknown number suffix `{suffix}`"),
+                        Span::new(start as u32, self.pos as u32),
+                    )
+                    .with_help(self.ext.suffix_install_help(suffix)),
+                );
                 self.push_token(TokenKind::Err, start, self.pos);
             }
             return;
