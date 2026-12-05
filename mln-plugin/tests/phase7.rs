@@ -135,8 +135,7 @@ fn t7_01_core_keyword_or_builtin_collision_rejected_e0700() {
                 ..Default::default()
             },
         )
-        .err()
-        .expect("must reject core keyword collision");
+        .expect_err("must reject core keyword collision");
     assert_eq!(err1.code, "E0700");
 
     // Collides with built-in operator `ema`
@@ -151,8 +150,7 @@ fn t7_01_core_keyword_or_builtin_collision_rejected_e0700() {
                 ..Default::default()
             },
         )
-        .err()
-        .expect("must reject built-in collision");
+        .expect_err("must reject built-in collision");
     assert_eq!(err2.code, "E0700");
 
     // Collides with built-in suffix `m`
@@ -173,8 +171,7 @@ fn t7_01_core_keyword_or_builtin_collision_rejected_e0700() {
                 ..Default::default()
             },
         )
-        .err()
-        .expect("must reject built-in suffix collision");
+        .expect_err("must reject built-in suffix collision");
     assert_eq!(err3.code, "E0700");
 }
 
@@ -197,8 +194,7 @@ fn t7_02_plugin_without_register_dsl_rejected_e0701() {
                 ..Default::default()
             },
         )
-        .err()
-        .expect("must reject without register_dsl");
+        .expect_err("must reject without register_dsl");
     assert_eq!(err.code, "E0701");
 }
 
@@ -501,4 +497,81 @@ exit = false
     assert!(expanded.diags.is_empty(), "{:?}", expanded.diags);
     let checked = check(&expanded.program, &std_registry(), &CheckConfig::default());
     assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+}
+
+#[test]
+fn score_block_local_with_plugin_comparator_hoists_inside_score() {
+    let mut reg = PluginRegistry::new();
+    reg.install_plugin(manifest("cross", "1.0.0", "h1", &[Capability::RegisterDsl]))
+        .unwrap();
+    reg.register_dsl(
+        "cross",
+        DslRegistration {
+            comparators: vec![crosses_above_comparator()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let src = "\
+score trend weight 1.0:
+    local_ma = sma(close, 3)
+    points 10 if close crosses_above local_ma
+entry = close > open
+exit = false
+";
+    let parsed = parse_with_extensions(src, &reg.syntax_extensions());
+    assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+    let expanded = expand_program(&parsed.program, &reg);
+    assert!(expanded.diags.is_empty(), "{:?}", expanded.diags);
+    let checked = check(&expanded.program, &std_registry(), &CheckConfig::default());
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+}
+
+#[test]
+fn chained_comparison_with_named_comparator_avoids_duplicate_rhs_eval() {
+    let mut reg = PluginRegistry::new();
+    reg.install_plugin(manifest("cross", "1.0.0", "h1", &[Capability::RegisterDsl]))
+        .unwrap();
+    reg.register_dsl(
+        "cross",
+        DslRegistration {
+            comparators: vec![crosses_above_comparator()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let src = "\
+entry = close crosses_above sma(close, 3) < high
+exit = false
+";
+    let parsed = parse_with_extensions(src, &reg.syntax_extensions());
+    assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+    let expanded = expand_program(&parsed.program, &reg);
+    assert!(expanded.diags.is_empty(), "{:?}", expanded.diags);
+
+    let dumped = dump(&expanded.program);
+    assert_eq!(
+        dumped.matches("(call sma close 3)").count(),
+        1,
+        "middle expression should only be evaluated once: {dumped}"
+    );
+}
+
+#[test]
+fn duplicate_names_within_single_registration_rejected_e0700() {
+    let mut reg = PluginRegistry::new();
+    reg.install_plugin(manifest("dup", "1.0.0", "h1", &[Capability::RegisterDsl]))
+        .unwrap();
+    let err = reg
+        .register_dsl(
+            "dup",
+            DslRegistration {
+                suffixes: vec![bps_suffix(), bps_suffix()],
+                ..Default::default()
+            },
+        )
+        .expect_err("duplicate suffix within same DslRegistration must be rejected");
+    assert_eq!(err.code, "E0700");
 }
