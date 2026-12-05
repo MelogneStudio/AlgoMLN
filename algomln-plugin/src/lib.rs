@@ -4,9 +4,13 @@
 //! Phase P1: Manifest schema, capability registry, validation, and streamed SHA-256 loader.
 
 pub mod error;
+pub mod loader;
 pub mod manifest;
 
 pub use error::{Diagnostic, Severity};
+pub use loader::{
+    load_manifest, load_manifest_from_str, load_manifest_with, LoadedManifest, LoaderOptions,
+};
 pub use manifest::{
     ApiAccessCap, BacktestSection, BacktestSupport, Capabilities, Capability, ConfigEntry,
     ConfigType, DslExtendCap, ExecuteCap, FaultAction, HostCeilings, KeyStoreCap, Limits, LogCap,
