@@ -1,4 +1,7 @@
-use mln_lang::{dump, format, lex_with_extensions, parse_with_extensions, SyntaxExtensions};
+use mln_lang::{
+    dump, format, format_source, lex_with_extensions, parse, parse_with_extensions,
+    SyntaxExtensions,
+};
 
 #[test]
 fn registered_suffix_lexes_and_parses() {
@@ -87,4 +90,35 @@ exit = false
 
     // Idempotent second format pass
     assert_eq!(formatted, format(&parsed2.program));
+}
+
+#[test]
+fn t8_02_comment_preserving_formatter_is_idempotent_and_preserves_ast() {
+    let src = "\
+# Strategy header comment
+def fast_ma(x, n):  # helper def
+    # inside def
+    res = ema(x, n)
+    return res  # return value
+
+# Signal definitions
+ma = fast_ma(close, 20)
+entry = close > ma  # breakout
+exit = close < ma
+# trailing comment
+";
+    let f1 = format_source(src).expect("format 1");
+    let f2 = format_source(&f1).expect("format 2");
+    assert_eq!(f1, f2, "formatter must be idempotent");
+    assert!(f1.contains("# Strategy header comment"));
+    assert!(f1.contains("# helper def"));
+    assert!(f1.contains("# inside def"));
+    assert!(f1.contains("# return value"));
+    assert!(f1.contains("# breakout"));
+    assert!(f1.contains("# trailing comment"));
+
+    let p_orig = parse(src);
+    let p_fmt = parse(&f1);
+    assert!(p_fmt.diags.is_empty());
+    assert_eq!(dump(&p_orig.program), dump(&p_fmt.program));
 }

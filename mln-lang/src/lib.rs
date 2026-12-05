@@ -22,7 +22,7 @@ pub use diag::{line_col, render, Diagnostic, Severity};
 pub use dump::dump;
 pub use error_codes::{ErrorCodeInfo, ERROR_CODES};
 pub use ext::SyntaxExtensions;
-pub use format::format;
+pub use format::{format, format_source, format_source_with_extensions};
 pub use lexer::{
     lex, lex_with_extensions, tokens_str, AugOp, Kw, LexOutput, TfUnit, Token, TokenKind,
 };

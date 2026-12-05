@@ -4,6 +4,9 @@ use crate::ast::{
     BinOp, Def, EventSpec, Expr, GuardSpec, OnBlock, PluginBlock, PortfolioBlock, Program,
     ScoreBlock, ScoreStmt, StateDecl, StateReset, Stmt, UnOp, WhileBlock,
 };
+use crate::diag::{line_col, Diagnostic};
+use crate::ext::SyntaxExtensions;
+use crate::parser::parse_with_extensions;
 
 /// Formats a parsed [`Program`] back into valid `.mln` source text.
 pub fn format(p: &Program) -> String {
@@ -12,6 +15,294 @@ pub fn format(p: &Program) -> String {
         format_stmt(stmt, 0, &mut out);
     }
     out
+}
+
+#[derive(Debug, Clone)]
+struct CommentEntry {
+    offset: u32,
+    line: u32,
+    inline: bool,
+    text: String,
+}
+
+/// Formats `.mln` source text while preserving `#` comments (T8-02).
+pub fn format_source(src: &str) -> Result<String, Vec<Diagnostic>> {
+    format_source_with_extensions(src, &SyntaxExtensions::default())
+}
+
+/// Formats `.mln` source text with plugin [`SyntaxExtensions`] while preserving `#` comments.
+pub fn format_source_with_extensions(
+    src: &str,
+    ext: &SyntaxExtensions,
+) -> Result<String, Vec<Diagnostic>> {
+    let parsed = parse_with_extensions(src, ext);
+    if !parsed.diags.is_empty() {
+        return Err(parsed.diags);
+    }
+    let comments = extract_comments(src);
+    let mut ctx = CommentFormatter {
+        src,
+        comments,
+        idx: 0,
+        out: String::new(),
+    };
+    ctx.format_program(&parsed.program);
+    Ok(ctx.out)
+}
+
+fn extract_comments(src: &str) -> Vec<CommentEntry> {
+    let mut out = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1u32;
+    let mut code_on_line = false;
+    let mut in_str: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+            } else if b == b'\n' {
+                in_str = None;
+                line += 1;
+                code_on_line = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                in_str = Some(b);
+                code_on_line = true;
+                i += 1;
+            }
+            b'#' => {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                let text = src[start..i].trim_end().to_string();
+                out.push(CommentEntry {
+                    offset: start as u32,
+                    line,
+                    inline: code_on_line,
+                    text,
+                });
+            }
+            b'\n' => {
+                line += 1;
+                code_on_line = false;
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+            }
+            _ => {
+                code_on_line = true;
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+struct CommentFormatter<'a> {
+    src: &'a str,
+    comments: Vec<CommentEntry>,
+    idx: usize,
+    out: String,
+}
+
+impl<'a> CommentFormatter<'a> {
+    fn emit_leading_comments_before(&mut self, offset: u32, indent: usize) {
+        while let Some(c) = self.comments.get(self.idx) {
+            if c.offset >= offset || c.inline {
+                break;
+            }
+            push_indent(&mut self.out, indent);
+            self.out.push_str(&c.text);
+            self.out.push('\n');
+            self.idx += 1;
+        }
+    }
+
+    fn take_inline_comment_on_line(&mut self, line: u32) -> Option<String> {
+        if let Some(c) = self.comments.get(self.idx) {
+            if c.line == line && c.inline {
+                let text = c.text.clone();
+                self.idx += 1;
+                return Some(text);
+            }
+        }
+        None
+    }
+
+    fn format_program(&mut self, p: &Program) {
+        for stmt in &p.stmts {
+            self.format_stmt(stmt, 0);
+        }
+        self.emit_leading_comments_before(u32::MAX, 0);
+    }
+
+    fn format_stmt(&mut self, stmt: &Stmt, indent: usize) {
+        let span = stmt.span();
+        self.emit_leading_comments_before(span.start, indent);
+        let (start_line, _) = line_col(self.src, span.start);
+
+        match stmt {
+            Stmt::Assign { .. } | Stmt::State(_) | Stmt::Portfolio(_) => {
+                format_stmt(stmt, indent, &mut self.out);
+                if let Some(inline) = self.take_inline_comment_on_line(start_line) {
+                    if self.out.ends_with('\n') {
+                        self.out.pop();
+                    }
+                    self.out.push_str("  ");
+                    self.out.push_str(&inline);
+                    self.out.push('\n');
+                }
+            }
+            Stmt::Def(def) if def.body.is_empty() => {
+                format_def(def, indent, &mut self.out);
+                if let Some(inline) = self.take_inline_comment_on_line(start_line) {
+                    if self.out.ends_with('\n') {
+                        self.out.pop();
+                    }
+                    self.out.push_str("  ");
+                    self.out.push_str(&inline);
+                    self.out.push('\n');
+                }
+            }
+            Stmt::Def(def) => {
+                push_indent(&mut self.out, indent);
+                let _ = write!(self.out, "def {}(", def.name.name);
+                for (i, p) in def.params.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str(&p.name.name);
+                    if let Some(d) = &p.default {
+                        self.out.push_str(" = ");
+                        format_expr(d, 0, &mut self.out);
+                    }
+                }
+                self.out.push_str("):");
+                if let Some(inline) = self.take_inline_comment_on_line(start_line) {
+                    self.out.push_str("  ");
+                    self.out.push_str(&inline);
+                }
+                self.out.push('\n');
+                for s in &def.body {
+                    self.format_stmt(s, indent + 1);
+                }
+                self.emit_leading_comments_before(def.ret.span().start, indent + 1);
+                let (ret_line, _) = line_col(self.src, def.ret.span().start);
+                push_indent(&mut self.out, indent + 1);
+                self.out.push_str("return ");
+                format_expr(&def.ret, 0, &mut self.out);
+                if let Some(inline) = self.take_inline_comment_on_line(ret_line) {
+                    self.out.push_str("  ");
+                    self.out.push_str(&inline);
+                }
+                self.out.push('\n');
+            }
+            Stmt::On(on_blk) => {
+                push_indent(&mut self.out, indent);
+                self.out.push_str("on ");
+                match &on_blk.event {
+                    EventSpec::Enter => self.out.push_str("enter"),
+                    EventSpec::Exit => self.out.push_str("exit"),
+                    EventSpec::Expr(e) => format_expr(e, 0, &mut self.out),
+                }
+                self.out.push(':');
+                if let Some(inline) = self.take_inline_comment_on_line(start_line) {
+                    self.out.push_str("  ");
+                    self.out.push_str(&inline);
+                }
+                self.out.push('\n');
+                for s in &on_blk.body {
+                    self.format_stmt(s, indent + 1);
+                }
+            }
+            Stmt::While(while_blk) => {
+                push_indent(&mut self.out, indent);
+                self.out.push_str("while ");
+                match &while_blk.guard {
+                    GuardSpec::Long => self.out.push_str("long"),
+                    GuardSpec::Short => self.out.push_str("short"),
+                    GuardSpec::Flat => self.out.push_str("flat"),
+                    GuardSpec::Expr(e) => format_expr(e, 0, &mut self.out),
+                }
+                self.out.push(':');
+                if let Some(inline) = self.take_inline_comment_on_line(start_line) {
+                    self.out.push_str("  ");
+                    self.out.push_str(&inline);
+                }
+                self.out.push('\n');
+                for s in &while_blk.body {
+                    self.format_stmt(s, indent + 1);
+                }
+            }
+            Stmt::Score(score) => {
+                push_indent(&mut self.out, indent);
+                let _ = write!(self.out, "score {} weight ", score.name.name);
+                format_expr(&score.weight, 0, &mut self.out);
+                self.out.push(':');
+                if let Some(inline) = self.take_inline_comment_on_line(start_line) {
+                    self.out.push_str("  ");
+                    self.out.push_str(&inline);
+                }
+                self.out.push('\n');
+                for s in &score.body {
+                    let s_span = match s {
+                        ScoreStmt::Assign { span, .. }
+                        | ScoreStmt::Points { span, .. }
+                        | ScoreStmt::Note { span, .. }
+                        | ScoreStmt::Warn { span, .. }
+                        | ScoreStmt::Error(span) => *span,
+                    };
+                    self.emit_leading_comments_before(s_span.start, indent + 1);
+                    let (s_line, _) = line_col(self.src, s_span.start);
+                    format_score_stmt(s, indent + 1, &mut self.out);
+                    if let Some(inline) = self.take_inline_comment_on_line(s_line) {
+                        if self.out.ends_with('\n') {
+                            self.out.pop();
+                        }
+                        self.out.push_str("  ");
+                        self.out.push_str(&inline);
+                        self.out.push('\n');
+                    }
+                }
+            }
+            Stmt::PluginBlock(blk) => {
+                push_indent(&mut self.out, indent);
+                self.out.push_str(&blk.keyword.name);
+                if !blk.header.is_empty() {
+                    self.out.push(' ');
+                    for (i, h) in blk.header.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        format_expr(h, 0, &mut self.out);
+                    }
+                }
+                self.out.push(':');
+                if let Some(inline) = self.take_inline_comment_on_line(start_line) {
+                    self.out.push_str("  ");
+                    self.out.push_str(&inline);
+                }
+                self.out.push('\n');
+                for s in &blk.body {
+                    self.format_stmt(s, indent + 1);
+                }
+            }
+            Stmt::Error(_) => {}
+        }
+    }
 }
 
 fn push_indent(out: &mut String, indent: usize) {
@@ -122,45 +413,49 @@ fn format_score(score: &ScoreBlock, indent: usize, out: &mut String) {
     format_expr(&score.weight, 0, out);
     out.push_str(":\n");
     for s in &score.body {
-        match s {
-            ScoreStmt::Assign { name, value, .. } => {
-                push_indent(out, indent + 1);
-                let _ = write!(out, "{} = ", name.name);
-                format_expr(value, 0, out);
-                out.push('\n');
-            }
-            ScoreStmt::Points { value, cond, .. } => {
-                push_indent(out, indent + 1);
-                out.push_str("points ");
-                format_expr(value, 0, out);
-                if let Some(c) = cond {
-                    out.push_str(" if ");
-                    format_expr(c, 0, out);
-                }
-                out.push('\n');
-            }
-            ScoreStmt::Note { message, cond, .. } => {
-                push_indent(out, indent + 1);
-                out.push_str("note ");
-                format_expr(message, 0, out);
-                if let Some(c) = cond {
-                    out.push_str(" if ");
-                    format_expr(c, 0, out);
-                }
-                out.push('\n');
-            }
-            ScoreStmt::Warn { message, cond, .. } => {
-                push_indent(out, indent + 1);
-                out.push_str("warn ");
-                format_expr(message, 0, out);
-                if let Some(c) = cond {
-                    out.push_str(" if ");
-                    format_expr(c, 0, out);
-                }
-                out.push('\n');
-            }
-            ScoreStmt::Error(_) => {}
+        format_score_stmt(s, indent + 1, out);
+    }
+}
+
+fn format_score_stmt(s: &ScoreStmt, indent: usize, out: &mut String) {
+    match s {
+        ScoreStmt::Assign { name, value, .. } => {
+            push_indent(out, indent);
+            let _ = write!(out, "{} = ", name.name);
+            format_expr(value, 0, out);
+            out.push('\n');
         }
+        ScoreStmt::Points { value, cond, .. } => {
+            push_indent(out, indent);
+            out.push_str("points ");
+            format_expr(value, 0, out);
+            if let Some(c) = cond {
+                out.push_str(" if ");
+                format_expr(c, 0, out);
+            }
+            out.push('\n');
+        }
+        ScoreStmt::Note { message, cond, .. } => {
+            push_indent(out, indent);
+            out.push_str("note ");
+            format_expr(message, 0, out);
+            if let Some(c) = cond {
+                out.push_str(" if ");
+                format_expr(c, 0, out);
+            }
+            out.push('\n');
+        }
+        ScoreStmt::Warn { message, cond, .. } => {
+            push_indent(out, indent);
+            out.push_str("warn ");
+            format_expr(message, 0, out);
+            if let Some(c) = cond {
+                out.push_str(" if ");
+                format_expr(c, 0, out);
+            }
+            out.push('\n');
+        }
+        ScoreStmt::Error(_) => {}
     }
 }
 
