@@ -596,8 +596,9 @@ impl Executor {
         let chunk_len = chunk_size.max(1);
         let mut exec = Self::new(ir)?;
         let initial = exec.snapshot();
+        scratch.clear();
         if scratch.capacity() < chunk_len {
-            scratch.reserve(chunk_len - scratch.capacity());
+            scratch.reserve(chunk_len);
         }
         for (sym_idx, bars) in symbol_bars.iter().enumerate() {
             if sym_idx > 0 {

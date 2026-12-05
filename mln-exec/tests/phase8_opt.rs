@@ -144,3 +144,33 @@ exit = close < ema(close, 50)
         elapsed
     );
 }
+
+#[test]
+fn t8_01_state_epochs_and_percent_folding_preserve_semantics() {
+    let src = "\
+state cnt:
+    init = 0
+
+before = cnt
+on close > open:
+    cnt = cnt + 1
+after = cnt
+k = 5% + 1
+entry = (after > before) and (k == 1.05)
+exit = false
+";
+    let parsed = parse(src);
+    assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+    let unopt = lower_default(&parsed.program).expect("lower");
+    let opt = optimize_ir(&unopt);
+
+    let bars = arb_bars(30);
+    let mut exec_unopt = Executor::new(&unopt).expect("exec unopt");
+    let mut exec_opt = Executor::new(&opt).expect("exec opt");
+    for bar in bars {
+        let out_u = exec_unopt.step(bar).expect("step unopt");
+        let out_o = exec_opt.step(bar).expect("step opt");
+        assert_eq!(out_u.entry, out_o.entry);
+        assert_eq!(out_u.exit, out_o.exit);
+    }
+}
