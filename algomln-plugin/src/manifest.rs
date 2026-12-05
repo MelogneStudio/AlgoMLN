@@ -1,0 +1,507 @@
+use std::fmt::Write;
+
+use serde::{Deserialize, Serialize};
+
+/// Supported manifest schema version.
+pub const SUPPORTED_SCHEMA: u32 = 1;
+
+/// Maximum manifest size in bytes (64 KiB, M19).
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+/// Maximum `.wasm` module size in bytes (8 MiB, M09).
+pub const MAX_MODULE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Full v1 capability identifier enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    Log,
+    Toast,
+    DslExtend,
+    Execute,
+    PortfolioRead,
+    MarketData,
+    ApiAccess,
+    KeyStore,
+    Clock,
+    PluginState,
+    Config,
+    Timers,
+    TradesRead,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadScope {
+    Own,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultAction {
+    AlertOnly,
+    Flatten,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BacktestSupport {
+    Full,
+    Simulated,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipDefault {
+    Pass,
+    Block,
+    Neutral,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginMeta {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub entrypoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_host: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogCap {
+    pub burst: u32,
+    pub per_min: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToastCap {
+    pub per_min: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketDataCap {
+    pub timeframes: Vec<String>,
+    pub max_symbols: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortfolioReadCap {
+    pub scope: ReadScope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiAccessCap {
+    pub hosts: Vec<String>,
+    #[serde(default = "default_https_ports")]
+    pub ports: Vec<u16>,
+    #[serde(default = "default_get_method")]
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub headers: Vec<String>,
+    pub max_rps: u32,
+}
+
+fn default_https_ports() -> Vec<u16> {
+    vec![443]
+}
+
+fn default_get_method() -> Vec<String> {
+    vec!["GET".to_string()]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyStoreCap {
+    pub slots: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginStateCap {
+    pub quota_kb: u32,
+    pub max_keys: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimersCap {
+    pub max_timers: u32,
+    pub min_interval_ms: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradesReadCap {
+    pub scope: ReadScope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecuteCap {
+    pub max_order_qty: u64,
+    pub max_notional_paise: i64,
+    pub max_orders_per_min: u32,
+    pub max_open_orders: u32,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    #[serde(default = "default_fault_action")]
+    pub on_fault: FaultAction,
+}
+
+fn default_fault_action() -> FaultAction {
+    FaultAction::AlertOnly
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DslExtendCap {
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+/// Typed capability configurations declared by a plugin manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub log: Option<LogCap>,
+    pub toast: Option<ToastCap>,
+    pub dsl_extend: Option<DslExtendCap>,
+    pub execute: Option<ExecuteCap>,
+    pub portfolio_read: Option<PortfolioReadCap>,
+    pub market_data: Option<MarketDataCap>,
+    pub api_access: Option<ApiAccessCap>,
+    pub key_store: Option<KeyStoreCap>,
+    pub plugin_state: Option<PluginStateCap>,
+    pub timers: Option<TimersCap>,
+    pub trades_read: Option<TradesReadCap>,
+}
+
+impl Capabilities {
+    /// Returns all explicitly declared capabilities (plus implicit `clock` and optional `config`).
+    pub fn declared_set(&self, has_config: bool) -> Vec<Capability> {
+        let mut out = vec![Capability::Clock];
+        if has_config {
+            out.push(Capability::Config);
+        }
+        if self.log.is_some() {
+            out.push(Capability::Log);
+        }
+        if self.toast.is_some() {
+            out.push(Capability::Toast);
+        }
+        if self.dsl_extend.is_some() {
+            out.push(Capability::DslExtend);
+        }
+        if self.execute.is_some() {
+            out.push(Capability::Execute);
+        }
+        if self.portfolio_read.is_some() {
+            out.push(Capability::PortfolioRead);
+        }
+        if self.market_data.is_some() {
+            out.push(Capability::MarketData);
+        }
+        if self.api_access.is_some() {
+            out.push(Capability::ApiAccess);
+        }
+        if self.key_store.is_some() {
+            out.push(Capability::KeyStore);
+        }
+        if self.plugin_state.is_some() {
+            out.push(Capability::PluginState);
+        }
+        if self.timers.is_some() {
+            out.push(Capability::Timers);
+        }
+        if self.trades_read.is_some() {
+            out.push(Capability::TradesRead);
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigType {
+    Int,
+    Float,
+    Bool,
+    Str,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigEntry {
+    pub key: String,
+    #[serde(rename = "type")]
+    pub ty: ConfigType,
+    pub default: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_ms: Option<u32>,
+}
+
+/// Host-wide resource ceilings; a manifest `[limits]` may only lower these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCeilings {
+    pub memory_mb: u32,
+    pub op_ms: u32,
+    pub event_ms: u32,
+    pub lifecycle_ms: u32,
+}
+
+impl Default for HostCeilings {
+    fn default() -> Self {
+        Self {
+            memory_mb: 32,
+            op_ms: 20,
+            event_ms: 200,
+            lifecycle_ms: 5000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BacktestSection {
+    pub support: BacktestSupport,
+    #[serde(default)]
+    pub skippable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_default: Option<SkipDefault>,
+}
+
+/// Parsed and validated plugin manifest (`plugin.toml`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Manifest {
+    pub schema: u32,
+    pub plugin: PluginMeta,
+    pub capabilities: Capabilities,
+    pub config: Vec<ConfigEntry>,
+    pub limits: Limits,
+    pub backtest: Option<BacktestSection>,
+}
+
+impl Manifest {
+    /// Serialises the manifest into canonical TOML (M18 round-trip).
+    pub fn to_canonical_toml(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "schema = {}", self.schema);
+        out.push_str("\n[plugin]\n");
+        write_toml_str(&mut out, "id", &self.plugin.id);
+        write_toml_str(&mut out, "name", &self.plugin.name);
+        write_toml_str(&mut out, "version", &self.plugin.version);
+        if let Some(d) = &self.plugin.description {
+            write_toml_str(&mut out, "description", d);
+        }
+        write_toml_str(&mut out, "entrypoint", &self.plugin.entrypoint);
+        if let Some(s) = &self.plugin.sha256 {
+            write_toml_str(&mut out, "sha256", s);
+        }
+        if let Some(m) = &self.plugin.min_host {
+            write_toml_str(&mut out, "min_host", m);
+        }
+
+        if let Some(c) = &self.capabilities.log {
+            out.push_str("\n[capabilities.log]\n");
+            let _ = writeln!(out, "burst = {}", c.burst);
+            let _ = writeln!(out, "per_min = {}", c.per_min);
+        }
+        if let Some(c) = &self.capabilities.toast {
+            out.push_str("\n[capabilities.toast]\n");
+            let _ = writeln!(out, "per_min = {}", c.per_min);
+        }
+        if let Some(c) = &self.capabilities.dsl_extend {
+            out.push_str("\n[capabilities.dsl_extend]\n");
+            write_toml_str_list(&mut out, "names", &c.names);
+            write_toml_str_list(&mut out, "aliases", &c.aliases);
+        }
+        if let Some(c) = &self.capabilities.market_data {
+            out.push_str("\n[capabilities.market_data]\n");
+            write_toml_str_list(&mut out, "timeframes", &c.timeframes);
+            let _ = writeln!(out, "max_symbols = {}", c.max_symbols);
+        }
+        if let Some(c) = &self.capabilities.portfolio_read {
+            out.push_str("\n[capabilities.portfolio_read]\n");
+            write_toml_str(
+                &mut out,
+                "scope",
+                match c.scope {
+                    ReadScope::Own => "own",
+                    ReadScope::All => "all",
+                },
+            );
+        }
+        if let Some(c) = &self.capabilities.api_access {
+            out.push_str("\n[capabilities.api_access]\n");
+            write_toml_str_list(&mut out, "hosts", &c.hosts);
+            let ports: Vec<String> = c.ports.iter().map(|p| p.to_string()).collect();
+            let _ = writeln!(out, "ports = [{}]", ports.join(", "));
+            write_toml_str_list(&mut out, "methods", &c.methods);
+            write_toml_str_list(&mut out, "headers", &c.headers);
+            let _ = writeln!(out, "max_rps = {}", c.max_rps);
+        }
+        if let Some(c) = &self.capabilities.key_store {
+            out.push_str("\n[capabilities.key_store]\n");
+            let _ = writeln!(out, "slots = {}", c.slots);
+        }
+        if let Some(c) = &self.capabilities.plugin_state {
+            out.push_str("\n[capabilities.plugin_state]\n");
+            let _ = writeln!(out, "quota_kb = {}", c.quota_kb);
+            let _ = writeln!(out, "max_keys = {}", c.max_keys);
+        }
+        if let Some(c) = &self.capabilities.timers {
+            out.push_str("\n[capabilities.timers]\n");
+            let _ = writeln!(out, "max_timers = {}", c.max_timers);
+            let _ = writeln!(out, "min_interval_ms = {}", c.min_interval_ms);
+        }
+        if let Some(c) = &self.capabilities.trades_read {
+            out.push_str("\n[capabilities.trades_read]\n");
+            write_toml_str(
+                &mut out,
+                "scope",
+                match c.scope {
+                    ReadScope::Own => "own",
+                    ReadScope::All => "all",
+                },
+            );
+        }
+        if let Some(c) = &self.capabilities.execute {
+            out.push_str("\n[capabilities.execute]\n");
+            let _ = writeln!(out, "max_order_qty = {}", c.max_order_qty);
+            let _ = writeln!(out, "max_notional_paise = {}", c.max_notional_paise);
+            let _ = writeln!(out, "max_orders_per_min = {}", c.max_orders_per_min);
+            let _ = writeln!(out, "max_open_orders = {}", c.max_open_orders);
+            write_toml_str_list(&mut out, "symbols", &c.symbols);
+            write_toml_str(
+                &mut out,
+                "on_fault",
+                match c.on_fault {
+                    FaultAction::AlertOnly => "alert_only",
+                    FaultAction::Flatten => "flatten",
+                },
+            );
+        }
+
+        for cfg in &self.config {
+            out.push_str("\n[[config]]\n");
+            write_toml_str(&mut out, "key", &cfg.key);
+            write_toml_str(
+                &mut out,
+                "type",
+                match cfg.ty {
+                    ConfigType::Int => "int",
+                    ConfigType::Float => "float",
+                    ConfigType::Bool => "bool",
+                    ConfigType::Str => "str",
+                },
+            );
+            let _ = writeln!(out, "default = {}", cfg.default);
+            if let Some(min) = cfg.min {
+                let _ = writeln!(out, "min = {min}");
+            }
+            if let Some(max) = cfg.max {
+                let _ = writeln!(out, "max = {max}");
+            }
+            write_toml_str(&mut out, "label", &cfg.label);
+        }
+
+        if self.limits != Limits::default() {
+            out.push_str("\n[limits]\n");
+            if let Some(v) = self.limits.memory_mb {
+                let _ = writeln!(out, "memory_mb = {v}");
+            }
+            if let Some(v) = self.limits.op_ms {
+                let _ = writeln!(out, "op_ms = {v}");
+            }
+            if let Some(v) = self.limits.event_ms {
+                let _ = writeln!(out, "event_ms = {v}");
+            }
+            if let Some(v) = self.limits.lifecycle_ms {
+                let _ = writeln!(out, "lifecycle_ms = {v}");
+            }
+        }
+
+        if let Some(bt) = &self.backtest {
+            out.push_str("\n[backtest]\n");
+            write_toml_str(
+                &mut out,
+                "support",
+                match bt.support {
+                    BacktestSupport::Full => "full",
+                    BacktestSupport::Simulated => "simulated",
+                    BacktestSupport::None => "none",
+                },
+            );
+            let _ = writeln!(out, "skippable = {}", bt.skippable);
+            if let Some(sd) = bt.skip_default {
+                write_toml_str(
+                    &mut out,
+                    "skip_default",
+                    match sd {
+                        SkipDefault::Pass => "pass",
+                        SkipDefault::Block => "block",
+                        SkipDefault::Neutral => "neutral",
+                    },
+                );
+            }
+        }
+
+        out
+    }
+}
+
+fn escape_toml_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_toml_str(out: &mut String, key: &str, val: &str) {
+    let _ = writeln!(out, "{key} = {}", escape_toml_str(val));
+}
+
+fn write_toml_str_list(out: &mut String, key: &str, vals: &[String]) {
+    let quoted: Vec<String> = vals.iter().map(|s| escape_toml_str(s)).collect();
+    let _ = writeln!(out, "{key} = [{}]", quoted.join(", "));
+}
