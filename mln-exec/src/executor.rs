@@ -581,6 +581,37 @@ impl Executor {
         Ok(())
     }
 
+    /// Executes `ir` across multiple independent symbol bar slices in chunks of `chunk_size`,
+    /// reusing a single [`Executor`] and `scratch` output buffer for flat memory usage (T8-03).
+    pub fn run_symbols_chunked_into<F>(
+        ir: &IrGraph,
+        symbol_bars: &[&[Bar]],
+        chunk_size: usize,
+        scratch: &mut Vec<BarOutput>,
+        mut on_chunk: F,
+    ) -> Result<(), ExecError>
+    where
+        F: FnMut(usize, &[BarOutput]),
+    {
+        let chunk_len = chunk_size.max(1);
+        let mut exec = Self::new(ir)?;
+        let initial = exec.snapshot();
+        if scratch.capacity() < chunk_len {
+            scratch.reserve(chunk_len - scratch.capacity());
+        }
+        for (sym_idx, bars) in symbol_bars.iter().enumerate() {
+            if sym_idx > 0 {
+                exec.restore(&initial)?;
+            }
+            for chunk in bars.chunks(chunk_len) {
+                scratch.clear();
+                exec.run_chunk_into(chunk, scratch)?;
+                on_chunk(sym_idx, scratch);
+            }
+        }
+        Ok(())
+    }
+
     /// Chunked execution with explicit `PositionView` and row-major secondary symbol inputs.
     ///
     /// `positions.len()` must equal `bars.len()`, and `symbols_flat.len()` must equal

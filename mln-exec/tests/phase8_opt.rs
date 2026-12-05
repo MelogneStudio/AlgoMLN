@@ -1,4 +1,6 @@
-use mln_exec::{Bar, Executor};
+use std::time::Instant;
+
+use mln_exec::{Bar, BarOutput, Executor};
 use mln_ir::{lower_default, optimize_ir};
 use mln_lang::parse;
 use proptest::prelude::*;
@@ -97,4 +99,48 @@ proptest! {
             prop_assert_eq!(out_u.exit, out_o.exit);
         }
     }
+}
+
+#[test]
+fn t8_03_chunked_multi_symbol_vcp_throughput_and_flat_memory() {
+    let vcp_src = "\
+def vcp_score(x, n):
+    ma = ema(x, n)
+    vol_ma = sma(volume, 20)
+    return (x > ma) and (volume > vol_ma)
+
+zz = zigzag(close, 5)
+narrow_range = nr(high, low, 10)
+s1 = vcp_score(close, 20)
+s2 = vcp_score(close, 20)
+entry = s1 and s2 and narrow_range and (zz == zz or true)
+exit = close < ema(close, 50)
+";
+    let parsed = parse(vcp_src);
+    assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+    let unopt = lower_default(&parsed.program).expect("lower");
+    let opt = optimize_ir(&unopt);
+    assert!(opt.nodes.len() < unopt.nodes.len());
+
+    // 100 symbols x 2,000 bars in debug test (scaled from 1-year 1m bar benchmark)
+    let bars = arb_bars(2_000);
+    let symbol_refs: Vec<&[Bar]> = vec![bars.as_slice(); 100];
+    let mut scratch: Vec<BarOutput> = Vec::with_capacity(512);
+    let initial_cap = scratch.capacity();
+    let mut total_bars = 0usize;
+
+    let t0 = Instant::now();
+    Executor::run_symbols_chunked_into(&opt, &symbol_refs, 512, &mut scratch, |_, chunk| {
+        total_bars += chunk.len();
+    })
+    .expect("chunked multi-symbol run");
+    let elapsed = t0.elapsed();
+
+    assert_eq!(total_bars, 200_000);
+    assert_eq!(scratch.capacity(), initial_cap, "flat buffer capacity");
+    assert!(
+        elapsed.as_secs_f64() < 10.0,
+        "200k symbol-bars took {:?}",
+        elapsed
+    );
 }

@@ -483,6 +483,8 @@ pub(crate) struct ZigzagState {
     pivot: f64,
     extreme: f64,
     dir: i8,
+    last_confirmed_pivot: f64,
+    confirmed_count: u64,
 }
 
 impl ZigzagState {
@@ -497,7 +499,19 @@ impl ZigzagState {
             pivot: 0.0,
             extreme: 0.0,
             dir: 0,
+            last_confirmed_pivot: f64::NAN,
+            confirmed_count: 0,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn last_confirmed_pivot(&self) -> f64 {
+        self.last_confirmed_pivot
+    }
+
+    #[allow(dead_code)]
+    pub fn confirmed_count(&self) -> u64 {
+        self.confirmed_count
     }
 
     pub fn push(&mut self, v: f64) -> f64 {
@@ -515,10 +529,14 @@ impl ZigzagState {
                 if v >= self.pivot * (1.0 + self.thr) {
                     self.dir = 1;
                     self.extreme = v;
+                    self.last_confirmed_pivot = self.pivot;
+                    self.confirmed_count += 1;
                     self.pivot
                 } else if v <= self.pivot * (1.0 - self.thr) {
                     self.dir = -1;
                     self.extreme = v;
+                    self.last_confirmed_pivot = self.pivot;
+                    self.confirmed_count += 1;
                     self.pivot
                 } else {
                     f64::NAN
@@ -533,6 +551,8 @@ impl ZigzagState {
                     self.pivot = self.extreme;
                     self.dir = -1;
                     self.extreme = v;
+                    self.last_confirmed_pivot = out;
+                    self.confirmed_count += 1;
                     out
                 } else {
                     f64::NAN
@@ -547,6 +567,8 @@ impl ZigzagState {
                     self.pivot = self.extreme;
                     self.dir = 1;
                     self.extreme = v;
+                    self.last_confirmed_pivot = out;
+                    self.confirmed_count += 1;
                     out
                 } else {
                     f64::NAN
