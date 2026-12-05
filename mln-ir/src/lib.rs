@@ -5,6 +5,7 @@
 pub mod dump;
 pub mod ir;
 pub mod lower;
+pub mod opt;
 
 pub use dump::dump_ir;
 pub use ir::{
@@ -13,3 +14,4 @@ pub use ir::{
     PositionField, SeriesField, StateId, SymbolField,
 };
 pub use lower::{lower, lower_default, IrError};
+pub use opt::optimize_ir;

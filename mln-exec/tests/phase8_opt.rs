@@ -1,0 +1,100 @@
+use mln_exec::{Bar, Executor};
+use mln_ir::{lower_default, optimize_ir};
+use mln_lang::parse;
+use proptest::prelude::*;
+
+fn arb_num_expr(depth: u32) -> BoxedStrategy<String> {
+    let leaf = prop_oneof![
+        Just("close".to_string()),
+        Just("open".to_string()),
+        Just("high".to_string()),
+        Just("low".to_string()),
+        Just("volume".to_string()),
+        (1i32..200).prop_map(|n| n.to_string()),
+    ];
+    if depth == 0 {
+        return leaf.boxed();
+    }
+    let sub = arb_num_expr(depth - 1);
+    prop_oneof![
+        leaf,
+        (sub.clone(), sub.clone()).prop_map(|(a, b)| format!("({a} + {b})")),
+        (sub.clone(), sub.clone()).prop_map(|(a, b)| format!("({a} - {b})")),
+        (sub.clone(), 2u32..10).prop_map(|(a, n)| format!("sma({a}, {n})")),
+        (sub.clone(), 2u32..10).prop_map(|(a, n)| format!("ema({a}, {n})")),
+        (sub, 1u32..5).prop_map(|(a, k)| format!("({a})[{k}]")),
+    ]
+    .boxed()
+}
+
+fn arb_bool_expr(depth: u32) -> BoxedStrategy<String> {
+    let num = arb_num_expr(depth);
+    let cmp = (
+        num.clone(),
+        prop::sample::select(vec!["<", "<=", ">", ">=", "==", "!="]),
+        num,
+    )
+        .prop_map(|(a, op, b)| format!("({a} {op} {b})"));
+    if depth == 0 {
+        return prop_oneof![Just("true".to_string()), Just("false".to_string()), cmp].boxed();
+    }
+    let sub = arb_bool_expr(depth - 1);
+    prop_oneof![
+        cmp,
+        sub.clone().prop_map(|b| format!("(not {b})")),
+        (sub.clone(), sub.clone()).prop_map(|(a, b)| format!("({a} and {b})")),
+        (sub.clone(), sub).prop_map(|(a, b)| format!("({a} or {b})")),
+    ]
+    .boxed()
+}
+
+fn arb_bars(len: usize) -> Vec<Bar> {
+    (0..len)
+        .map(|i| {
+            let base = 100.0 + ((i * 7) % 23) as f64 - 10.0;
+            Bar {
+                open: base,
+                high: base + 2.0,
+                low: base - 2.0,
+                close: base + ((i % 5) as f64 - 2.0),
+                volume: 1000.0 + (i as f64 * 10.0),
+                timestamp: (i as i64 + 1) * 60,
+            }
+        })
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn t8_01_optimiser_preserves_outputs_on_random_programs(
+        dead_expr in arb_num_expr(2),
+        entry_expr in arb_bool_expr(2),
+        exit_expr in arb_bool_expr(1),
+    ) {
+        let src = format!(
+            "def f(x, n) = sma(x, n)\n\
+             dead = {dead_expr}\n\
+             a = f(close, 5)\n\
+             b = f(close, 5)\n\
+             entry = {entry_expr} and (a == b or true)\n\
+             exit = {exit_expr}\n"
+        );
+        let parsed = parse(&src);
+        prop_assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+
+        let unopt = lower_default(&parsed.program).expect("lower");
+        let opt = optimize_ir(&unopt);
+
+        let bars = arb_bars(40);
+        let mut exec_unopt = Executor::new(&unopt).expect("exec unopt");
+        let mut exec_opt = Executor::new(&opt).expect("exec opt");
+
+        for bar in bars {
+            let out_u = exec_unopt.step(bar).expect("step unopt");
+            let out_o = exec_opt.step(bar).expect("step opt");
+            prop_assert_eq!(out_u.entry, out_o.entry);
+            prop_assert_eq!(out_u.exit, out_o.exit);
+        }
+    }
+}
