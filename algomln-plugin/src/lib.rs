@@ -7,6 +7,7 @@ pub mod error;
 pub mod loader;
 pub mod manifest;
 pub mod sandbox;
+pub mod scanner;
 
 pub use error::{Diagnostic, Severity};
 pub use loader::{
@@ -20,4 +21,7 @@ pub use manifest::{
 };
 pub use sandbox::{
     build_engine, EpochTicker, HostRuntimeConfig, PluginResourceLimiter, ABI_VERSION,
+};
+pub use scanner::{
+    required_capability_for_import, scan_and_validate_module, ScannedModule, REQUIRED_EXPORTS,
 };
