@@ -1,0 +1,15 @@
+[package]
+name = "mln-plugin"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "LangMelogne (.mln) extension points, plugin registry, hygienic AST expansion, and sandboxed host"
+license = "MIT"
+
+[dependencies]
+mln-lang = { path = "../mln-lang" }
+mln-std = { path = "../mln-std" }
+mln-check = { path = "../mln-check" }
+mln-ir = { path = "../mln-ir" }
+mln-exec = { path = "../mln-exec" }
+rust_decimal = "1"
