@@ -145,12 +145,23 @@ fn expand_stmt(
             let weight = expand_expr(&score.weight, registry, hygiene, &mut hoisted, diags);
             out.extend(hoisted);
             let mut body = Vec::with_capacity(score.body.len());
+            let push_score_hoisted =
+                |h: Vec<Stmt>, body: &mut Vec<ScoreStmt>, out: &mut Vec<Stmt>| {
+                    for hs in h {
+                        match hs {
+                            Stmt::Assign { name, value, span } => {
+                                body.push(ScoreStmt::Assign { name, value, span });
+                            }
+                            other => out.push(other),
+                        }
+                    }
+                };
             for s in &score.body {
                 match s {
                     ScoreStmt::Assign { name, value, span } => {
                         let mut h = Vec::new();
                         let v = expand_expr(value, registry, hygiene, &mut h, diags);
-                        out.extend(h);
+                        push_score_hoisted(h, &mut body, out);
                         body.push(ScoreStmt::Assign {
                             name: name.clone(),
                             value: v,
@@ -163,7 +174,7 @@ fn expand_stmt(
                         let c = cond
                             .as_ref()
                             .map(|ce| expand_expr(ce, registry, hygiene, &mut h, diags));
-                        out.extend(h);
+                        push_score_hoisted(h, &mut body, out);
                         body.push(ScoreStmt::Points {
                             value: v,
                             cond: c,
@@ -180,7 +191,7 @@ fn expand_stmt(
                         let c = cond
                             .as_ref()
                             .map(|ce| expand_expr(ce, registry, hygiene, &mut h, diags));
-                        out.extend(h);
+                        push_score_hoisted(h, &mut body, out);
                         body.push(ScoreStmt::Note {
                             message: m,
                             cond: c,
@@ -197,7 +208,7 @@ fn expand_stmt(
                         let c = cond
                             .as_ref()
                             .map(|ce| expand_expr(ce, registry, hygiene, &mut h, diags));
-                        out.extend(h);
+                        push_score_hoisted(h, &mut body, out);
                         body.push(ScoreStmt::Warn {
                             message: m,
                             cond: c,
@@ -353,7 +364,7 @@ fn expand_expr(
                 let pair_expr = match op {
                     CompareOp::Builtin(c) => Expr::Compare {
                         first: Box::new(prev),
-                        rest: vec![(CompareOp::Builtin(*c), rhs)],
+                        rest: vec![(CompareOp::Builtin(*c), rhs_for_next.clone())],
                         span: *span,
                     },
                     CompareOp::Named(id) => {
@@ -365,7 +376,7 @@ fn expand_expr(
                             ));
                             return Expr::Error(*span);
                         };
-                        match (cmp_def.expander)(prev, rhs, hygiene, *span) {
+                        match (cmp_def.expander)(prev, rhs_for_next.clone(), hygiene, *span) {
                             Ok(ExpandedExpr {
                                 hoisted: mut h,
                                 expr: e,
