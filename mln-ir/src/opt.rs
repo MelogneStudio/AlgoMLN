@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
 use mln_lang::{BinOp, CmpOp, UnOp};
+use rust_decimal::Decimal;
 
 use crate::ir::{
     IrClock, IrConst, IrExecStep, IrGraph, IrNode, IrOp, IrPortfolio, IrReset, IrScoreClause,
     IrScoreModule, IrStateBlock, IrStateVar, IrTrigger, IrTy, NodeId,
 };
 
-type OptCseKey = (IrOp, Vec<NodeId>, Vec<IrConst>, IrClock, IrTy);
+type OptCseKey = (IrOp, Vec<NodeId>, Vec<IrConst>, IrClock, IrTy, u32);
 
 /// Optimizes an [`IrGraph`] by running constant folding, global common subexpression
 /// elimination (including merging identical subgraphs across `def` instances), and
@@ -19,6 +20,23 @@ pub fn optimize_ir(graph: &IrGraph) -> IrGraph {
     for blk in &graph.state_blocks {
         for &id in &blk.nodes {
             block_local.insert(id);
+        }
+    }
+
+    // Track state-mutation epochs from `graph.schedule` so `StateRead` nodes
+    // separated by `ResetState` or `ExecBlock` are never merged by global CSE.
+    let mut node_epoch = vec![0u32; graph.nodes.len()];
+    let mut epoch = 0u32;
+    for &step in &graph.schedule {
+        match step {
+            IrExecStep::EvalNode(id) => {
+                if let Some(slot) = node_epoch.get_mut(id.0 as usize) {
+                    *slot = epoch;
+                }
+            }
+            IrExecStep::ResetState(_) | IrExecStep::ExecBlock(_) => {
+                epoch += 1;
+            }
         }
     }
 
@@ -56,12 +74,18 @@ pub fn optimize_ir(graph: &IrGraph) -> IrGraph {
             };
 
         if !is_local {
+            let cse_epoch = if matches!(op, IrOp::StateRead(_)) {
+                node_epoch[node.id.0 as usize]
+            } else {
+                0
+            };
             let key = (
                 op.clone(),
                 new_inputs.clone(),
                 const_args.clone(),
                 clock,
                 ty,
+                cse_epoch,
             );
             if let Some(&existing) = cse.get(&key) {
                 remap.push(existing);
@@ -340,6 +364,19 @@ fn try_simplify_alias(
     }
 }
 
+fn dec_value(c: &IrConst) -> Option<Decimal> {
+    match c {
+        IrConst::Dec { value, pct } => {
+            if *pct {
+                value.checked_div(Decimal::from(100))
+            } else {
+                Some(*value)
+            }
+        }
+        _ => None,
+    }
+}
+
 fn try_fold_const(op: &IrOp, inputs: &[NodeId], nodes: &[IrNode]) -> Option<IrConst> {
     match op {
         IrOp::Unary(uop) if inputs.len() == 1 => {
@@ -356,21 +393,17 @@ fn try_fold_const(op: &IrOp, inputs: &[NodeId], nodes: &[IrNode]) -> Option<IrCo
             })
         }
         IrOp::Binary(bop) if inputs.len() == 2 => {
-            let IrConst::Dec { value: l, .. } = const_of(inputs[0], nodes)? else {
-                return None;
-            };
-            let IrConst::Dec { value: r, .. } = const_of(inputs[1], nodes)? else {
-                return None;
-            };
+            let l = dec_value(const_of(inputs[0], nodes)?)?;
+            let r = dec_value(const_of(inputs[1], nodes)?)?;
             let res = match bop {
-                BinOp::Add => l.checked_add(*r)?,
-                BinOp::Sub => l.checked_sub(*r)?,
-                BinOp::Mul => l.checked_mul(*r)?,
+                BinOp::Add => l.checked_add(r)?,
+                BinOp::Sub => l.checked_sub(r)?,
+                BinOp::Mul => l.checked_mul(r)?,
                 BinOp::Div => {
                     if r.is_zero() {
                         return None;
                     }
-                    l.checked_div(*r)?
+                    l.checked_div(r)?
                 }
                 BinOp::Pow => return None,
             };
@@ -383,7 +416,9 @@ fn try_fold_const(op: &IrOp, inputs: &[NodeId], nodes: &[IrNode]) -> Option<IrCo
             let l = const_of(inputs[0], nodes)?;
             let r = const_of(inputs[1], nodes)?;
             match (l, r) {
-                (IrConst::Dec { value: a, .. }, IrConst::Dec { value: b, .. }) => {
+                (IrConst::Dec { .. }, IrConst::Dec { .. }) => {
+                    let a = dec_value(l)?;
+                    let b = dec_value(r)?;
                     let res = match cop {
                         CmpOp::Eq => a == b,
                         CmpOp::NotEq => a != b,
@@ -466,5 +501,32 @@ exit = false
             .filter(|n| matches!(n.op, IrOp::Builtin("sma")))
             .count();
         assert_eq!(sma_count, 1);
+    }
+
+    #[test]
+    fn folds_percent_constants_and_preserves_state_read_epochs() {
+        let src = "\
+state x:
+    init = 0
+
+before = x
+on close > 0:
+    x = 1
+after = x
+pct_ok = (5% + 1 == 1.05) and (5% == 0.05)
+entry = pct_ok and (before == 0) and (after == 1)
+exit = false
+";
+        let parsed = parse(src);
+        assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+        let unopt = lower_default(&parsed.program).expect("lower");
+        let opt = optimize_ir(&unopt);
+
+        let state_reads = opt
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.op, IrOp::StateRead(_)))
+            .count();
+        assert_eq!(state_reads, 2, "must not merge StateRead across ExecBlock");
     }
 }
