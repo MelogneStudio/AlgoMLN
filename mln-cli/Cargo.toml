@@ -1,0 +1,19 @@
+[package]
+name = "mln-cli"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "LangMelogne (.mln) CLI: mln check, mln dump-ir, mln run, mln fmt"
+license = "MIT"
+
+[[bin]]
+name = "mln"
+path = "src/main.rs"
+
+[dependencies]
+mln-lang = { path = "../mln-lang" }
+mln-std = { path = "../mln-std" }
+mln-check = { path = "../mln-check" }
+mln-ir = { path = "../mln-ir" }
+mln-exec = { path = "../mln-exec" }
+mln-lsp = { path = "../mln-lsp" }
