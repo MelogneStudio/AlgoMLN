@@ -129,6 +129,7 @@ struct PluginSlot {
     state_store: StateStore,
     config_store: ConfigStore,
     timers: TimerManager,
+    timers_granted: bool,
     trades_granted: bool,
 }
 
@@ -431,6 +432,7 @@ impl PluginHost {
             state_store,
             config_store,
             timers,
+            timers_granted: manifest.capabilities.timers.is_some(),
             trades_granted,
         });
 
@@ -448,11 +450,17 @@ impl PluginHost {
             })?;
         *slot.thread.lock().unwrap() = Some(handle);
 
-        self.plugins.lock().unwrap().insert(id.clone(), slot);
+        self.plugins
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Arc::clone(&slot));
 
-        // Call `_algomln_on_load` if exported.
-        self.call_if_exported(&id, "_algomln_on_load", CallKind::Lifecycle)
-            .map_err(|d| vec![d])?;
+        // Call `_algomln_on_load` if exported; clean up slot and thread on failure.
+        if let Err(d) = self.call_if_exported(&id, "_algomln_on_load", CallKind::Lifecycle) {
+            self.plugins.lock().unwrap().remove(&id);
+            self.shutdown_slot(&slot, false);
+            return Err(vec![d]);
+        }
 
         Ok(())
     }
@@ -464,6 +472,9 @@ impl PluginHost {
             let mut st = slot.state.lock().unwrap();
             if *st == PluginState::Loaded || *st == PluginState::Disabled {
                 *st = PluginState::Enabled;
+                if slot.timers_granted {
+                    slot.timers.set_active(true);
+                }
             }
         }
         Ok(())
@@ -490,15 +501,20 @@ impl PluginHost {
         let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() else {
             return 0;
         };
+        let st = *slot.state.lock().unwrap();
+        if !matches!(st, PluginState::Loaded | PluginState::Enabled) {
+            return 0;
+        }
         let due = slot.timers.poll_due(self.clock.now_ms());
         let mut fired = 0;
         for f in due {
+            let missed = i32::try_from(f.missed_count).unwrap_or(i32::MAX);
             if self
                 .call_sync(
                     id,
                     "_algomln_on_timer",
                     CallKind::Event,
-                    vec![CallArg::I32(f.id), CallArg::I32(f.missed_count as i32)],
+                    vec![CallArg::I32(f.id), CallArg::I32(missed)],
                 )
                 .is_ok()
             {
@@ -517,7 +533,8 @@ impl PluginHost {
                 format!("plugin `{id}` not loaded"),
             ));
         };
-        if !slot.trades_granted {
+        let st = *slot.state.lock().unwrap();
+        if !slot.trades_granted || !matches!(st, PluginState::Loaded | PluginState::Enabled) {
             return Ok(());
         }
         self.call_if_exported(id, "_algomln_on_fill", CallKind::Event)
@@ -563,6 +580,10 @@ impl PluginHost {
         let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() else {
             return false;
         };
+        let st = *slot.state.lock().unwrap();
+        if !matches!(st, PluginState::Loaded | PluginState::Enabled) {
+            return false;
+        }
         let (lock, cv) = &*slot.queue_lock;
         let mut qs = lock.lock().unwrap();
         if qs.closed {
