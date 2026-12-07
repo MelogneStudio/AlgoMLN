@@ -32,8 +32,9 @@ pub fn required_capability_for_import(name: &str) -> Option<Capability> {
         "portfolio_snapshot" | "portfolio_get" => Some(Capability::PortfolioRead),
         "trades_get" | "trades_list" => Some(Capability::TradesRead),
         "dsl_register" => Some(Capability::DslExtend),
-        "http_request" => Some(Capability::ApiAccess),
-        "key_handle" | "key_use" => Some(Capability::KeyStore),
+        "http_request" | "http_cancel" => Some(Capability::ApiAccess),
+        "key_put" | "key_delete" | "key_exists" | "key_list" | "key_hmac" | "key_handle"
+        | "key_use" => Some(Capability::KeyStore),
         "order_submit" | "order_cancel" => Some(Capability::Execute),
         "timer_set" | "timer_cancel" => Some(Capability::Timers),
         _ => None,

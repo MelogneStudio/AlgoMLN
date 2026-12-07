@@ -7,11 +7,17 @@ use std::thread::{self, JoinHandle};
 use wasmtime::{Caller, Engine, Instance, Linker, Module, Store, Trap, Val};
 
 use crate::abi::{
-    AuditLog, HostClock, RunMode, ABI_ERR_INVALID_ARG, ABI_ERR_PERMISSION_DENIED,
-    ABI_ERR_RATE_LIMITED, ABI_ERR_TOO_LARGE,
+    AuditLog, HostClock, RunMode, ABI_ERR_INVALID_ARG, ABI_ERR_NOT_FOUND,
+    ABI_ERR_PERMISSION_DENIED, ABI_ERR_RATE_LIMITED, ABI_ERR_TOO_LARGE, ABI_OK,
+};
+use crate::api_access::{
+    ApiAccessConfig, ApiAccessService, HttpAuthRef, HttpRequest, SystemDnsResolver,
 };
 use crate::error::Diagnostic;
-use crate::manifest::{BacktestSupport, Capability, HostCeilings, Limits, Manifest, ReadScope};
+use crate::key_store::KeyStoreService;
+use crate::manifest::{
+    ApiAccessCap, BacktestSupport, Capability, HostCeilings, Limits, Manifest, ReadScope,
+};
 use crate::market_data::{MarketCandle, MarketDataService, MarketGap};
 use crate::portfolio::PortfolioService;
 use crate::sandbox::{
@@ -64,6 +70,10 @@ struct StoreData {
     portfolio: PortfolioService,
     portfolio_granted: bool,
     portfolio_scope: ReadScope,
+    key_store: KeyStoreService,
+    key_store_slots: u32,
+    api_access: Arc<ApiAccessService>,
+    api_access_cap: Option<ApiAccessCap>,
 }
 
 /// Safely slices `len` bytes from guest memory at `ptr`, rejecting negative,
@@ -153,6 +163,8 @@ pub struct PluginHost {
     trades: TradesService,
     market_data: MarketDataService,
     portfolio: PortfolioService,
+    key_store: KeyStoreService,
+    api_access: Arc<ApiAccessService>,
     state_dir: Option<PathBuf>,
     plugins: Mutex<HashMap<String, Arc<PluginSlot>>>,
     strategy_deps: Mutex<HashMap<String, Vec<String>>>,
@@ -182,6 +194,14 @@ impl PluginHost {
     ) -> Result<Self, Diagnostic> {
         let engine = Arc::new(build_engine(&cfg)?);
         EpochTicker::global().register(&engine);
+        let key_store = KeyStoreService::default();
+        let api_access = ApiAccessService::new(
+            Arc::new(SystemDnsResolver),
+            key_store.clone(),
+            audit.clone(),
+            ApiAccessConfig::default(),
+        )
+        .map_err(|e| Diagnostic::error(e.code, e.message))?;
         Ok(Self {
             engine,
             cfg,
@@ -190,6 +210,8 @@ impl PluginHost {
             trades,
             market_data: MarketDataService::new(),
             portfolio: PortfolioService::new(),
+            key_store,
+            api_access: Arc::new(api_access),
             state_dir,
             plugins: Mutex::new(HashMap::new()),
             strategy_deps: Mutex::new(HashMap::new()),
@@ -203,6 +225,14 @@ impl PluginHost {
 
     pub fn portfolio(&self) -> &PortfolioService {
         &self.portfolio
+    }
+
+    pub fn key_store(&self) -> &KeyStoreService {
+        &self.key_store
+    }
+
+    pub fn api_access(&self) -> &Arc<ApiAccessService> {
+        &self.api_access
     }
 
     pub fn clock(&self) -> &HostClock {
@@ -392,11 +422,15 @@ impl PluginHost {
             .backtest
             .as_ref()
             .map_or(BacktestSupport::Full, |b| b.support);
-        let (portfolio_granted, portfolio_scope) = manifest
+        let portfolio_cap = manifest.capabilities.portfolio_read.as_ref();
+        let (portfolio_granted, portfolio_scope) =
+            portfolio_cap.map_or((false, ReadScope::Own), |c| (true, c.scope));
+        let key_store_slots = manifest
             .capabilities
-            .portfolio_read
+            .key_store
             .as_ref()
-            .map_or((false, ReadScope::Own), |c| (true, c.scope));
+            .map_or(0, |k| k.slots);
+        let api_access_cap = manifest.capabilities.api_access.clone();
 
         let mut store = Store::new(
             &self.engine,
@@ -420,6 +454,10 @@ impl PluginHost {
                 portfolio: self.portfolio.clone(),
                 portfolio_granted,
                 portfolio_scope,
+                key_store: self.key_store.clone(),
+                key_store_slots,
+                api_access: Arc::clone(&self.api_access),
+                api_access_cap,
             },
         );
         store.limiter(|d| &mut d.limiter);
@@ -802,6 +840,17 @@ impl PluginHost {
             ));
         }
         self.unload_plugin(id);
+        Ok(())
+    }
+
+    /// Uninstalls `id`: unloads the plugin and, if `confirmed`, removes its keychain entries (K10).
+    pub fn uninstall_plugin(&self, id: &str, confirmed: bool) -> Result<(), Diagnostic> {
+        self.try_unload_plugin(id)?;
+        if confirmed {
+            self.key_store
+                .uninstall_cleanup(id)
+                .map_err(|e| Diagnostic::error(e.code, e.message))?;
+        }
         Ok(())
     }
 
@@ -1566,6 +1615,240 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                             return ABI_ERR_INVALID_ARG;
                         };
                         write_sized_output(mem.data_mut(&mut caller), optr, omax, &bytes)
+                    },
+                )?;
+            }
+            Capability::KeyStore => {
+                linker.func_wrap(
+                    "algomln",
+                    "key_put",
+                    |mut caller: Caller<'_, StoreData>,
+                     nptr: i32,
+                     nlen: i32,
+                     sptr: i32,
+                     slen: i32|
+                     -> i32 {
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let data = mem.data(&caller);
+                        let Ok(nb) = read_guest_bytes(data, nptr, nlen) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let Ok(name) = std::str::from_utf8(nb).map(str::to_string) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let Ok(sb) = read_guest_bytes(data, sptr, slen) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let secret = sb.to_vec();
+                        let d = caller.data();
+                        match d.key_store.key_put(
+                            &d.plugin_id,
+                            d.key_store_slots,
+                            &name,
+                            &secret,
+                            d.clock.mode(),
+                        ) {
+                            Ok(()) => ABI_OK,
+                            Err(e) => e.abi_err,
+                        }
+                    },
+                )?;
+                linker.func_wrap(
+                    "algomln",
+                    "key_delete",
+                    |mut caller: Caller<'_, StoreData>, nptr: i32, nlen: i32| -> i32 {
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let Ok(nb) = read_guest_bytes(mem.data(&caller), nptr, nlen) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let Ok(name) = std::str::from_utf8(nb).map(str::to_string) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let d = caller.data();
+                        match d.key_store.key_delete(&d.plugin_id, &name, d.clock.mode()) {
+                            Ok(()) => ABI_OK,
+                            Err(e) => e.abi_err,
+                        }
+                    },
+                )?;
+                linker.func_wrap(
+                    "algomln",
+                    "key_exists",
+                    |mut caller: Caller<'_, StoreData>, nptr: i32, nlen: i32| -> i32 {
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let Ok(nb) = read_guest_bytes(mem.data(&caller), nptr, nlen) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let Ok(name) = std::str::from_utf8(nb).map(str::to_string) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let d = caller.data();
+                        match d.key_store.key_exists(&d.plugin_id, &name, d.clock.mode()) {
+                            Ok(true) => 1,
+                            Ok(false) => 0,
+                            Err(e) => e.abi_err,
+                        }
+                    },
+                )?;
+                linker.func_wrap(
+                    "algomln",
+                    "key_list",
+                    |mut caller: Caller<'_, StoreData>, optr: i32, omax: i32| -> i32 {
+                        let d = caller.data();
+                        let names = match d.key_store.key_list(&d.plugin_id, d.clock.mode()) {
+                            Ok(v) => v,
+                            Err(e) => return e.abi_err,
+                        };
+                        let Ok(bytes) = serde_json::to_vec(&names) else {
+                            return ABI_ERR_TOO_LARGE;
+                        };
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        write_sized_output(mem.data_mut(&mut caller), optr, omax, &bytes)
+                    },
+                )?;
+                linker.func_wrap(
+                    "algomln",
+                    "key_hmac",
+                    |mut caller: Caller<'_, StoreData>,
+                     nptr: i32,
+                     nlen: i32,
+                     aptr: i32,
+                     alen: i32,
+                     dptr: i32,
+                     dlen: i32,
+                     optr: i32,
+                     omax: i32|
+                     -> i32 {
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let data = mem.data(&caller);
+                        let Ok(nb) = read_guest_bytes(data, nptr, nlen) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let Ok(name) = std::str::from_utf8(nb).map(str::to_string) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let Ok(ab) = read_guest_bytes(data, aptr, alen) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let Ok(algo) = std::str::from_utf8(ab).map(str::to_string) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let Ok(payload) = read_guest_bytes(data, dptr, dlen).map(|b| b.to_vec())
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let d = caller.data();
+                        let mac = match d.key_store.key_hmac(
+                            &d.plugin_id,
+                            &name,
+                            &algo,
+                            &payload,
+                            d.clock.mode(),
+                        ) {
+                            Ok(m) => m,
+                            Err(e) => return e.abi_err,
+                        };
+                        write_sized_output(mem.data_mut(&mut caller), optr, omax, &mac)
+                    },
+                )?;
+            }
+            Capability::ApiAccess => {
+                linker.func_wrap(
+                    "algomln",
+                    "http_request",
+                    |mut caller: Caller<'_, StoreData>, rptr: i32, rlen: i32| -> i64 {
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return i64::from(ABI_ERR_INVALID_ARG);
+                        };
+                        let Ok(rb) = read_guest_bytes(mem.data(&caller), rptr, rlen) else {
+                            return i64::from(ABI_ERR_INVALID_ARG);
+                        };
+                        #[derive(serde::Deserialize)]
+                        struct GuestHttpReq {
+                            method: String,
+                            host: String,
+                            port: Option<u16>,
+                            #[serde(default)]
+                            use_http_dev: bool,
+                            path_and_query: String,
+                            #[serde(default)]
+                            headers: Vec<(String, String)>,
+                            #[serde(default)]
+                            body: Vec<u8>,
+                            auth_header: Option<String>,
+                            auth_key: Option<String>,
+                            auth_prefix: Option<String>,
+                            timeout_ms: Option<u64>,
+                        }
+                        let Ok(greq) = serde_json::from_slice::<GuestHttpReq>(rb) else {
+                            return i64::from(ABI_ERR_INVALID_ARG);
+                        };
+                        let d = caller.data();
+                        let Some(cap) = d.api_access_cap.as_ref() else {
+                            return i64::from(ABI_ERR_PERMISSION_DENIED);
+                        };
+                        let handle =
+                            match d
+                                .api_access
+                                .allocate_handle(&d.plugin_id, cap, d.clock.mode())
+                            {
+                                Ok(h) => h,
+                                Err(e) => return i64::from(e.abi_err),
+                            };
+                        let auth = match (greq.auth_header, greq.auth_key) {
+                            (Some(header_name), Some(key_name)) => Some(HttpAuthRef {
+                                header_name,
+                                key_name,
+                                prefix: greq.auth_prefix,
+                            }),
+                            _ => None,
+                        };
+                        let req = HttpRequest {
+                            method: greq.method,
+                            host: greq.host,
+                            port: greq.port,
+                            use_http_dev: greq.use_http_dev,
+                            path_and_query: greq.path_and_query,
+                            headers: greq.headers,
+                            body: greq.body,
+                            auth,
+                            timeout_ms: greq.timeout_ms,
+                        };
+                        let _ =
+                            d.api_access
+                                .execute_request(&d.plugin_id, cap, &req, d.clock.mode());
+                        d.api_access.release_handle(&d.plugin_id, handle);
+                        i64::try_from(handle).unwrap_or(1)
+                    },
+                )?;
+                linker.func_wrap(
+                    "algomln",
+                    "http_cancel",
+                    |caller: Caller<'_, StoreData>, handle: i64| -> i32 {
+                        let Ok(h) = u64::try_from(handle) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        if caller.data().api_access.cancel(h) {
+                            ABI_OK
+                        } else {
+                            ABI_ERR_NOT_FOUND
+                        }
                     },
                 )?;
             }
