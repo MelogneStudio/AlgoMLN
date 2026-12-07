@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use mln_lang::{parse, CompareOp, Expr, GuardSpec, PluginBlock, Program, Span, Stmt};
+use mln_lang::{parse, BinOp, CompareOp, Expr, GuardSpec, PluginBlock, Program, Span, Stmt, UnOp};
 use mln_plugin::{
     BlockExpander, Capability, ComparatorExpander, DslRegistration, ExpandedExpr, OpExpander,
     PluginBlockDef, PluginComparator, PluginDefault, PluginManifest, PluginOperator,
@@ -16,7 +16,9 @@ use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use wasmtime::{Engine, Module};
 
-use crate::dsl_runtime::{parse_fixed_state_size, PurePluginInstance};
+use crate::dsl_runtime::{
+    parse_fixed_state_size, parse_warmup_expr, ParsedWarmup, PurePluginInstance,
+};
 use crate::error::Diagnostic;
 use crate::manifest::{
     BacktestSupport, DslBlockDef, DslFunctionDef, DslParamDef, Manifest, SkipDefault,
@@ -385,13 +387,15 @@ fn expand_block(
     }
 
     if rendered.contains("{{body}}") {
-        let mut parsed_body = parse(&rendered.replace("{{body}}", "__mln_placeholder = 0")).program;
-        // If template has {{body}}, splice block.body statements directly at the placeholder or parse prefix/suffix.
-        if parsed_body.stmts.len() == 1 {
+        if rendered.trim() == "{{body}}" {
             return Ok(block.body.clone());
         }
+        let parsed_body = parse(&rendered.replace("{{body}}", "__mln_placeholder = 0"));
+        if let Some(err) = parsed_body.diags.into_iter().next() {
+            return Err(err);
+        }
         let mut out = Vec::new();
-        for stmt in parsed_body.stmts.drain(..) {
+        for stmt in parsed_body.program.stmts {
             if let Stmt::Assign { ref name, .. } = stmt {
                 if name.name == "__mln_placeholder" {
                     out.extend(block.body.clone());
@@ -412,11 +416,52 @@ fn expand_block(
 
 fn render_expr(expr: &Expr) -> String {
     match expr {
-        Expr::Num { value, .. } => value.to_string(),
+        Expr::Num { value, pct, .. } => {
+            if *pct {
+                format!("{value}%")
+            } else {
+                value.to_string()
+            }
+        }
+        Expr::Str(s, _) => format!("{s:?}"),
         Expr::Bool(b, _) => b.to_string(),
         Expr::Name(id) => id.name.clone(),
+        Expr::Unary { op, e, .. } => {
+            let sym = match op {
+                UnOp::Neg => "-",
+                UnOp::Pos => "+",
+            };
+            format!("({sym}{})", render_expr(e))
+        }
         Expr::Binary { op, l, r, .. } => {
-            format!("({} {op:?} {})", render_expr(l), render_expr(r))
+            let sym = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Pow => "^",
+            };
+            format!("({} {sym} {})", render_expr(l), render_expr(r))
+        }
+        Expr::Compare { first, rest, .. } => {
+            let mut out = render_expr(first);
+            for (op, rhs) in rest {
+                out = format!("({out} {} {})", op.as_str(), render_expr(rhs));
+            }
+            out
+        }
+        Expr::Not(e, _) => format!("(not {})", render_expr(e)),
+        Expr::And(l, r, _) => format!("({} and {})", render_expr(l), render_expr(r)),
+        Expr::Or(l, r, _) => format!("({} or {})", render_expr(l), render_expr(r)),
+        Expr::Call { callee, args, .. } => {
+            let rendered_args: Vec<String> = args
+                .iter()
+                .map(|a| match &a.name {
+                    Some(n) => format!("{} = {}", n.name, render_expr(&a.value)),
+                    None => render_expr(&a.value),
+                })
+                .collect();
+            format!("{}({})", render_expr(callee), rendered_args.join(", "))
         }
         _ => "true".to_string(),
     }
@@ -443,16 +488,14 @@ fn build_op_spec(
     };
 
     let state_bytes = parse_fixed_state_size(&f.state)?;
-    let warmup = if f.warmup.trim() == "0" {
-        WarmupRule::Fixed(0)
-    } else if let Ok(n) = f.warmup.trim().parse::<u64>() {
-        WarmupRule::Fixed(n)
-    } else {
-        WarmupRule::ParamMinusOne(1.min(f.params.len().saturating_sub(1)))
+    let warmup = match parse_warmup_expr(&f.warmup, &f.params, &f.name)? {
+        ParsedWarmup::Fixed(n) => WarmupRule::Fixed(n as u64),
+        ParsedWarmup::Param(idx) => WarmupRule::Param(idx),
+        ParsedWarmup::ParamMinusOne(idx) => WarmupRule::ParamMinusOne(idx),
     };
 
     let cost = match f.cost.as_str() {
-        "logarithmic" => CostClass::Logarithmic,
+        "log" | "logarithmic" => CostClass::Logarithmic,
         "linear" => CostClass::Linear,
         _ => CostClass::Constant,
     };
@@ -462,10 +505,21 @@ fn build_op_spec(
         _ => NanRule::Propagate,
     };
 
-    let backtest_support = match bt {
-        BacktestSupport::Full => StdBacktestSupport::Full,
-        BacktestSupport::Simulated => StdBacktestSupport::Simulated,
-        BacktestSupport::None => StdBacktestSupport::None,
+    let backtest_support = match f.backtest.as_str() {
+        "full" => StdBacktestSupport::Full,
+        "simulated" => StdBacktestSupport::Simulated,
+        "none" => StdBacktestSupport::None,
+        "" => match bt {
+            BacktestSupport::Full => StdBacktestSupport::Full,
+            BacktestSupport::Simulated => StdBacktestSupport::Simulated,
+            BacktestSupport::None => StdBacktestSupport::None,
+        },
+        other => {
+            return Err(Diagnostic::error(
+                "PL0502",
+                format!("invalid backtest mode '{other}' on '{}'", f.name),
+            ));
+        }
     };
 
     Ok(OpSpec {
@@ -486,7 +540,9 @@ fn build_param_spec(p: &DslParamDef) -> Result<ParamSpec, Diagnostic> {
     let ty = match p.ty.as_str() {
         "series" | "number" | "float" => ParamTy::Num,
         "bool" => ParamTy::Bool,
-        "int" => ParamTy::ConstPosInt,
+        "int" | "const_int" => ParamTy::ConstPosInt,
+        "const_dec" => ParamTy::ConstDec,
+        "const_str" => ParamTy::ConstStr,
         other => {
             return Err(Diagnostic::error(
                 "PL0503",
