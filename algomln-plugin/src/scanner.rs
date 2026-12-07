@@ -26,8 +26,10 @@ pub fn required_capability_for_import(name: &str) -> Option<Capability> {
             Some(Capability::PluginState)
         }
         "config_get" => Some(Capability::Config),
-        "market_subscribe" | "market_get" => Some(Capability::MarketData),
-        "portfolio_get" => Some(Capability::PortfolioRead),
+        "market_subscribe" | "market_unsubscribe" | "market_history" | "market_get" => {
+            Some(Capability::MarketData)
+        }
+        "portfolio_snapshot" | "portfolio_get" => Some(Capability::PortfolioRead),
         "trades_get" | "trades_list" => Some(Capability::TradesRead),
         "dsl_register" => Some(Capability::DslExtend),
         "http_request" => Some(Capability::ApiAccess),
