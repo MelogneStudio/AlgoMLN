@@ -144,11 +144,11 @@ impl LogService {
         };
 
         // Refill burst (burst_cap / 1000 ms) and sustained (per_min_cap / 60_000 ms).
-        let elapsed_burst = (now - g.last_burst_ms).max(0) as f64;
+        let elapsed_burst = now.saturating_sub(g.last_burst_ms).max(0) as f64;
         g.burst_tokens = (g.burst_tokens + elapsed_burst * (g.burst_cap / 1000.0)).min(g.burst_cap);
         g.last_burst_ms = now;
 
-        let elapsed_sus = (now - g.last_sustained_ms).max(0) as f64;
+        let elapsed_sus = now.saturating_sub(g.last_sustained_ms).max(0) as f64;
         g.sustained_tokens =
             (g.sustained_tokens + elapsed_sus * (g.per_min_cap / 60_000.0)).min(g.per_min_cap);
         g.last_sustained_ms = now;
@@ -194,7 +194,7 @@ impl LogService {
 }
 
 fn roll_minute_if_needed(g: &mut LogInner, now: i64) {
-    if now - g.minute_start_ms >= 60_000 {
+    if now.saturating_sub(g.minute_start_ms) >= 60_000 {
         if g.drops_since_summary > 0 {
             emit_summary(g);
         }
@@ -207,7 +207,7 @@ fn roll_minute_if_needed(g: &mut LogInner, now: i64) {
 }
 
 fn maybe_emit_10s_summary(g: &mut LogInner, now: i64) {
-    if g.drops_since_summary > 0 && now - g.last_summary_ms >= 10_000 {
+    if g.drops_since_summary > 0 && now.saturating_sub(g.last_summary_ms) >= 10_000 {
         emit_summary(g);
         g.last_summary_ms = now;
     }
@@ -302,7 +302,7 @@ impl ToastService {
 
         let now = clock.now_ms();
         let mut g = self.inner.lock().unwrap();
-        if now - g.window_start_ms >= 60_000 {
+        if now.saturating_sub(g.window_start_ms) >= 60_000 {
             g.window_start_ms = now;
             g.used_in_window = 0;
             g.error_reserved_used = 0;
