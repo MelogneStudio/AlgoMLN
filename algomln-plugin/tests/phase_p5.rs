@@ -651,7 +651,7 @@ fn x13_hygienic_block_template_expansion_avoids_name_capture() {
             blocks: vec![DslBlockDef {
                 keyword: "guard_cap".to_string(),
                 clauses: Vec::new(),
-                expand: "declarative".to_string(),
+                expand: "template".to_string(),
                 template: Some("{{fresh:tmp}} = {{arg}}\nentry = {{fresh:tmp}}".to_string()),
             }],
             ..DslSection::default()
