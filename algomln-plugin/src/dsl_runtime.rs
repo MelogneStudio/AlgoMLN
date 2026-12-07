@@ -248,7 +248,7 @@ impl PurePluginInstance {
         self.store.set_epoch_deadline(self.op_ms);
         let mut results = [Val::I32(0)];
         func.call(&mut self.store, &wasm_args, &mut results)
-            .map_err(map_wasm_err)?;
+            .map_err(|e| map_wasm_err(e, &def.name))?;
 
         if state_size > 0 {
             let mem = self.memory.ok_or_else(|| {
@@ -294,7 +294,7 @@ impl PurePluginInstance {
             &[Val::F64(lhs.to_bits()), Val::F64(rhs.to_bits())],
             &mut results,
         )
-        .map_err(map_wasm_err)?;
+        .map_err(|e| map_wasm_err(e, &def.name))?;
 
         let code = results[0].unwrap_i32();
         Ok(if code < 0 {
@@ -317,7 +317,7 @@ impl PurePluginInstance {
         self.store.set_epoch_deadline(self.op_ms);
         let mut results = [Val::F64(0)];
         func.call(&mut self.store, &[Val::F64(value.to_bits())], &mut results)
-            .map_err(map_wasm_err)?;
+            .map_err(|e| map_wasm_err(e, &def.suffix))?;
 
         let out = f64::from_bits(results[0].unwrap_f64().to_bits());
         if !out.is_finite() {
@@ -453,8 +453,9 @@ fn check_function_conformance(
         }
     }
 
-    // 3. Warm-up honesty check (when warmup is a static integer or "period - 1").
-    if let Some(warmup_bars) = eval_warmup_bars(&f.warmup, test_period) {
+    // 3. Warm-up honesty check.
+    let warmup_bars = eval_warmup_bars(&f.warmup, &f.params, &f.name, test_period)?;
+    {
         let mut state_w = CallSiteState::new(state_size);
         for step in 0..warmup_bars {
             let args = sample_args(f, 50.0 + step as f64, test_period);
@@ -518,18 +519,66 @@ fn sample_args(f: &DslFunctionDef, x: f64, period: i32) -> Vec<DslArg> {
 }
 
 fn is_float_param(ty: &str) -> bool {
-    matches!(ty, "series" | "number" | "float")
+    matches!(ty, "series" | "number" | "float" | "const_dec")
 }
 
-fn eval_warmup_bars(warmup: &str, period: i32) -> Option<usize> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParsedWarmup {
+    Fixed(usize),
+    Param(usize),
+    ParamMinusOne(usize),
+}
+
+pub(crate) fn parse_warmup_expr(
+    warmup: &str,
+    params: &[crate::manifest::DslParamDef],
+    fn_name: &str,
+) -> Result<ParsedWarmup, Diagnostic> {
     let trimmed = warmup.trim();
     if let Ok(n) = trimmed.parse::<usize>() {
-        return Some(n);
+        return Ok(ParsedWarmup::Fixed(n));
     }
-    if trimmed.contains("- 1") || trimmed.contains("-1") {
-        return usize::try_from((period - 1).max(0)).ok();
+    if let Some(lhs) = trimmed
+        .strip_suffix("- 1")
+        .or_else(|| trimmed.strip_suffix("-1"))
+    {
+        let param_name = lhs.trim();
+        let idx = params
+            .iter()
+            .position(|p| p.name == param_name)
+            .ok_or_else(|| {
+                Diagnostic::error(
+                    "PL0502",
+                    format!(
+                        "invalid warmup expression '{warmup}' on '{fn_name}': unknown parameter '{param_name}'"
+                    ),
+                )
+            })?;
+        return Ok(ParsedWarmup::ParamMinusOne(idx));
     }
-    None
+    let idx = params
+        .iter()
+        .position(|p| p.name == trimmed)
+        .ok_or_else(|| {
+            Diagnostic::error(
+                "PL0502",
+                format!("invalid warmup expression '{warmup}' on '{fn_name}'"),
+            )
+        })?;
+    Ok(ParsedWarmup::Param(idx))
+}
+
+fn eval_warmup_bars(
+    warmup: &str,
+    params: &[crate::manifest::DslParamDef],
+    fn_name: &str,
+    period: i32,
+) -> Result<usize, Diagnostic> {
+    match parse_warmup_expr(warmup, params, fn_name)? {
+        ParsedWarmup::Fixed(n) => Ok(n),
+        ParsedWarmup::Param(_) => Ok(usize::try_from(period.max(0)).unwrap_or(0)),
+        ParsedWarmup::ParamMinusOne(_) => Ok(usize::try_from((period - 1).max(0)).unwrap_or(0)),
+    }
 }
 
 fn values_equal(a: DslValue, b: DslValue) -> bool {
@@ -565,8 +614,8 @@ fn expected_fn_type(
     }
     for p in &f.params {
         params.push(match p.ty.as_str() {
-            "series" | "number" | "float" => ValType::F64,
-            "int" | "bool" => ValType::I32,
+            "series" | "number" | "float" | "const_dec" => ValType::F64,
+            "int" | "const_int" | "bool" | "const_str" => ValType::I32,
             other => {
                 return Err(Diagnostic::error(
                     "PL0503",
@@ -598,10 +647,13 @@ fn val_type_eq(a: &ValType, b: &ValType) -> bool {
     )
 }
 
-fn map_wasm_err(err: wasmtime::Error) -> Diagnostic {
+fn map_wasm_err(err: wasmtime::Error, label: &str) -> Diagnostic {
     if let Some(Trap::Interrupt) = err.downcast_ref::<Trap>() {
-        Diagnostic::error("PL0301", "pure DSL call exceeded op_ms budget")
+        Diagnostic::error(
+            "PL0301",
+            format!("pure DSL call '{label}' exceeded op_ms budget"),
+        )
     } else {
-        Diagnostic::error("PL0303", format!("pure DSL execution trapped: {err}"))
+        Diagnostic::error("PL0303", format!("pure DSL call '{label}' trapped: {err}"))
     }
 }
