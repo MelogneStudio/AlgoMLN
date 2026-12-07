@@ -92,6 +92,9 @@ impl TimerManager {
     }
 
     pub fn timer_cancel(&self, id: i32) -> i32 {
+        if id < 0 {
+            return ABI_ERR_INVALID_ARG;
+        }
         let mut g = self.inner.lock().unwrap();
         if g.timers.remove(&id).is_some() {
             ABI_OK
@@ -117,7 +120,7 @@ impl TimerManager {
                 due.push((entry.next_fire_ms, entry.id, 0u32));
                 remove_ids.push(entry.id);
             } else {
-                let elapsed = now_ms - entry.next_fire_ms;
+                let elapsed = now_ms.saturating_sub(entry.next_fire_ms);
                 let missed = u32::try_from(elapsed / entry.repeat_ms).unwrap_or(u32::MAX);
                 due.push((entry.next_fire_ms, entry.id, missed));
                 let steps = i64::from(missed).saturating_add(1);
