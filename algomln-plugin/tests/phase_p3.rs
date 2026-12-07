@@ -671,3 +671,119 @@ scope = 'own'
     assert!(loaded.manifest.capabilities.trades_read.is_some());
     let _ = PathBuf::new();
 }
+
+#[test]
+fn failed_on_load_cleans_up_instance_slot() {
+    let host = PluginHost::new(HostRuntimeConfig::default()).unwrap();
+    let wasm = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 1)
+            (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+            (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 0))
+            (func (export "_algomln_free") (param i32 i32))
+            (func (export "_algomln_on_load") (unreachable))
+        )"#,
+    )
+    .unwrap();
+    let errs = host
+        .load_plugin(&base_manifest("trap-on-load"), &wasm)
+        .unwrap_err();
+    assert_eq!(errs[0].code, "PL0303");
+    assert_eq!(host.active_instance_count(), 0);
+}
+
+#[test]
+fn timers_reactivate_after_reenable_and_negative_cancel_returns_neg2() {
+    let clock = HostClock::deterministic(RunMode::Live, 0);
+    let host = PluginHost::with_services(
+        HostRuntimeConfig::default(),
+        clock.clone(),
+        TradesService::new(),
+        AuditLog::new(),
+        None,
+    )
+    .unwrap();
+    let wasm = wat::parse_str(
+        r#"(module
+            (import "algomln" "timer_set" (func $ts (param i32 i64 i64) (result i32)))
+            (import "algomln" "timer_cancel" (func $tc (param i32) (result i32)))
+            (memory (export "memory") 1)
+            (global $fires (mut i32) (i32.const 0))
+            (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+            (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 0))
+            (func (export "_algomln_free") (param i32 i32))
+            (func (export "_algomln_on_timer") (param i32 i32)
+              (global.set $fires (i32.add (global.get $fires) (i32.const 1))))
+            (func (export "set_t") (param i64) (result i64)
+              (i64.extend_i32_s (call $ts (i32.wrap_i64 (local.get 0)) (i64.const 1000) (i64.const 0))))
+            (func (export "cancel_t") (param i64) (result i64)
+              (i64.extend_i32_s (call $tc (i32.wrap_i64 (local.get 0)))))
+            (func (export "get_fires") (param i64) (result i64)
+              (i64.extend_i32_s (global.get $fires)))
+        )"#,
+    )
+    .unwrap();
+    let mut m = base_manifest("timer-reenable");
+    m.capabilities.timers = Some(TimersCap {
+        max_timers: 4,
+        min_interval_ms: 1000,
+    });
+    host.load_plugin(&m, &wasm).unwrap();
+    host.enable_plugin("timer-reenable").unwrap();
+    assert_eq!(
+        host.call_operator_i64("timer-reenable", "cancel_t", -1)
+            .unwrap(),
+        i64::from(ABI_ERR_INVALID_ARG)
+    );
+    host.disable_plugin("timer-reenable").unwrap();
+    host.enable_plugin("timer-reenable").unwrap();
+    assert_eq!(
+        host.call_operator_i64("timer-reenable", "set_t", 1)
+            .unwrap(),
+        0
+    );
+    clock.set_time_ms(1_500);
+    assert_eq!(host.tick_timers("timer-reenable"), 1);
+    assert_eq!(
+        host.call_operator_i64("timer-reenable", "get_fires", 0)
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn disabled_plugin_skips_deliver_fill_and_enqueue_event() {
+    let host = PluginHost::new(HostRuntimeConfig::default()).unwrap();
+    let wasm = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 1)
+            (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+            (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 0))
+            (func (export "_algomln_free") (param i32 i32))
+            (func (export "_algomln_on_fill") (unreachable))
+            (func (export "_algomln_on_candle") (unreachable))
+        )"#,
+    )
+    .unwrap();
+    let mut m = base_manifest("disabled-evts");
+    m.capabilities.trades_read = Some(TradesReadCap {
+        scope: ReadScope::Own,
+    });
+    host.load_plugin(&m, &wasm).unwrap();
+    host.disable_plugin("disabled-evts").unwrap();
+    assert!(!host.enqueue_event("disabled-evts", "_algomln_on_candle"));
+    host.deliver_fill(
+        "disabled-evts",
+        FillRecord {
+            fill_id: "f1".into(),
+            order_id: "o1".into(),
+            symbol: "NIFTY".into(),
+            side: "buy".into(),
+            qty: 1,
+            price_paise: 100_000,
+            timestamp_ms: 1000,
+            source_plugin_id: Some("disabled-evts".into()),
+        },
+    )
+    .unwrap();
+}
