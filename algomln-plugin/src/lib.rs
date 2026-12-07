@@ -3,13 +3,20 @@
 //! Sandboxed WebAssembly plugin system host for AlgoMLN2.
 //! Phase P1: Manifest schema, capability registry, validation, and streamed SHA-256 loader.
 
+pub mod abi;
 pub mod error;
 pub mod loader;
 pub mod manifest;
 pub mod runtime;
 pub mod sandbox;
 pub mod scanner;
+pub mod services;
 
+pub use abi::{
+    AuditEntry, AuditLog, HostClock, RunMode, ABI_ERR_INTERNAL, ABI_ERR_INVALID_ARG,
+    ABI_ERR_NOT_FOUND, ABI_ERR_PERMISSION_DENIED, ABI_ERR_QUEUE_FULL, ABI_ERR_RATE_LIMITED,
+    ABI_ERR_TOO_LARGE, ABI_ERR_UNSUPPORTED_MODE, ABI_OK,
+};
 pub use error::{Diagnostic, Severity};
 pub use loader::{
     load_manifest, load_manifest_from_str, load_manifest_with, LoadedManifest, LoaderOptions,
@@ -26,4 +33,8 @@ pub use sandbox::{
 };
 pub use scanner::{
     required_capability_for_import, scan_and_validate_module, ScannedModule, REQUIRED_EXPORTS,
+};
+pub use services::{
+    sanitize_toast_text, LogLevel, LogService, ToastLevel, ToastRecord, ToastService,
+    LOG_DROP_SHORT_CIRCUIT, MAX_LOG_BYTES, MAX_TOAST_BODY_CHARS, MAX_TOAST_TITLE_CHARS,
 };
