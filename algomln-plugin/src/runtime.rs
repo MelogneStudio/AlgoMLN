@@ -1,16 +1,27 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use wasmtime::{Caller, Engine, Instance, Linker, Module, Store, Trap, Val};
 
+use crate::abi::{
+    AuditLog, HostClock, RunMode, ABI_ERR_INVALID_ARG, ABI_ERR_PERMISSION_DENIED,
+    ABI_ERR_RATE_LIMITED, ABI_ERR_TOO_LARGE,
+};
 use crate::error::Diagnostic;
-use crate::manifest::{Capability, HostCeilings, Limits, Manifest};
+use crate::manifest::{Capability, HostCeilings, Limits, Manifest, ReadScope};
 use crate::sandbox::{
     build_engine, EpochTicker, HostRuntimeConfig, PluginResourceLimiter, ABI_VERSION,
 };
 use crate::scanner::scan_and_validate_module;
+use crate::services::{LogService, ToastService};
+use crate::state_store::{
+    write_sized_output, ConfigStore, StateStore, DEFAULT_STATE_MAX_KEYS, DEFAULT_STATE_QUOTA_BYTES,
+};
+use crate::timers::{TimerManager, MAX_TIMERS_PER_PLUGIN, MIN_TIMER_INTERVAL_MS};
+use crate::trades::{FillRecord, TradesService};
 
 /// Lifecycle state of a loaded plugin instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,10 +44,17 @@ pub enum CallKind {
 
 struct StoreData {
     limiter: PluginResourceLimiter,
-    #[allow(dead_code)]
     plugin_id: String,
-    #[allow(dead_code)]
-    allow_subscribe_requeue: Arc<AtomicBool>,
+    clock: HostClock,
+    audit: AuditLog,
+    log: LogService,
+    toast: ToastService,
+    state_store: StateStore,
+    config_store: ConfigStore,
+    timers: TimerManager,
+    trades: TradesService,
+    trades_granted: bool,
+    trades_scope: ReadScope,
 }
 
 /// Safely slices `len` bytes from guest memory at `ptr`, rejecting negative,
@@ -71,6 +89,7 @@ pub fn write_guest_bytes(mem: &mut [u8], ptr: i32, max_len: i32, data: &[u8]) ->
 
 #[derive(Debug, Clone)]
 enum CallArg {
+    I32(i32),
     I64(i64),
     F64(f64),
 }
@@ -105,6 +124,12 @@ struct PluginSlot {
     queue_cap: usize,
     queue_lock: Arc<(Mutex<QueueState>, Condvar)>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    log: LogService,
+    toast: ToastService,
+    state_store: StateStore,
+    config_store: ConfigStore,
+    timers: TimerManager,
+    trades_granted: bool,
 }
 
 /// Multi-plugin Wasmtime host managing sandboxing, shared 1 ms epoch ticking,
@@ -112,20 +137,85 @@ struct PluginSlot {
 pub struct PluginHost {
     engine: Arc<Engine>,
     cfg: HostRuntimeConfig,
+    clock: HostClock,
+    audit: AuditLog,
+    trades: TradesService,
+    state_dir: Option<PathBuf>,
     plugins: Mutex<HashMap<String, Arc<PluginSlot>>>,
 }
 
 impl PluginHost {
-    /// Creates a new [`PluginHost`] and registers its engine with the single shared
-    /// 1 ms [`EpochTicker`] thread (R14).
+    /// Creates a new [`PluginHost`] in [`RunMode::Live`] and registers its engine with
+    /// the single shared 1 ms [`EpochTicker`] thread (R14).
     pub fn new(cfg: HostRuntimeConfig) -> Result<Self, Diagnostic> {
+        Self::with_services(
+            cfg,
+            HostClock::new(RunMode::Live),
+            TradesService::new(),
+            AuditLog::new(),
+            None,
+        )
+    }
+
+    /// Creates a new [`PluginHost`] with explicit clock, trade store, audit log, and state dir.
+    pub fn with_services(
+        cfg: HostRuntimeConfig,
+        clock: HostClock,
+        trades: TradesService,
+        audit: AuditLog,
+        state_dir: Option<PathBuf>,
+    ) -> Result<Self, Diagnostic> {
         let engine = Arc::new(build_engine(&cfg)?);
         EpochTicker::global().register(&engine);
         Ok(Self {
             engine,
             cfg,
+            clock,
+            audit,
+            trades,
+            state_dir,
             plugins: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn clock(&self) -> &HostClock {
+        &self.clock
+    }
+
+    pub fn audit_log(&self) -> &AuditLog {
+        &self.audit
+    }
+
+    pub fn trades_service(&self) -> &TradesService {
+        &self.trades
+    }
+
+    pub fn plugin_logs(&self, id: &str) -> Option<LogService> {
+        self.plugins.lock().ok()?.get(id).map(|s| s.log.clone())
+    }
+
+    pub fn plugin_toasts(&self, id: &str) -> Option<ToastService> {
+        self.plugins.lock().ok()?.get(id).map(|s| s.toast.clone())
+    }
+
+    pub fn plugin_state_store(&self, id: &str) -> Option<StateStore> {
+        self.plugins
+            .lock()
+            .ok()?
+            .get(id)
+            .map(|s| s.state_store.clone())
+    }
+
+    pub fn plugin_config_store(&self, id: &str) -> Option<ConfigStore> {
+        self.plugins
+            .lock()
+            .ok()?
+            .get(id)
+            .map(|s| s.config_store.clone())
+    }
+
+    pub fn plugin_timers(&self, id: &str) -> Option<TimerManager> {
+        self.plugins.lock().ok()?.get(id).map(|s| s.timers.clone())
     }
 
     pub fn engine(&self) -> &Arc<Engine> {
@@ -224,12 +314,62 @@ impl PluginHost {
         let budgets = resolve_budgets(&manifest.limits, &self.cfg.ceilings);
 
         let limiter = PluginResourceLimiter::new(memory_mb, self.cfg.table_elements_cap);
+        let now_ms = self.clock.now_ms();
+        let mode = self.clock.mode();
+        let (log_burst, log_per_min) = manifest
+            .capabilities
+            .log
+            .as_ref()
+            .map_or((20, 600), |c| (c.burst, c.per_min));
+        let log_svc = LogService::new(&id, mode, log_burst, log_per_min, now_ms);
+        let toast_per_min = manifest
+            .capabilities
+            .toast
+            .as_ref()
+            .map_or(6, |c| c.per_min);
+        let toast_svc = ToastService::new(&manifest.plugin.name, mode, toast_per_min, now_ms);
+        let (quota_kb, max_keys) = manifest.capabilities.plugin_state.as_ref().map_or(
+            (
+                (DEFAULT_STATE_QUOTA_BYTES / 1024) as u32,
+                DEFAULT_STATE_MAX_KEYS as u32,
+            ),
+            |c| (c.quota_kb, c.max_keys),
+        );
+        let state_store = StateStore::new(&id, mode, self.state_dir.as_deref(), quota_kb, max_keys);
+        let config_store = ConfigStore::from_manifest(&manifest.config).map_err(|d| vec![d])?;
+        let (timer_max_count, timer_min_interval_ms) = manifest
+            .capabilities
+            .timers
+            .as_ref()
+            .map_or((MAX_TIMERS_PER_PLUGIN, MIN_TIMER_INTERVAL_MS), |c| {
+                (c.max_timers as usize, i64::from(c.min_interval_ms))
+            });
+        let timers = TimerManager::new(
+            manifest.capabilities.timers.is_some(),
+            timer_min_interval_ms,
+            timer_max_count,
+        );
+        let (trades_granted, trades_scope) = manifest
+            .capabilities
+            .trades_read
+            .as_ref()
+            .map_or((false, ReadScope::Own), |c| (true, c.scope));
+
         let mut store = Store::new(
             &self.engine,
             StoreData {
                 limiter,
                 plugin_id: id.clone(),
-                allow_subscribe_requeue: Arc::new(AtomicBool::new(false)),
+                clock: self.clock.clone(),
+                audit: self.audit.clone(),
+                log: log_svc.clone(),
+                toast: toast_svc.clone(),
+                state_store: state_store.clone(),
+                config_store: config_store.clone(),
+                timers: timers.clone(),
+                trades: self.trades.clone(),
+                trades_granted,
+                trades_scope,
             },
         );
         store.limiter(|d| &mut d.limiter);
@@ -286,6 +426,12 @@ impl PluginHost {
             queue_cap: self.cfg.queue_capacity,
             queue_lock: Arc::clone(&queue_lock),
             thread: Mutex::new(None),
+            log: log_svc,
+            toast: toast_svc,
+            state_store,
+            config_store,
+            timers,
+            trades_granted,
         });
 
         let slot_bg = Arc::clone(&slot);
@@ -321,6 +467,60 @@ impl PluginHost {
             }
         }
         Ok(())
+    }
+
+    /// Disables `id`, stops its timers (A21), and invokes `_algomln_on_disable` if exported.
+    pub fn disable_plugin(&self, id: &str) -> Result<(), Diagnostic> {
+        if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
+            slot.timers.set_active(false);
+        }
+        let _ = self.call_if_exported(id, "_algomln_on_disable", CallKind::Lifecycle);
+        if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
+            let mut st = slot.state.lock().unwrap();
+            if *st == PluginState::Enabled || *st == PluginState::Loaded {
+                *st = PluginState::Disabled;
+            }
+        }
+        Ok(())
+    }
+
+    /// Polls due timers for `id` at the current host clock and delivers `_algomln_on_timer(id, missed)`
+    /// sequentially through the plugin's event queue (A19, A20, A21).
+    pub fn tick_timers(&self, id: &str) -> usize {
+        let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() else {
+            return 0;
+        };
+        let due = slot.timers.poll_due(self.clock.now_ms());
+        let mut fired = 0;
+        for f in due {
+            if self
+                .call_sync(
+                    id,
+                    "_algomln_on_timer",
+                    CallKind::Event,
+                    vec![CallArg::I32(f.id), CallArg::I32(f.missed_count as i32)],
+                )
+                .is_ok()
+            {
+                fired += 1;
+            }
+        }
+        fired
+    }
+
+    /// Records a fill and delivers `_algomln_on_fill` to `id` ONLY if `trades_read` is granted (A24, A25).
+    pub fn deliver_fill(&self, id: &str, fill: FillRecord) -> Result<(), Diagnostic> {
+        self.trades.record_fill(fill);
+        let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() else {
+            return Err(Diagnostic::error(
+                "PL0206",
+                format!("plugin `{id}` not loaded"),
+            ));
+        };
+        if !slot.trades_granted {
+            return Ok(());
+        }
+        self.call_if_exported(id, "_algomln_on_fill", CallKind::Event)
     }
 
     /// Calls an exported guest `() -> i32` or `() -> ()` hook if present.
@@ -401,6 +601,7 @@ impl PluginHost {
         let Some(slot) = self.plugins.lock().unwrap().remove(id) else {
             return;
         };
+        slot.timers.set_active(false);
         self.shutdown_slot(&slot, true);
     }
 
@@ -639,6 +840,7 @@ fn invoke_guest(
     let wasm_args: Vec<Val> = args
         .iter()
         .map(|a| match a {
+            CallArg::I32(v) => Val::I32(*v),
             CallArg::I64(v) => Val::I64(*v),
             CallArg::F64(v) => Val::F64(v.to_bits()),
         })
@@ -681,35 +883,94 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
             Capability::Log => {
                 linker.func_wrap(
                     "algomln",
-                    "log_write",
-                    |mut caller: Caller<'_, StoreData>, ptr: i32, len: i32| -> i32 {
+                    "log",
+                    |mut caller: Caller<'_, StoreData>, level: i32, ptr: i32, len: i32| -> i32 {
+                        let clock = caller.data().clock.clone();
+                        let log = caller.data().log.clone();
+                        if log.is_short_circuited(&clock) {
+                            return ABI_ERR_RATE_LIMITED;
+                        }
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
-                            return -2;
+                            return ABI_ERR_INVALID_ARG;
                         };
-                        match read_guest_bytes(mem.data(&caller), ptr, len) {
-                            Ok(bytes) => i32::try_from(bytes.len()).unwrap_or(-4),
-                            Err(e) => e,
+                        let bytes = match read_guest_bytes(mem.data(&caller), ptr, len) {
+                            Ok(b) => b.to_vec(),
+                            Err(e) => return e,
+                        };
+                        log.log_bytes(level, &bytes, &clock)
+                    },
+                )?;
+                linker.func_wrap(
+                    "algomln",
+                    "log_write",
+                    |mut caller: Caller<'_, StoreData>, ptr: i32, len: i32| -> i32 {
+                        let clock = caller.data().clock.clone();
+                        let log = caller.data().log.clone();
+                        if log.is_short_circuited(&clock) {
+                            return ABI_ERR_RATE_LIMITED;
                         }
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let bytes = match read_guest_bytes(mem.data(&caller), ptr, len) {
+                            Ok(b) => b.to_vec(),
+                            Err(e) => return e,
+                        };
+                        log.log_bytes(1, &bytes, &clock)
                     },
                 )?;
             }
             Capability::Clock => {
-                linker.func_wrap("algomln", "clock_now_ms", || -> i64 { 0 })?;
+                linker.func_wrap(
+                    "algomln",
+                    "clock_now_ms",
+                    |caller: Caller<'_, StoreData>| -> i64 { caller.data().clock.now_ms() },
+                )?;
             }
             Capability::Toast => {
+                linker.func_wrap(
+                    "algomln",
+                    "toast",
+                    |mut caller: Caller<'_, StoreData>,
+                     level: i32,
+                     tptr: i32,
+                     tlen: i32,
+                     bptr: i32,
+                     blen: i32|
+                     -> i32 {
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let data = mem.data(&caller);
+                        let title = match read_guest_bytes(data, tptr, tlen) {
+                            Ok(b) => b.to_vec(),
+                            Err(e) => return e,
+                        };
+                        let body = match read_guest_bytes(data, bptr, blen) {
+                            Ok(b) => b.to_vec(),
+                            Err(e) => return e,
+                        };
+                        let clock = caller.data().clock.clone();
+                        caller.data().toast.send_toast(level, &title, &body, &clock)
+                    },
+                )?;
                 linker.func_wrap(
                     "algomln",
                     "toast_show",
                     |mut caller: Caller<'_, StoreData>, ptr: i32, len: i32| -> i32 {
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
-                            return -2;
+                            return ABI_ERR_INVALID_ARG;
                         };
-                        match read_guest_bytes(mem.data(&caller), ptr, len) {
-                            Ok(_) => 0,
-                            Err(e) => e,
-                        }
+                        let body = match read_guest_bytes(mem.data(&caller), ptr, len) {
+                            Ok(b) => b.to_vec(),
+                            Err(e) => return e,
+                        };
+                        let clock = caller.data().clock.clone();
+                        caller.data().toast.send_toast(0, b"Notice", &body, &clock)
                     },
                 )?;
             }
@@ -720,7 +981,7 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                     |mut caller: Caller<'_, StoreData>, ptr: i32, len: i32| -> i32 {
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
-                            return -2;
+                            return ABI_ERR_INVALID_ARG;
                         };
                         match read_guest_bytes(mem.data(&caller), ptr, len) {
                             Ok(_) => 0,
@@ -741,16 +1002,217 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                      -> i32 {
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
-                            return -2;
+                            return ABI_ERR_INVALID_ARG;
                         };
-                        let data = mem.data_mut(&mut caller);
-                        if read_guest_bytes(data, kptr, klen).is_err() {
-                            return -2;
+                        let key_bytes = match read_guest_bytes(mem.data(&caller), kptr, klen) {
+                            Ok(b) => b.to_vec(),
+                            Err(e) => return e,
+                        };
+                        let Ok(key) = std::str::from_utf8(&key_bytes) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let val = match caller.data().state_store.get(key) {
+                            Ok(v) => v,
+                            Err(e) => return e,
+                        };
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        write_sized_output(mem.data_mut(&mut caller), optr, omax, &val)
+                    },
+                )?;
+                linker.func_wrap(
+                    "algomln",
+                    "state_set",
+                    |mut caller: Caller<'_, StoreData>,
+                     kptr: i32,
+                     klen: i32,
+                     vptr: i32,
+                     vlen: i32|
+                     -> i32 {
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let data = mem.data(&caller);
+                        let key_bytes = match read_guest_bytes(data, kptr, klen) {
+                            Ok(b) => b.to_vec(),
+                            Err(e) => return e,
+                        };
+                        let Ok(key) = std::str::from_utf8(&key_bytes) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let val = match read_guest_bytes(data, vptr, vlen) {
+                            Ok(b) => b.to_vec(),
+                            Err(e) => return e,
+                        };
+                        caller.data().state_store.set(key, &val)
+                    },
+                )?;
+                linker.func_wrap(
+                    "algomln",
+                    "state_delete",
+                    |mut caller: Caller<'_, StoreData>, kptr: i32, klen: i32| -> i32 {
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let key_bytes = match read_guest_bytes(mem.data(&caller), kptr, klen) {
+                            Ok(b) => b.to_vec(),
+                            Err(e) => return e,
+                        };
+                        let Ok(key) = std::str::from_utf8(&key_bytes) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        caller.data().state_store.delete(key)
+                    },
+                )?;
+                linker.func_wrap(
+                    "algomln",
+                    "state_list",
+                    |mut caller: Caller<'_, StoreData>,
+                     cptr: i32,
+                     clen: i32,
+                     limit: i32,
+                     optr: i32,
+                     omax: i32|
+                     -> i32 {
+                        if limit <= 0 {
+                            return ABI_ERR_INVALID_ARG;
                         }
-                        match write_guest_bytes(data, optr, omax, &[]) {
-                            Ok(_) => -5, // not found
-                            Err(e) => e,
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let cursor_owned = if clen == 0 {
+                            None
+                        } else {
+                            let bytes = match read_guest_bytes(mem.data(&caller), cptr, clen) {
+                                Ok(b) => b.to_vec(),
+                                Err(e) => return e,
+                            };
+                            let Ok(s) = String::from_utf8(bytes) else {
+                                return ABI_ERR_INVALID_ARG;
+                            };
+                            Some(s)
+                        };
+                        let page = match caller
+                            .data()
+                            .state_store
+                            .list(cursor_owned.as_deref(), limit as usize)
+                        {
+                            Ok(p) => p,
+                            Err(e) => return e,
+                        };
+                        let Ok(json_bytes) = serde_json::to_vec(&page) else {
+                            return ABI_ERR_TOO_LARGE;
+                        };
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        write_sized_output(mem.data_mut(&mut caller), optr, omax, &json_bytes)
+                    },
+                )?;
+            }
+            Capability::Config => {
+                linker.func_wrap(
+                    "algomln",
+                    "config_get",
+                    |mut caller: Caller<'_, StoreData>,
+                     kptr: i32,
+                     klen: i32,
+                     optr: i32,
+                     omax: i32|
+                     -> i32 {
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let key_bytes = match read_guest_bytes(mem.data(&caller), kptr, klen) {
+                            Ok(b) => b.to_vec(),
+                            Err(e) => return e,
+                        };
+                        let Ok(key) = std::str::from_utf8(&key_bytes) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let val = match caller.data().config_store.get_bytes(key) {
+                            Ok(v) => v,
+                            Err(e) => return e,
+                        };
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        write_sized_output(mem.data_mut(&mut caller), optr, omax, &val)
+                    },
+                )?;
+            }
+            Capability::Timers => {
+                linker.func_wrap(
+                    "algomln",
+                    "timer_set",
+                    |caller: Caller<'_, StoreData>,
+                     id: i32,
+                     delay_ms: i64,
+                     repeat_ms: i64|
+                     -> i32 {
+                        let d = caller.data();
+                        d.timers.timer_set(
+                            id,
+                            delay_ms,
+                            repeat_ms,
+                            d.clock.mode(),
+                            d.clock.now_ms(),
+                        )
+                    },
+                )?;
+                linker.func_wrap(
+                    "algomln",
+                    "timer_cancel",
+                    |caller: Caller<'_, StoreData>, id: i32| -> i32 {
+                        caller.data().timers.timer_cancel(id)
+                    },
+                )?;
+            }
+            Capability::TradesRead => {
+                linker.func_wrap(
+                    "algomln",
+                    "trades_list",
+                    |mut caller: Caller<'_, StoreData>,
+                     since_ms: i64,
+                     limit: i32,
+                     optr: i32,
+                     omax: i32|
+                     -> i32 {
+                        let d = caller.data();
+                        if !d.trades_granted {
+                            d.audit.record(
+                                d.plugin_id.clone(),
+                                "trades_list",
+                                ABI_ERR_PERMISSION_DENIED,
+                                "missing trades_read capability",
+                            );
+                            return ABI_ERR_PERMISSION_DENIED;
                         }
+                        if limit <= 0 {
+                            return ABI_ERR_INVALID_ARG;
+                        }
+                        let fills = d.trades.list_fills(
+                            &d.plugin_id,
+                            d.trades_scope,
+                            since_ms,
+                            limit as usize,
+                        );
+                        let Ok(bytes) = serde_json::to_vec(&fills) else {
+                            return ABI_ERR_TOO_LARGE;
+                        };
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        write_sized_output(mem.data_mut(&mut caller), optr, omax, &bytes)
                     },
                 )?;
             }

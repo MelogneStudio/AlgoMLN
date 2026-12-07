@@ -22,11 +22,13 @@ pub fn required_capability_for_import(name: &str) -> Option<Capability> {
         "log" | "log_write" => Some(Capability::Log),
         "toast" | "toast_show" => Some(Capability::Toast),
         "clock_now_ms" | "clock" => Some(Capability::Clock),
-        "state_get" | "state_set" | "state_del" => Some(Capability::PluginState),
+        "state_get" | "state_set" | "state_del" | "state_delete" | "state_list" => {
+            Some(Capability::PluginState)
+        }
         "config_get" => Some(Capability::Config),
         "market_subscribe" | "market_get" => Some(Capability::MarketData),
         "portfolio_get" => Some(Capability::PortfolioRead),
-        "trades_get" => Some(Capability::TradesRead),
+        "trades_get" | "trades_list" => Some(Capability::TradesRead),
         "dsl_register" => Some(Capability::DslExtend),
         "http_request" => Some(Capability::ApiAccess),
         "key_handle" | "key_use" => Some(Capability::KeyStore),

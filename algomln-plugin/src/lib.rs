@@ -12,6 +12,8 @@ pub mod sandbox;
 pub mod scanner;
 pub mod services;
 pub mod state_store;
+pub mod timers;
+pub mod trades;
 
 pub use abi::{
     AuditEntry, AuditLog, HostClock, RunMode, ABI_ERR_INTERNAL, ABI_ERR_INVALID_ARG,
@@ -43,3 +45,7 @@ pub use state_store::{
     is_valid_state_key, write_sized_output, ConfigStore, StateListPage, StateStore,
     DEFAULT_STATE_MAX_KEYS, DEFAULT_STATE_QUOTA_BYTES, MAX_LIST_LIMIT, MAX_STATE_VALUE_BYTES,
 };
+pub use timers::{
+    TimerEntry, TimerFire, TimerManager, MAX_TIMERS_PER_PLUGIN, MIN_TIMER_INTERVAL_MS,
+};
+pub use trades::{FillRecord, TradesService, MAX_TRADES_PER_CALL};
