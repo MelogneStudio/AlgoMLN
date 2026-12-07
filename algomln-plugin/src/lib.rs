@@ -7,6 +7,7 @@ pub mod abi;
 pub mod dsl_bridge;
 pub mod dsl_runtime;
 pub mod error;
+pub mod key_store;
 pub mod loader;
 pub mod manifest;
 pub mod market_data;
@@ -32,6 +33,11 @@ pub use dsl_runtime::{
     plugin_check, CallSiteState, CompareOutcome, DslArg, DslValue, PurePluginInstance,
 };
 pub use error::{Diagnostic, Severity};
+pub use key_store::{
+    hmac_sha256, is_valid_key_name, FailingKeyBackend, KeyBackend, KeyBackendError, KeyIpcCommand,
+    KeyStoreError, KeyStoreService, MemoryKeyBackend, OsKeyringBackend, ALLOWED_KEY_IPC_COMMANDS,
+    MAX_KEY_NAME_LEN, MAX_KEY_SECRET_BYTES,
+};
 pub use loader::{
     load_manifest, load_manifest_from_str, load_manifest_with, LoadedManifest, LoaderOptions,
 };
