@@ -753,9 +753,12 @@ impl ExecutionService {
 
     pub fn trigger_kill_switch(&self, plugin_id: Option<&str>) {
         if let Some(pid) = plugin_id {
-            if let Some(p) = self.plugins.lock().unwrap().get_mut(pid) {
-                p.disabled = true;
-            }
+            self.plugins
+                .lock()
+                .unwrap()
+                .entry(pid.to_string())
+                .or_default()
+                .disabled = true;
             self.trader.cancel_all_for_plugin(pid);
         } else {
             self.kill_switch_requested.store(true, Ordering::SeqCst);
