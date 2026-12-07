@@ -594,6 +594,29 @@ impl Manifest {
         for f in &self.dsl.functions {
             out.push_str("\n[[dsl.functions]]\n");
             write_toml_str(&mut out, "name", &f.name);
+            if !f.params.is_empty() {
+                let items: Vec<String> = f
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let mut fields = vec![
+                            format!("name = {}", escape_toml_str(&p.name)),
+                            format!("type = {}", escape_toml_str(&p.ty)),
+                        ];
+                        if let Some(def) = &p.default {
+                            let val_str = match def {
+                                serde_json::Value::String(s) => escape_toml_str(s),
+                                serde_json::Value::Bool(b) => b.to_string(),
+                                serde_json::Value::Number(n) => n.to_string(),
+                                other => escape_toml_str(&other.to_string()),
+                            };
+                            fields.push(format!("default = {val_str}"));
+                        }
+                        format!("{{ {} }}", fields.join(", "))
+                    })
+                    .collect();
+                let _ = writeln!(out, "params = [{}]", items.join(", "));
+            }
             write_toml_str(&mut out, "returns", &f.returns);
             write_toml_str(&mut out, "warmup", &f.warmup);
             write_toml_str(&mut out, "state", &f.state);
