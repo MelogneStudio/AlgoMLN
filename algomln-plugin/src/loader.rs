@@ -185,6 +185,14 @@ pub fn load_manifest_from_str(
             format!("invalid semver version `{}`", raw.plugin.version),
         ));
     }
+    if let Some(min_host) = &raw.plugin.min_host {
+        if Version::parse(min_host).is_err() {
+            errors.push(Diagnostic::error(
+                "PL0103",
+                format!("invalid min_host semver version `{min_host}`"),
+            ));
+        }
+    }
 
     let capabilities = parse_capabilities(&raw.capabilities, &mut errors);
     validate_capabilities(&raw.plugin.id, &capabilities, opts, &mut errors);
@@ -388,7 +396,10 @@ fn validate_capabilities(
         }
     }
     if let Some(md) = &caps.market_data {
-        if md.timeframes.is_empty() || md.max_symbols == 0 {
+        if md.timeframes.is_empty()
+            || md.timeframes.iter().any(|t| t.trim().is_empty())
+            || md.max_symbols == 0
+        {
             errors.push(Diagnostic::error(
                 "PL0105",
                 "`capabilities.market_data` requires non-empty timeframes and max_symbols > 0",
@@ -452,7 +463,7 @@ fn validate_capabilities(
         let mut seen = HashSet::new();
         for name in &dsl.names {
             let (has_ns, bare) = if let Some((ns, rest)) = name.split_once('.') {
-                if ns != plugin_id || rest.is_empty() {
+                if ns != plugin_id || rest.is_empty() || rest.contains('.') {
                     errors.push(Diagnostic::error(
                         "PL0116",
                         format!("DSL name `{name}` must use plugin namespace `{plugin_id}`"),
@@ -461,6 +472,10 @@ fn validate_capabilities(
                 }
                 (true, rest)
             } else {
+                if name.is_empty() {
+                    errors.push(Diagnostic::error("PL0116", "DSL name must not be empty"));
+                    continue;
+                }
                 (false, name.as_str())
             };
             if !has_ns && !dsl.aliases.iter().any(|a| a == bare) {
@@ -481,6 +496,24 @@ fn validate_capabilities(
                 ));
             }
         }
+        for alias in &dsl.aliases {
+            if alias.is_empty() || alias.contains('.') {
+                errors.push(Diagnostic::error(
+                    "PL0116",
+                    format!("invalid DSL alias `{alias}`"),
+                ));
+                continue;
+            }
+            if CORE_DSL_RESERVED.contains(&alias.as_str())
+                || std_registry().get(alias.as_str()).is_some()
+                || opts.installed_dsl_names.contains(alias)
+            {
+                errors.push(Diagnostic::error(
+                    "PL0111",
+                    format!("DSL alias `{alias}` collides with a built-in or existing plugin"),
+                ));
+            }
+        }
     }
 }
 
@@ -494,10 +527,12 @@ fn validate_api_host(host: &str, errors: &mut Vec<Diagnostic>) {
         return;
     }
     if host.is_empty()
-        || host.contains('*')
-        || host.contains('/')
-        || host.contains(':')
-        || host.chars().any(|c| c.is_whitespace())
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
         || lower == "localhost"
         || lower.ends_with(".localhost")
         || host.parse::<IpAddr>().is_ok()
@@ -632,6 +667,13 @@ fn verify_entrypoint_and_hash(
         ));
         return None;
     };
+    if !meta.is_file() {
+        errors.push(Diagnostic::error(
+            "PL0107",
+            format!("entrypoint `{entrypoint}` is not a regular file"),
+        ));
+        return None;
+    }
     if meta.len() > MAX_MODULE_BYTES {
         errors.push(Diagnostic::error(
             "PL0108",
