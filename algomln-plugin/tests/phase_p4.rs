@@ -256,6 +256,84 @@ fn b06_unsubscribe_stops_delivery_and_unload_releases_all_handles() {
     host.unload_plugin("sub-life");
     assert_eq!(host.market_data().active_handle_count(), 0);
     assert_eq!(host.market_data().broker_subscription_count(), 0);
+
+    host.load_plugin(&m, &wasm).unwrap();
+    assert_eq!(host.market_data().active_handle_count(), 1);
+    assert_eq!(host.market_data().broker_subscription_count(), 1);
+    host.unload_plugin("sub-life");
+    assert_eq!(host.market_data().active_handle_count(), 0);
+    assert_eq!(host.market_data().broker_subscription_count(), 0);
+}
+
+#[test]
+fn disabled_plugin_skips_candle_and_gap_delivery() {
+    let host = PluginHost::new(HostRuntimeConfig::default()).unwrap();
+    host.market_data().register_symbol("NIFTY");
+    let wasm = wat::parse_str(
+        r#"(module
+            (import "algomln" "market_subscribe" (func $sub (param i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "NIFTY@1m")
+            (global $candles (mut i32) (i32.const 0))
+            (global $gaps (mut i32) (i32.const 0))
+            (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+            (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 0))
+            (func (export "_algomln_free") (param i32 i32))
+            (func (export "_algomln_on_load")
+              (drop (call $sub (i32.const 0) (i32.const 8))))
+            (func (export "_algomln_on_candle")
+              (global.set $candles (i32.add (global.get $candles) (i32.const 1))))
+            (func (export "_algomln_on_gap")
+              (global.set $gaps (i32.add (global.get $gaps) (i32.const 1))))
+            (func (export "get_candles") (param i64) (result i64)
+              (i64.extend_i32_s (global.get $candles)))
+            (func (export "get_gaps") (param i64) (result i64)
+              (i64.extend_i32_s (global.get $gaps)))
+        )"#,
+    )
+    .unwrap();
+    let mut m = base_manifest("gate-test");
+    m.capabilities.market_data = Some(MarketDataCap {
+        timeframes: vec!["1m".into()],
+        max_symbols: 5,
+    });
+    host.load_plugin(&m, &wasm).unwrap();
+    host.deliver_candles(&[candle("NIFTY", "1m", 60_000, 100, true)]);
+    host.deliver_gap(&MarketGap {
+        symbol: "NIFTY".into(),
+        timeframe: "1m".into(),
+        from_ms: 60_000,
+        to_ms: 120_000,
+        reason: "reconnect".into(),
+    });
+    assert_eq!(
+        host.call_operator_i64("gate-test", "get_candles", 0)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        host.call_operator_i64("gate-test", "get_gaps", 0).unwrap(),
+        1
+    );
+
+    host.disable_plugin("gate-test").unwrap();
+    host.deliver_candles(&[candle("NIFTY", "1m", 120_000, 101, true)]);
+    host.deliver_gap(&MarketGap {
+        symbol: "NIFTY".into(),
+        timeframe: "1m".into(),
+        from_ms: 120_000,
+        to_ms: 180_000,
+        reason: "reconnect".into(),
+    });
+    assert_eq!(
+        host.call_operator_i64("gate-test", "get_candles", 0)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        host.call_operator_i64("gate-test", "get_gaps", 0).unwrap(),
+        1
+    );
 }
 
 #[test]
