@@ -7,6 +7,7 @@ pub mod abi;
 pub mod error;
 pub mod loader;
 pub mod manifest;
+pub mod market_data;
 pub mod runtime;
 pub mod sandbox;
 pub mod scanner;
@@ -30,6 +31,7 @@ pub use manifest::{
     Manifest, MarketDataCap, PluginMeta, PluginStateCap, PortfolioReadCap, ReadScope, SkipDefault,
     TimersCap, ToastCap, TradesReadCap, MAX_MANIFEST_BYTES, MAX_MODULE_BYTES, SUPPORTED_SCHEMA,
 };
+pub use market_data::{MarketCandle, MarketDataService, MarketGap, MarketTick, MAX_HISTORY_BARS};
 pub use runtime::{read_guest_bytes, write_guest_bytes, CallKind, PluginHost, PluginState};
 pub use sandbox::{
     build_engine, EpochTicker, HostRuntimeConfig, PluginResourceLimiter, ABI_VERSION,
