@@ -300,6 +300,119 @@ pub struct BacktestSection {
     pub skip_default: Option<SkipDefault>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DslParamDef {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DslFunctionDef {
+    pub name: String,
+    #[serde(default)]
+    pub params: Vec<DslParamDef>,
+    pub returns: String,
+    #[serde(default = "default_warmup_zero")]
+    pub warmup: String,
+    #[serde(default = "default_state_zero")]
+    pub state: String,
+    #[serde(default = "default_cost_constant")]
+    pub cost: String,
+    #[serde(default = "default_nan_propagate")]
+    pub nan: String,
+    #[serde(default = "default_backtest_full")]
+    pub backtest: String,
+    pub export: String,
+}
+
+fn default_warmup_zero() -> String {
+    "0".to_string()
+}
+fn default_state_zero() -> String {
+    "fixed:0".to_string()
+}
+fn default_cost_constant() -> String {
+    "constant".to_string()
+}
+fn default_nan_propagate() -> String {
+    "propagate".to_string()
+}
+fn default_backtest_full() -> String {
+    "full".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DslComparatorDef {
+    pub name: String,
+    pub export: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DslSuffixDef {
+    pub suffix: String,
+    pub export: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DslBlockDef {
+    pub keyword: String,
+    #[serde(default)]
+    pub clauses: Vec<String>,
+    pub expand: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+}
+
+/// Static `[[dsl.*]]` declarations in `plugin.toml` (Phase P5).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DslSection {
+    #[serde(default)]
+    pub functions: Vec<DslFunctionDef>,
+    #[serde(default)]
+    pub comparators: Vec<DslComparatorDef>,
+    #[serde(default)]
+    pub suffixes: Vec<DslSuffixDef>,
+    #[serde(default)]
+    pub blocks: Vec<DslBlockDef>,
+}
+
+impl DslSection {
+    pub fn is_empty(&self) -> bool {
+        self.functions.is_empty()
+            && self.comparators.is_empty()
+            && self.suffixes.is_empty()
+            && self.blocks.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VisualNodeDef {
+    pub function: String,
+    pub label: String,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub outputs: Vec<String>,
+}
+
+/// Optional `[[visual.nodes]]` metadata for the visual strategy builder (X16).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VisualSection {
+    #[serde(default)]
+    pub nodes: Vec<VisualNodeDef>,
+}
+
 /// Parsed and validated plugin manifest (`plugin.toml`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Manifest {
@@ -309,6 +422,8 @@ pub struct Manifest {
     pub config: Vec<ConfigEntry>,
     pub limits: Limits,
     pub backtest: Option<BacktestSection>,
+    pub dsl: DslSection,
+    pub visual: VisualSection,
 }
 
 impl Manifest {
@@ -474,6 +589,44 @@ impl Manifest {
                     },
                 );
             }
+        }
+
+        for f in &self.dsl.functions {
+            out.push_str("\n[[dsl.functions]]\n");
+            write_toml_str(&mut out, "name", &f.name);
+            write_toml_str(&mut out, "returns", &f.returns);
+            write_toml_str(&mut out, "warmup", &f.warmup);
+            write_toml_str(&mut out, "state", &f.state);
+            write_toml_str(&mut out, "cost", &f.cost);
+            write_toml_str(&mut out, "nan", &f.nan);
+            write_toml_str(&mut out, "backtest", &f.backtest);
+            write_toml_str(&mut out, "export", &f.export);
+        }
+        for c in &self.dsl.comparators {
+            out.push_str("\n[[dsl.comparators]]\n");
+            write_toml_str(&mut out, "name", &c.name);
+            write_toml_str(&mut out, "export", &c.export);
+        }
+        for s in &self.dsl.suffixes {
+            out.push_str("\n[[dsl.suffixes]]\n");
+            write_toml_str(&mut out, "suffix", &s.suffix);
+            write_toml_str(&mut out, "export", &s.export);
+        }
+        for b in &self.dsl.blocks {
+            out.push_str("\n[[dsl.blocks]]\n");
+            write_toml_str(&mut out, "keyword", &b.keyword);
+            write_toml_str_list(&mut out, "clauses", &b.clauses);
+            write_toml_str(&mut out, "expand", &b.expand);
+            if let Some(t) = &b.template {
+                write_toml_str(&mut out, "template", t);
+            }
+        }
+        for v in &self.visual.nodes {
+            out.push_str("\n[[visual.nodes]]\n");
+            write_toml_str(&mut out, "function", &v.function);
+            write_toml_str(&mut out, "label", &v.label);
+            write_toml_str_list(&mut out, "inputs", &v.inputs);
+            write_toml_str_list(&mut out, "outputs", &v.outputs);
         }
 
         out

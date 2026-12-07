@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use algomln_plugin::{
     load_manifest_from_str, read_guest_bytes, write_guest_bytes, CallKind, Capabilities,
-    EpochTicker, HostCeilings, HostRuntimeConfig, Limits, LoaderOptions, LogCap, Manifest,
-    MarketDataCap, PluginHost, PluginMeta, PluginState,
+    DslSection, EpochTicker, HostCeilings, HostRuntimeConfig, Limits, LoaderOptions, LogCap,
+    Manifest, MarketDataCap, PluginHost, PluginMeta, PluginState, VisualSection,
 };
 use proptest::prelude::*;
 use tempfile::TempDir;
@@ -25,6 +25,8 @@ fn base_manifest(id: &str) -> Manifest {
         config: Vec::new(),
         limits: Limits::default(),
         backtest: None,
+        dsl: DslSection::default(),
+        visual: VisualSection::default(),
     }
 }
 

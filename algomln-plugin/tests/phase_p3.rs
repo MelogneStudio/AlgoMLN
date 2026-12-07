@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use algomln_plugin::{
     is_valid_state_key, load_manifest_from_str, write_sized_output, AuditLog, Capabilities,
-    ConfigEntry, ConfigStore, ConfigType, FillRecord, HostClock, HostRuntimeConfig, Limits,
-    LoaderOptions, LogService, Manifest, PluginHost, PluginMeta, PluginStateCap, ReadScope,
-    RunMode, StateStore, TimersCap, ToastService, TradesReadCap, TradesService,
+    ConfigEntry, ConfigStore, ConfigType, DslSection, FillRecord, HostClock, HostRuntimeConfig,
+    Limits, LoaderOptions, LogService, Manifest, PluginHost, PluginMeta, PluginStateCap, ReadScope,
+    RunMode, StateStore, TimersCap, ToastService, TradesReadCap, TradesService, VisualSection,
     ABI_ERR_INVALID_ARG, ABI_ERR_NOT_FOUND, ABI_ERR_RATE_LIMITED, ABI_ERR_TOO_LARGE,
     ABI_ERR_UNSUPPORTED_MODE, ABI_OK, MAX_LOG_BYTES,
 };
@@ -29,6 +29,8 @@ fn base_manifest(id: &str) -> Manifest {
         config: Vec::new(),
         limits: Limits::default(),
         backtest: None,
+        dsl: DslSection::default(),
+        visual: VisualSection::default(),
     }
 }
 

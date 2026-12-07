@@ -2,11 +2,11 @@ use std::sync::Arc;
 use std::thread;
 
 use algomln_plugin::{
-    AuditLog, BacktestSection, BacktestSupport, Capabilities, HostClock, HostRuntimeConfig, Limits,
-    Manifest, MarketCandle, MarketDataCap, MarketDataService, MarketGap, PluginHost, PluginMeta,
-    PluginState, PortfolioReadCap, PortfolioService, PortfolioSnapshot, ReadScope, RunMode,
-    TradesService, ABI_ERR_NOT_FOUND, ABI_ERR_PERMISSION_DENIED, ABI_ERR_TOO_LARGE,
-    ABI_ERR_UNSUPPORTED_MODE,
+    AuditLog, BacktestSection, BacktestSupport, Capabilities, DslSection, HostClock,
+    HostRuntimeConfig, Limits, Manifest, MarketCandle, MarketDataCap, MarketDataService, MarketGap,
+    PluginHost, PluginMeta, PluginState, PortfolioReadCap, PortfolioService, PortfolioSnapshot,
+    ReadScope, RunMode, TradesService, VisualSection, ABI_ERR_NOT_FOUND, ABI_ERR_PERMISSION_DENIED,
+    ABI_ERR_TOO_LARGE, ABI_ERR_UNSUPPORTED_MODE,
 };
 
 fn base_manifest(id: &str) -> Manifest {
@@ -25,6 +25,8 @@ fn base_manifest(id: &str) -> Manifest {
         config: Vec::new(),
         limits: Limits::default(),
         backtest: None,
+        dsl: DslSection::default(),
+        visual: VisualSection::default(),
     }
 }
 

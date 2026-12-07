@@ -28,9 +28,11 @@ pub use loader::{
 };
 pub use manifest::{
     ApiAccessCap, BacktestSection, BacktestSupport, Capabilities, Capability, ConfigEntry,
-    ConfigType, DslExtendCap, ExecuteCap, FaultAction, HostCeilings, KeyStoreCap, Limits, LogCap,
+    ConfigType, DslBlockDef, DslComparatorDef, DslExtendCap, DslFunctionDef, DslParamDef,
+    DslSection, DslSuffixDef, ExecuteCap, FaultAction, HostCeilings, KeyStoreCap, Limits, LogCap,
     Manifest, MarketDataCap, PluginMeta, PluginStateCap, PortfolioReadCap, ReadScope, SkipDefault,
-    TimersCap, ToastCap, TradesReadCap, MAX_MANIFEST_BYTES, MAX_MODULE_BYTES, SUPPORTED_SCHEMA,
+    TimersCap, ToastCap, TradesReadCap, VisualNodeDef, VisualSection, MAX_MANIFEST_BYTES,
+    MAX_MODULE_BYTES, SUPPORTED_SCHEMA,
 };
 pub use market_data::{MarketCandle, MarketDataService, MarketGap, MarketTick, MAX_HISTORY_BARS};
 pub use portfolio::{PortfolioService, PortfolioSnapshot, PositionRecord};

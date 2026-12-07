@@ -13,10 +13,10 @@ use toml_edit::{DocumentMut, Item};
 
 use crate::error::{Diagnostic, Severity};
 use crate::manifest::{
-    ApiAccessCap, BacktestSection, Capabilities, ConfigEntry, DslExtendCap, ExecuteCap,
+    ApiAccessCap, BacktestSection, Capabilities, ConfigEntry, DslExtendCap, DslSection, ExecuteCap,
     HostCeilings, KeyStoreCap, Limits, LogCap, Manifest, MarketDataCap, PluginMeta, PluginStateCap,
-    PortfolioReadCap, TimersCap, ToastCap, TradesReadCap, MAX_MANIFEST_BYTES, MAX_MODULE_BYTES,
-    SUPPORTED_SCHEMA,
+    PortfolioReadCap, TimersCap, ToastCap, TradesReadCap, VisualSection, MAX_MANIFEST_BYTES,
+    MAX_MODULE_BYTES, SUPPORTED_SCHEMA,
 };
 
 const CORE_DSL_RESERVED: &[&str] = &[
@@ -76,6 +76,10 @@ struct RawManifest {
     limits: Limits,
     #[serde(default)]
     backtest: Option<JsonValue>,
+    #[serde(default)]
+    dsl: DslSection,
+    #[serde(default)]
+    visual: VisualSection,
 }
 
 /// Loads and validates `plugin.toml` and its `.wasm` entrypoint from `dir` with default options.
@@ -196,6 +200,7 @@ pub fn load_manifest_from_str(
 
     let capabilities = parse_capabilities(&raw.capabilities, &mut errors);
     validate_capabilities(&raw.plugin.id, &capabilities, opts, &mut errors);
+    validate_dsl_section(&raw.plugin.id, &capabilities, &raw.dsl, opts, &mut errors);
     validate_limits(&raw.limits, &opts.ceilings, &mut errors);
 
     let backtest = parse_backtest(raw.backtest, &mut errors);
@@ -231,6 +236,8 @@ pub fn load_manifest_from_str(
             config: raw.config,
             limits: raw.limits,
             backtest,
+            dsl: raw.dsl,
+            visual: raw.visual,
         },
         module_sha256: module_sha256.unwrap_or_default(),
         warnings,
@@ -541,6 +548,118 @@ fn validate_api_host(host: &str, errors: &mut Vec<Diagnostic>) {
             "PL0114",
             format!("invalid API host entry `{host}`"),
         ));
+    }
+}
+
+fn validate_dsl_section(
+    plugin_id: &str,
+    caps: &Capabilities,
+    dsl: &DslSection,
+    opts: &LoaderOptions,
+    errors: &mut Vec<Diagnostic>,
+) {
+    if dsl.is_empty() {
+        return;
+    }
+    if caps.dsl_extend.is_none() {
+        errors.push(Diagnostic::error(
+            "PL0501",
+            "`[[dsl.*]]` tables require the `dsl_extend` capability",
+        ));
+        return;
+    }
+
+    let check_collision = |full: &str, bare: &str, errors: &mut Vec<Diagnostic>| {
+        if CORE_DSL_RESERVED.contains(&bare)
+            || std_registry().get(bare).is_some()
+            || opts.installed_dsl_names.contains(full)
+            || opts.installed_dsl_names.contains(bare)
+        {
+            errors.push(Diagnostic::error(
+                "PL0111",
+                format!("DSL name `{full}` collides with a built-in or existing plugin"),
+            ));
+        }
+    };
+
+    for f in &dsl.functions {
+        let bare = if let Some((ns, rest)) = f.name.split_once('.') {
+            if ns != plugin_id || rest.is_empty() || rest.contains('.') {
+                errors.push(Diagnostic::error(
+                    "PL0116",
+                    format!("DSL function `{}` must use `<plugin_id>.<name>`", f.name),
+                ));
+                continue;
+            }
+            rest
+        } else {
+            f.name.as_str()
+        };
+        check_collision(&f.name, bare, errors);
+        if !matches!(f.returns.as_str(), "series" | "bool") {
+            errors.push(Diagnostic::error(
+                "PL0502",
+                format!("invalid return type `{}` on `{}`", f.returns, f.name),
+            ));
+        }
+        for p in &f.params {
+            if !matches!(
+                p.ty.as_str(),
+                "series" | "bool" | "const_int" | "const_dec" | "const_str"
+            ) {
+                errors.push(Diagnostic::error(
+                    "PL0502",
+                    format!("invalid parameter type `{}` on `{}`", p.ty, f.name),
+                ));
+            }
+        }
+        if !matches!(f.cost.as_str(), "constant" | "log" | "linear") {
+            errors.push(Diagnostic::error(
+                "PL0502",
+                format!("invalid cost class `{}` on `{}`", f.cost, f.name),
+            ));
+        }
+        if !matches!(f.backtest.as_str(), "full" | "simulated" | "none") {
+            errors.push(Diagnostic::error(
+                "PL0502",
+                format!("invalid backtest mode `{}` on `{}`", f.backtest, f.name),
+            ));
+        }
+    }
+
+    for c in &dsl.comparators {
+        check_collision(&c.name, &c.name, errors);
+    }
+
+    for s in &dsl.suffixes {
+        if matches!(s.suffix.as_str(), "m" | "h" | "d" | "w") {
+            errors.push(Diagnostic::error(
+                "PL0111",
+                format!(
+                    "suffix `{}` collides with built-in timeframe unit",
+                    s.suffix
+                ),
+            ));
+        }
+        check_collision(&s.suffix, &s.suffix, errors);
+    }
+
+    for b in &dsl.blocks {
+        let bare = if let Some((_, rest)) = b.keyword.split_once('.') {
+            rest
+        } else {
+            b.keyword.as_str()
+        };
+        check_collision(&b.keyword, bare, errors);
+        if b.expand != "template" {
+            errors.push(Diagnostic::error(
+                "PL0506",
+                format!(
+                    "block `{}` must use `expand = 'template'`, got `{}`",
+                    b.keyword, b.expand
+                ),
+            ));
+        }
     }
 }
 
