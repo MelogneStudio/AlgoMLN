@@ -505,9 +505,10 @@ impl PluginHost {
             .unwrap()
             .insert(id.clone(), Arc::clone(&slot));
 
-        // Call `_algomln_on_load` if exported; clean up slot and thread on failure.
+        // Call `_algomln_on_load` if exported; clean up slot, subscriptions, and thread on failure.
         if let Err(d) = self.call_if_exported(&id, "_algomln_on_load", CallKind::Lifecycle) {
             self.plugins.lock().unwrap().remove(&id);
+            self.market_data.unsubscribe_all(&id);
             self.shutdown_slot(&slot, false);
             return Err(vec![d]);
         }
@@ -663,6 +664,7 @@ impl PluginHost {
         for _ in 0..10_000 {
             self.engine.increment_epoch();
         }
+        self.market_data.unsubscribe_all(id);
         self.shutdown_slot(&slot, false);
     }
 
@@ -707,11 +709,21 @@ impl PluginHost {
         Ok(())
     }
 
+    fn is_plugin_active(&self, id: &str) -> bool {
+        let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() else {
+            return false;
+        };
+        let st = *slot.state.lock().unwrap();
+        matches!(st, PluginState::Loaded | PluginState::Enabled)
+    }
+
     /// Fans out completed candles in `(timestamp_ms, symbol)` order to subscribers (B04, B09, B10).
     pub fn deliver_candles(&self, candles: &[MarketCandle]) {
         let deliveries = self.market_data.plan_candle_deliveries(candles);
         for (pid, _candle) in deliveries {
-            let _ = self.call_if_exported(&pid, "_algomln_on_candle", CallKind::Event);
+            if self.is_plugin_active(&pid) {
+                let _ = self.call_if_exported(&pid, "_algomln_on_candle", CallKind::Event);
+            }
         }
     }
 
@@ -721,7 +733,9 @@ impl PluginHost {
             .market_data
             .subscribers_for(&gap.symbol, Some(&gap.timeframe));
         for pid in subs {
-            let _ = self.call_if_exported(&pid, "_algomln_on_gap", CallKind::Event);
+            if self.is_plugin_active(&pid) {
+                let _ = self.call_if_exported(&pid, "_algomln_on_gap", CallKind::Event);
+            }
         }
     }
 
