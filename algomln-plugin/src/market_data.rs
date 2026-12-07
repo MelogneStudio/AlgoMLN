@@ -207,12 +207,13 @@ impl MarketDataService {
         let key = (candle.symbol.clone(), candle.timeframe.clone());
         let list = g.history.entry(key).or_default();
         if list
-            .last()
-            .is_some_and(|last| last.timestamp_ms == candle.timestamp_ms)
+            .iter()
+            .any(|existing| existing.timestamp_ms == candle.timestamp_ms)
         {
             return;
         }
-        list.push(candle);
+        let pos = list.partition_point(|existing| existing.timestamp_ms <= candle.timestamp_ms);
+        list.insert(pos, candle);
     }
 
     /// Queries up to `count` completed bars <= `to_ms` (clamped to `clock.now_ms()` in backtest, B07/B08).
