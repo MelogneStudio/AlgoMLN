@@ -14,9 +14,11 @@ use crate::api_access::{
     ApiAccessConfig, ApiAccessService, HttpAuthRef, HttpRequest, SystemDnsResolver,
 };
 use crate::error::Diagnostic;
+use crate::execution::{ExecutionService, RawOrderIntent, RawOrderModify, TraderStateHandle};
 use crate::key_store::KeyStoreService;
 use crate::manifest::{
-    ApiAccessCap, BacktestSupport, Capability, HostCeilings, Limits, Manifest, ReadScope,
+    ApiAccessCap, BacktestSupport, Capability, ExecuteCap, HostCeilings, Limits, Manifest,
+    ReadScope,
 };
 use crate::market_data::{MarketCandle, MarketDataService, MarketGap};
 use crate::portfolio::PortfolioService;
@@ -74,6 +76,8 @@ struct StoreData {
     key_store_slots: u32,
     api_access: Arc<ApiAccessService>,
     api_access_cap: Option<ApiAccessCap>,
+    execution: ExecutionService,
+    execute_cap: Option<ExecuteCap>,
 }
 
 /// Safely slices `len` bytes from guest memory at `ptr`, rejecting negative,
@@ -165,6 +169,7 @@ pub struct PluginHost {
     portfolio: PortfolioService,
     key_store: KeyStoreService,
     api_access: Arc<ApiAccessService>,
+    execution: ExecutionService,
     state_dir: Option<PathBuf>,
     plugins: Mutex<HashMap<String, Arc<PluginSlot>>>,
     strategy_deps: Mutex<HashMap<String, Vec<String>>>,
@@ -202,6 +207,8 @@ impl PluginHost {
             ApiAccessConfig::default(),
         )
         .map_err(|e| Diagnostic::error(e.code, e.message))?;
+        let execution =
+            ExecutionService::new(TraderStateHandle::default(), audit.clone(), clock.clone());
         Ok(Self {
             engine,
             cfg,
@@ -212,6 +219,7 @@ impl PluginHost {
             portfolio: PortfolioService::new(),
             key_store,
             api_access: Arc::new(api_access),
+            execution,
             state_dir,
             plugins: Mutex::new(HashMap::new()),
             strategy_deps: Mutex::new(HashMap::new()),
@@ -233,6 +241,10 @@ impl PluginHost {
 
     pub fn api_access(&self) -> &Arc<ApiAccessService> {
         &self.api_access
+    }
+
+    pub fn execution(&self) -> &ExecutionService {
+        &self.execution
     }
 
     pub fn clock(&self) -> &HostClock {
@@ -431,6 +443,10 @@ impl PluginHost {
             .as_ref()
             .map_or(0, |k| k.slots);
         let api_access_cap = manifest.capabilities.api_access.clone();
+        let execute_cap = manifest.capabilities.execute.clone();
+        if execute_cap.is_some() {
+            self.execution.register_manifest_for_paper_first(manifest);
+        }
 
         let mut store = Store::new(
             &self.engine,
@@ -458,6 +474,8 @@ impl PluginHost {
                 key_store_slots,
                 api_access: Arc::clone(&self.api_access),
                 api_access_cap,
+                execution: self.execution.clone(),
+                execute_cap,
             },
         );
         store.limiter(|d| &mut d.limiter);
@@ -569,11 +587,12 @@ impl PluginHost {
         Ok(())
     }
 
-    /// Disables `id`, stops its timers (A21), and invokes `_algomln_on_disable` if exported.
+    /// Disables `id`, stops its timers (A21), cancels its open orders (P7), and invokes `_algomln_on_disable` if exported.
     pub fn disable_plugin(&self, id: &str) -> Result<(), Diagnostic> {
         if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
             slot.timers.set_active(false);
         }
+        self.execution.trigger_kill_switch(Some(id));
         let _ = self.call_if_exported(id, "_algomln_on_disable", CallKind::Lifecycle);
         if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
             let mut st = slot.state.lock().unwrap();
@@ -702,6 +721,7 @@ impl PluginHost {
         for _ in 0..10_000 {
             self.engine.increment_epoch();
         }
+        self.execution.trigger_kill_switch(Some(id));
         self.market_data.unsubscribe_all(id);
         self.shutdown_slot(&slot, false);
     }
@@ -1848,6 +1868,80 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                             ABI_OK
                         } else {
                             ABI_ERR_NOT_FOUND
+                        }
+                    },
+                )?;
+            }
+            Capability::Execute => {
+                linker.func_wrap(
+                    "algomln",
+                    "order_submit",
+                    |mut caller: Caller<'_, StoreData>, ptr: i32, len: i32| -> i64 {
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return i64::from(ABI_ERR_INVALID_ARG);
+                        };
+                        let Ok(bytes) = read_guest_bytes(mem.data(&caller), ptr, len) else {
+                            return i64::from(ABI_ERR_INVALID_ARG);
+                        };
+                        let Ok(raw) = serde_json::from_slice::<RawOrderIntent>(bytes) else {
+                            return i64::from(ABI_ERR_INVALID_ARG);
+                        };
+                        let d = caller.data();
+                        let Some(cap) = d.execute_cap.as_ref() else {
+                            return i64::from(ABI_ERR_PERMISSION_DENIED);
+                        };
+                        match d.execution.order_submit(
+                            &d.plugin_id,
+                            cap,
+                            d.backtest_support,
+                            &raw,
+                            d.clock.mode(),
+                        ) {
+                            Ok(id) => i64::try_from(id).unwrap_or(1),
+                            Err(e) => i64::from(e.abi_err),
+                        }
+                    },
+                )?;
+                linker.func_wrap(
+                    "algomln",
+                    "order_cancel",
+                    |caller: Caller<'_, StoreData>, intent_id: i64| -> i32 {
+                        let Ok(id) = u64::try_from(intent_id) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let d = caller.data();
+                        match d.execution.order_cancel(&d.plugin_id, id, None) {
+                            Ok(()) => ABI_OK,
+                            Err(e) => e.abi_err,
+                        }
+                    },
+                )?;
+                linker.func_wrap(
+                    "algomln",
+                    "order_modify",
+                    |mut caller: Caller<'_, StoreData>,
+                     intent_id: i64,
+                     ptr: i32,
+                     len: i32|
+                     -> i32 {
+                        let Ok(id) = u64::try_from(intent_id) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
+                        else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let Ok(bytes) = read_guest_bytes(mem.data(&caller), ptr, len) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let Ok(raw) = serde_json::from_slice::<RawOrderModify>(bytes) else {
+                            return ABI_ERR_INVALID_ARG;
+                        };
+                        let d = caller.data();
+                        match d.execution.order_modify(&d.plugin_id, id, &raw) {
+                            Ok(()) => ABI_OK,
+                            Err(e) => e.abi_err,
                         }
                     },
                 )?;

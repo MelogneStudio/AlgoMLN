@@ -35,7 +35,7 @@ pub fn required_capability_for_import(name: &str) -> Option<Capability> {
         "http_request" | "http_cancel" => Some(Capability::ApiAccess),
         "key_put" | "key_delete" | "key_exists" | "key_list" | "key_hmac" | "key_handle"
         | "key_use" => Some(Capability::KeyStore),
-        "order_submit" | "order_cancel" => Some(Capability::Execute),
+        "order_submit" | "order_cancel" | "order_modify" => Some(Capability::Execute),
         "timer_set" | "timer_cancel" => Some(Capability::Timers),
         _ => None,
     }
