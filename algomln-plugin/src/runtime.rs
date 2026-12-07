@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -155,6 +155,8 @@ pub struct PluginHost {
     portfolio: PortfolioService,
     state_dir: Option<PathBuf>,
     plugins: Mutex<HashMap<String, Arc<PluginSlot>>>,
+    strategy_deps: Mutex<HashMap<String, Vec<String>>>,
+    halted_strategies: Mutex<HashSet<String>>,
 }
 
 impl PluginHost {
@@ -190,6 +192,8 @@ impl PluginHost {
             portfolio: PortfolioService::new(),
             state_dir,
             plugins: Mutex::new(HashMap::new()),
+            strategy_deps: Mutex::new(HashMap::new()),
+            halted_strategies: Mutex::new(HashSet::new()),
         })
     }
 
@@ -734,6 +738,73 @@ impl PluginHost {
             return Ok(());
         }
         self.call_if_exported(id, "_algomln_on_position", CallKind::Event)
+    }
+
+    /// Records the set of plugin IDs that an active strategy depends on (X14).
+    pub fn register_strategy_deps(&self, strategy_id: &str, plugin_ids: &[String]) {
+        self.strategy_deps
+            .lock()
+            .unwrap()
+            .insert(strategy_id.to_string(), plugin_ids.to_vec());
+        self.halted_strategies.lock().unwrap().remove(strategy_id);
+    }
+
+    /// Removes a stopped strategy's plugin dependencies.
+    pub fn unregister_strategy(&self, strategy_id: &str) {
+        self.strategy_deps.lock().unwrap().remove(strategy_id);
+    }
+
+    /// Returns whether `strategy_id` was halted by a forced plugin unload.
+    pub fn is_strategy_halted(&self, strategy_id: &str) -> bool {
+        self.halted_strategies.lock().unwrap().contains(strategy_id)
+    }
+
+    /// Returns the IDs of active strategies that currently depend on `plugin_id`.
+    pub fn dependent_strategies(&self, plugin_id: &str) -> Vec<String> {
+        self.strategy_deps
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(strat, deps)| {
+                if deps.iter().any(|d| d == plugin_id) {
+                    Some(strat.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Unloads `id` only if no running strategy depends on it; otherwise returns `PL0507` (X14).
+    pub fn try_unload_plugin(&self, id: &str) -> Result<(), Diagnostic> {
+        let deps = self.dependent_strategies(id);
+        if !deps.is_empty() {
+            return Err(Diagnostic::error(
+                "PL0507",
+                format!(
+                    "cannot unload plugin '{id}': depended on by running strategies [{}]",
+                    deps.join(", ")
+                ),
+            ));
+        }
+        self.unload_plugin(id);
+        Ok(())
+    }
+
+    /// Halts all strategies depending on `id`, clears their dependencies, unloads `id`,
+    /// and returns the halted strategy IDs (X14).
+    pub fn force_unload_plugin(&self, id: &str) -> Vec<String> {
+        let deps = self.dependent_strategies(id);
+        if !deps.is_empty() {
+            let mut halted = self.halted_strategies.lock().unwrap();
+            let mut map = self.strategy_deps.lock().unwrap();
+            for strat in &deps {
+                halted.insert(strat.clone());
+                map.remove(strat);
+            }
+        }
+        self.unload_plugin(id);
+        deps
     }
 
     /// Disables and unloads `id`, calling `_algomln_on_unload` if exported.

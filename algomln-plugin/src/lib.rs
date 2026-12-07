@@ -4,6 +4,7 @@
 //! Phase P1: Manifest schema, capability registry, validation, and streamed SHA-256 loader.
 
 pub mod abi;
+pub mod dsl_bridge;
 pub mod dsl_runtime;
 pub mod error;
 pub mod loader;
@@ -22,6 +23,10 @@ pub use abi::{
     AuditEntry, AuditLog, HostClock, RunMode, ABI_ERR_INTERNAL, ABI_ERR_INVALID_ARG,
     ABI_ERR_NOT_FOUND, ABI_ERR_PERMISSION_DENIED, ABI_ERR_QUEUE_FULL, ABI_ERR_RATE_LIMITED,
     ABI_ERR_TOO_LARGE, ABI_ERR_UNSUPPORTED_MODE, ABI_OK,
+};
+pub use dsl_bridge::{
+    check_no_chained_comparators, compute_plugin_run_fingerprint, register_manifest_dsl,
+    visual_descriptor, VisualDescriptor,
 };
 pub use dsl_runtime::{
     plugin_check, CallSiteState, CompareOutcome, DslArg, DslValue, PurePluginInstance,
