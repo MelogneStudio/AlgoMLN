@@ -85,6 +85,23 @@ fn r03_undeclared_host_import_gives_pl0202_at_load() {
         .load_plugin(&base_manifest("undeclared-log"), &wasm)
         .unwrap_err();
     assert_eq!(errs[0].code, "PL0202");
+
+    for (id, fn_name) in [
+        ("undeclared-unsub", "market_unsubscribe"),
+        ("undeclared-port", "portfolio_snapshot"),
+    ] {
+        let mod_wat = format!(
+            r#"(module
+                (import "algomln" "{fn_name}" (func (param i32) (result i32)))
+                (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+                (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 0))
+                (func (export "_algomln_free") (param i32 i32))
+            )"#
+        );
+        let bytes = wat::parse_str(&mod_wat).unwrap();
+        let err = host.load_plugin(&base_manifest(id), &bytes).unwrap_err();
+        assert_eq!(err[0].code, "PL0202");
+    }
 }
 
 #[test]
@@ -182,6 +199,22 @@ fn r06_invalid_bytes_and_forbidden_features_give_pl0201() {
         .load_plugin(&base_manifest("threads"), &threads)
         .unwrap_err();
     assert_eq!(e4[0].code, "PL0201");
+
+    // Relaxed SIMD
+    let relaxed_simd = wat::parse_str(
+        r#"(module
+            (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+            (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 0))
+            (func (export "_algomln_free") (param i32 i32))
+            (func (param v128) (result v128)
+              (i32x4.relaxed_trunc_f32x4_s (local.get 0)))
+        )"#,
+    )
+    .unwrap();
+    let e5 = host
+        .load_plugin(&base_manifest("relaxed-simd"), &relaxed_simd)
+        .unwrap_err();
+    assert_eq!(e5[0].code, "PL0201");
 }
 
 #[test]
