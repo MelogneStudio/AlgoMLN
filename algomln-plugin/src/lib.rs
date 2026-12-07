@@ -11,6 +11,7 @@ pub mod runtime;
 pub mod sandbox;
 pub mod scanner;
 pub mod services;
+pub mod state_store;
 
 pub use abi::{
     AuditEntry, AuditLog, HostClock, RunMode, ABI_ERR_INTERNAL, ABI_ERR_INVALID_ARG,
@@ -37,4 +38,8 @@ pub use scanner::{
 pub use services::{
     sanitize_toast_text, LogLevel, LogService, ToastLevel, ToastRecord, ToastService,
     LOG_DROP_SHORT_CIRCUIT, MAX_LOG_BYTES, MAX_TOAST_BODY_CHARS, MAX_TOAST_TITLE_CHARS,
+};
+pub use state_store::{
+    is_valid_state_key, write_sized_output, ConfigStore, StateListPage, StateStore,
+    DEFAULT_STATE_MAX_KEYS, DEFAULT_STATE_QUOTA_BYTES, MAX_LIST_LIMIT, MAX_STATE_VALUE_BYTES,
 };
