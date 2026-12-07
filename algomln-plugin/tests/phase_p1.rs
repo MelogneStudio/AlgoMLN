@@ -403,9 +403,52 @@ fn m21_hashing_8mib_module_is_streamed_and_fast() {
     let loaded = load_manifest(dir.path()).expect("8 MiB module loads");
     let elapsed = t0.elapsed();
     assert_eq!(loaded.module_sha256.len(), 64);
+    let budget_ms = if cfg!(debug_assertions) { 2000 } else { 200 };
     assert!(
-        elapsed.as_millis() < 200,
-        "8 MiB streamed hash took {:?}",
-        elapsed
+        elapsed.as_millis() < budget_ms,
+        "8 MiB streamed hash took {:?} (budget {} ms)",
+        elapsed,
+        budget_ms
     );
+}
+
+#[test]
+fn p1_regression_min_host_hosts_and_dsl_aliases() {
+    let dir = TempDir::new().unwrap();
+    write_plugin(dir.path(), b"\0asm", &minimal_toml("min_host = '0.5'\n"));
+    assert_code(load_manifest(dir.path()), "PL0103");
+
+    for bad_host in [
+        "user@example.com",
+        "example.com?q=1",
+        ".example.com",
+        "a..b.com",
+    ] {
+        write_plugin(
+            dir.path(),
+            b"\0asm",
+            &minimal_toml(&format!(
+                "[capabilities.api_access]\nhosts = ['{bad_host}']\nmax_rps = 2\n"
+            )),
+        );
+        assert_code(load_manifest(dir.path()), "PL0114");
+    }
+
+    for bad_dsl in ["", "my-plugin.a.b"] {
+        write_plugin(
+            dir.path(),
+            b"\0asm",
+            &minimal_toml(&format!(
+                "[capabilities.dsl_extend]\nnames = ['{bad_dsl}']\n"
+            )),
+        );
+        assert_code(load_manifest(dir.path()), "PL0116");
+    }
+
+    write_plugin(
+        dir.path(),
+        b"\0asm",
+        &minimal_toml("[capabilities.dsl_extend]\nnames = ['my-plugin.sig']\naliases = ['ema']\n"),
+    );
+    assert_code(load_manifest(dir.path()), "PL0111");
 }
