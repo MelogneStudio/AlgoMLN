@@ -1,0 +1,1257 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use sha2::{Digest, Sha256};
+
+use crate::abi::{
+    AuditLog, HostClock, RunMode, ABI_ERR_INVALID_ARG, ABI_ERR_NOT_FOUND,
+    ABI_ERR_PERMISSION_DENIED, ABI_ERR_RATE_LIMITED, ABI_ERR_TOO_LARGE, ABI_ERR_UNSUPPORTED_MODE,
+};
+use crate::manifest::{BacktestSupport, ExecuteCap, FaultAction, Manifest};
+
+const MS_PER_24H: i64 = 24 * 60 * 60 * 1000;
+const REDUCE_ONLY_BURST_MULTIPLIER: u32 = 4;
+const DEFAULT_GLOBAL_BROKER_RPM: u32 = 120;
+const DEFAULT_TICK_SIZE_PAISE: i64 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderSide {
+    Buy,
+    Sell,
+}
+
+impl OrderSide {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_uppercase().as_str() {
+            "BUY" => Some(Self::Buy),
+            "SELL" => Some(Self::Sell),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderType {
+    Market,
+    Limit,
+    StopLoss,
+    StopLossLimit,
+}
+
+impl OrderType {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_uppercase().as_str() {
+            "MARKET" => Some(Self::Market),
+            "LIMIT" => Some(Self::Limit),
+            "SL" | "STOP_LOSS" => Some(Self::StopLoss),
+            "SL_LIMIT" | "STOP_LOSS_LIMIT" => Some(Self::StopLossLimit),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProductType {
+    Mis,
+    Nrml,
+    Cnc,
+}
+
+impl ProductType {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_uppercase().as_str() {
+            "MIS" => Some(Self::Mis),
+            "NRML" => Some(Self::Nrml),
+            "CNC" => Some(Self::Cnc),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderOrigin {
+    Engine,
+    Plugin(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderStatus {
+    Pending,
+    Open,
+    Filled,
+    Cancelled,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderIntent {
+    pub intent_id: u64,
+    pub correlation_id: String,
+    pub origin: OrderOrigin,
+    pub strategy_id: Option<String>,
+    pub symbol: String,
+    pub side: OrderSide,
+    pub quantity: i64,
+    pub order_type: OrderType,
+    pub price_paise: Option<i64>,
+    pub trigger_paise: Option<i64>,
+    pub product: ProductType,
+    pub client_id: Option<String>,
+    pub reduce_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderModify {
+    pub quantity: Option<i64>,
+    pub price_paise: Option<i64>,
+    pub trigger_paise: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderUpdateEvent {
+    pub seq: u64,
+    pub intent_id: u64,
+    pub correlation_id: String,
+    pub symbol: String,
+    pub side: OrderSide,
+    pub status: OrderStatus,
+    pub filled_qty: i64,
+    pub avg_fill_paise: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionError {
+    pub code: &'static str,
+    pub abi_err: i32,
+    pub message: String,
+}
+
+impl ExecutionError {
+    pub fn new(code: &'static str, abi_err: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            abi_err,
+            message: message.into(),
+        }
+    }
+}
+
+/// JSON-level order intent decoded safely from guest memory (rejects string numbers,
+/// fractional paise, unknown enums, etc. with PL0601, E06).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RawOrderIntent {
+    pub symbol: String,
+    pub side: String,
+    pub quantity: serde_json::Value,
+    pub order_type: String,
+    #[serde(default)]
+    pub price_paise: Option<serde_json::Value>,
+    #[serde(default)]
+    pub trigger_paise: Option<serde_json::Value>,
+    pub product: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub reduce_only: bool,
+    #[serde(default)]
+    pub strategy_id: Option<String>,
+}
+
+/// JSON-level modify request decoded from guest memory.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RawOrderModify {
+    #[serde(default)]
+    pub quantity: Option<serde_json::Value>,
+    #[serde(default)]
+    pub price_paise: Option<serde_json::Value>,
+    #[serde(default)]
+    pub trigger_paise: Option<serde_json::Value>,
+    #[serde(default)]
+    pub strategy_id: Option<String>,
+}
+
+/// Sliding 1-minute window rate limiter.
+#[derive(Debug, Default)]
+struct MinuteBucket {
+    timestamps_ms: VecDeque<i64>,
+}
+
+impl MinuteBucket {
+    fn try_take(&mut self, now_ms: i64, limit_per_min: u32) -> bool {
+        let cutoff = now_ms.saturating_sub(60_000);
+        while let Some(&front) = self.timestamps_ms.front() {
+            if front <= cutoff {
+                self.timestamps_ms.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.timestamps_ms.len() >= limit_per_min as usize {
+            return false;
+        }
+        self.timestamps_ms.push_back(now_ms);
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+struct IdempotencyRecord {
+    intent_id: u64,
+    created_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PaperFirstEntry {
+    fingerprint: String,
+    sessions_completed: u32,
+    user_override: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedOrder {
+    owner: OrderOrigin,
+    symbol: String,
+    side: OrderSide,
+    quantity: i64,
+    price_paise: Option<i64>,
+    status: OrderStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct FillAttribution {
+    pub correlation_id: String,
+    pub symbol: String,
+    pub side: OrderSide,
+    pub qty: i64,
+    pub fill_price_paise: i64,
+    pub realized_pnl_paise: i64,
+}
+
+#[derive(Debug, Default)]
+struct TraderState {
+    positions: HashMap<String, i64>,
+    avg_entry_paise: HashMap<String, i64>,
+    last_prices_paise: HashMap<String, i64>,
+    tick_sizes_paise: HashMap<String, i64>,
+    orders: HashMap<u64, TrackedOrder>,
+    updates_by_plugin: HashMap<String, Vec<OrderUpdateEvent>>,
+    fills: Vec<FillAttribution>,
+    daily_pnl_paise: i64,
+    daily_loss_limit_paise: Option<i64>,
+    kill_switch_active: bool,
+    global_bucket: MinuteBucket,
+    global_rpm: u32,
+    rr_cursor: usize,
+}
+
+/// Shared trader / simulated broker state enforcing position limits, daily loss limit,
+/// kill switch, global fairness bucket, and ordered `on_order_update` events.
+#[derive(Clone)]
+pub struct TraderStateHandle {
+    inner: Arc<Mutex<TraderState>>,
+    next_seq: Arc<AtomicU64>,
+}
+
+impl Default for TraderStateHandle {
+    fn default() -> Self {
+        Self::new(DEFAULT_GLOBAL_BROKER_RPM)
+    }
+}
+
+impl TraderStateHandle {
+    pub fn new(global_rpm: u32) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(TraderState {
+                global_rpm: global_rpm.max(1),
+                ..TraderState::default()
+            })),
+            next_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn set_last_price(&self, symbol: &str, price_paise: i64) {
+        self.inner
+            .lock()
+            .unwrap()
+            .last_prices_paise
+            .insert(symbol.to_string(), price_paise);
+    }
+
+    pub fn set_tick_size(&self, symbol: &str, tick_paise: i64) {
+        self.inner
+            .lock()
+            .unwrap()
+            .tick_sizes_paise
+            .insert(symbol.to_string(), tick_paise.max(1));
+    }
+
+    pub fn set_position(&self, symbol: &str, qty: i64, avg_paise: i64) {
+        let mut st = self.inner.lock().unwrap();
+        st.positions.insert(symbol.to_string(), qty);
+        st.avg_entry_paise.insert(symbol.to_string(), avg_paise);
+    }
+
+    pub fn set_daily_loss_limit(&self, limit_paise: i64) {
+        self.inner.lock().unwrap().daily_loss_limit_paise = Some(limit_paise.abs());
+    }
+
+    pub fn add_realized_pnl(&self, delta_paise: i64) {
+        self.inner.lock().unwrap().daily_pnl_paise += delta_paise;
+    }
+
+    pub fn set_kill_switch(&self, active: bool) {
+        self.inner.lock().unwrap().kill_switch_active = active;
+    }
+
+    pub fn is_kill_switch_active(&self) -> bool {
+        self.inner.lock().unwrap().kill_switch_active
+    }
+
+    pub fn position(&self, symbol: &str) -> i64 {
+        self.inner
+            .lock()
+            .unwrap()
+            .positions
+            .get(symbol)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn last_price(&self, symbol: &str) -> Option<i64> {
+        self.inner
+            .lock()
+            .unwrap()
+            .last_prices_paise
+            .get(symbol)
+            .copied()
+    }
+
+    pub fn tick_size(&self, symbol: &str) -> i64 {
+        self.inner
+            .lock()
+            .unwrap()
+            .tick_sizes_paise
+            .get(symbol)
+            .copied()
+            .unwrap_or(DEFAULT_TICK_SIZE_PAISE)
+    }
+
+    pub fn total_broker_orders(&self) -> usize {
+        self.inner.lock().unwrap().orders.len()
+    }
+
+    pub fn get_order_owner(&self, intent_id: u64) -> Option<OrderOrigin> {
+        self.inner
+            .lock()
+            .unwrap()
+            .orders
+            .get(&intent_id)
+            .map(|o| o.owner.clone())
+    }
+
+    pub fn open_order_count_for_plugin(&self, plugin_id: &str) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .orders
+            .values()
+            .filter(|o| {
+                matches!(&o.owner, OrderOrigin::Plugin(id) if id == plugin_id)
+                    && matches!(o.status, OrderStatus::Pending | OrderStatus::Open)
+            })
+            .count()
+    }
+
+    /// Submits an [`OrderIntent`] to the trader, enforcing global kill switch, daily loss limit,
+    /// `reduce_only` semantics, and the global rate bucket.
+    pub fn submit(&self, intent: &OrderIntent, now_ms: i64) -> Result<(), ExecutionError> {
+        let mut st = self.inner.lock().unwrap();
+        if st.kill_switch_active && !intent.reduce_only {
+            return Err(ExecutionError::new(
+                "PL0611",
+                ABI_ERR_PERMISSION_DENIED,
+                "global kill switch active; only reduce_only exits allowed",
+            ));
+        }
+        if let Some(limit) = st.daily_loss_limit_paise {
+            if st.daily_pnl_paise <= -limit && !intent.reduce_only {
+                return Err(ExecutionError::new(
+                    "PL0608",
+                    ABI_ERR_PERMISSION_DENIED,
+                    "daily loss limit reached; entries blocked",
+                ));
+            }
+        }
+
+        if intent.reduce_only {
+            let cur_pos = st.positions.get(&intent.symbol).copied().unwrap_or(0);
+            let valid_reduce = match intent.side {
+                OrderSide::Buy => cur_pos < 0 && intent.quantity <= cur_pos.abs(),
+                OrderSide::Sell => cur_pos > 0 && intent.quantity <= cur_pos,
+            };
+            if !valid_reduce {
+                return Err(ExecutionError::new(
+                    "PL0608",
+                    ABI_ERR_PERMISSION_DENIED,
+                    "reduce_only order would increase or open a position",
+                ));
+            }
+        }
+
+        let global_rpm = st.global_rpm;
+        if !st.global_bucket.try_take(now_ms, global_rpm) {
+            return Err(ExecutionError::new(
+                "PL0604",
+                ABI_ERR_RATE_LIMITED,
+                "global broker rate limit reached",
+            ));
+        }
+
+        let initial_status = if intent.order_type == OrderType::Market {
+            OrderStatus::Filled
+        } else {
+            OrderStatus::Open
+        };
+
+        st.orders.insert(
+            intent.intent_id,
+            TrackedOrder {
+                owner: intent.origin.clone(),
+                symbol: intent.symbol.clone(),
+                side: intent.side,
+                quantity: intent.quantity,
+                price_paise: intent.price_paise,
+                status: initial_status,
+            },
+        );
+
+        let fill_price = intent
+            .price_paise
+            .or_else(|| st.last_prices_paise.get(&intent.symbol).copied())
+            .unwrap_or(0);
+
+        if initial_status == OrderStatus::Filled {
+            Self::apply_fill_locked(
+                &mut st,
+                &intent.correlation_id,
+                &intent.symbol,
+                intent.side,
+                intent.quantity,
+                fill_price,
+            );
+        }
+
+        if let OrderOrigin::Plugin(ref pid) = intent.origin {
+            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+            st.updates_by_plugin
+                .entry(pid.clone())
+                .or_default()
+                .push(OrderUpdateEvent {
+                    seq,
+                    intent_id: intent.intent_id,
+                    correlation_id: intent.correlation_id.clone(),
+                    symbol: intent.symbol.clone(),
+                    side: intent.side,
+                    status: initial_status,
+                    filled_qty: if initial_status == OrderStatus::Filled {
+                        intent.quantity
+                    } else {
+                        0
+                    },
+                    avg_fill_paise: if initial_status == OrderStatus::Filled {
+                        fill_price
+                    } else {
+                        0
+                    },
+                });
+        }
+        Ok(())
+    }
+
+    /// Simulates a fill on an existing open limit order (E16, E17).
+    pub fn simulate_fill(
+        &self,
+        intent_id: u64,
+        fill_price_paise: i64,
+    ) -> Result<(), ExecutionError> {
+        let mut st = self.inner.lock().unwrap();
+        let Some(order) = st.orders.get_mut(&intent_id) else {
+            return Err(ExecutionError::new(
+                "PL0609",
+                ABI_ERR_NOT_FOUND,
+                "unknown order",
+            ));
+        };
+        order.status = OrderStatus::Filled;
+        let owner = order.owner.clone();
+        let symbol = order.symbol.clone();
+        let side = order.side;
+        let qty = order.quantity;
+        let corr = match &owner {
+            OrderOrigin::Plugin(pid) => format!("plg_{pid}_{intent_id}"),
+            OrderOrigin::Engine => format!("eng_{intent_id}"),
+        };
+        Self::apply_fill_locked(&mut st, &corr, &symbol, side, qty, fill_price_paise);
+        if let OrderOrigin::Plugin(ref pid) = owner {
+            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+            st.updates_by_plugin
+                .entry(pid.clone())
+                .or_default()
+                .push(OrderUpdateEvent {
+                    seq,
+                    intent_id,
+                    correlation_id: corr,
+                    symbol,
+                    side,
+                    status: OrderStatus::Filled,
+                    filled_qty: qty,
+                    avg_fill_paise: fill_price_paise,
+                });
+        }
+        Ok(())
+    }
+
+    fn apply_fill_locked(
+        st: &mut TraderState,
+        correlation_id: &str,
+        symbol: &str,
+        side: OrderSide,
+        qty: i64,
+        fill_price_paise: i64,
+    ) {
+        let signed = match side {
+            OrderSide::Buy => qty,
+            OrderSide::Sell => -qty,
+        };
+        let prev_pos = st.positions.get(symbol).copied().unwrap_or(0);
+        let prev_avg = st
+            .avg_entry_paise
+            .get(symbol)
+            .copied()
+            .unwrap_or(fill_price_paise);
+        let next_pos = prev_pos + signed;
+
+        let realized = if prev_pos != 0 && prev_pos.signum() != signed.signum() {
+            let closed = prev_pos.abs().min(signed.abs());
+            if prev_pos > 0 {
+                (fill_price_paise - prev_avg) * closed
+            } else {
+                (prev_avg - fill_price_paise) * closed
+            }
+        } else {
+            0
+        };
+
+        if next_pos == 0 {
+            st.positions.remove(symbol);
+            st.avg_entry_paise.remove(symbol);
+        } else if prev_pos == 0 || prev_pos.signum() == signed.signum() {
+            let total_cost = prev_pos.abs() * prev_avg + qty * fill_price_paise;
+            st.positions.insert(symbol.to_string(), next_pos);
+            st.avg_entry_paise
+                .insert(symbol.to_string(), total_cost / next_pos.abs());
+        } else {
+            st.positions.insert(symbol.to_string(), next_pos);
+            if next_pos.signum() != prev_pos.signum() {
+                st.avg_entry_paise
+                    .insert(symbol.to_string(), fill_price_paise);
+            }
+        }
+
+        st.daily_pnl_paise += realized;
+        st.fills.push(FillAttribution {
+            correlation_id: correlation_id.to_string(),
+            symbol: symbol.to_string(),
+            side,
+            qty,
+            fill_price_paise,
+            realized_pnl_paise: realized,
+        });
+    }
+
+    pub fn cancel(&self, intent_id: u64) -> Result<(), ExecutionError> {
+        let mut st = self.inner.lock().unwrap();
+        let Some(order) = st.orders.get_mut(&intent_id) else {
+            return Err(ExecutionError::new(
+                "PL0609",
+                ABI_ERR_NOT_FOUND,
+                "unknown order",
+            ));
+        };
+        order.status = OrderStatus::Cancelled;
+        let owner = order.owner.clone();
+        let symbol = order.symbol.clone();
+        let side = order.side;
+        if let OrderOrigin::Plugin(ref pid) = owner {
+            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+            st.updates_by_plugin
+                .entry(pid.clone())
+                .or_default()
+                .push(OrderUpdateEvent {
+                    seq,
+                    intent_id,
+                    correlation_id: format!("plg_{pid}_{intent_id}"),
+                    symbol,
+                    side,
+                    status: OrderStatus::Cancelled,
+                    filled_qty: 0,
+                    avg_fill_paise: 0,
+                });
+        }
+        Ok(())
+    }
+
+    pub fn modify(&self, intent_id: u64, changes: &OrderModify) -> Result<(), ExecutionError> {
+        let mut st = self.inner.lock().unwrap();
+        let Some(order) = st.orders.get_mut(&intent_id) else {
+            return Err(ExecutionError::new(
+                "PL0609",
+                ABI_ERR_NOT_FOUND,
+                "unknown order",
+            ));
+        };
+        if let Some(q) = changes.quantity {
+            order.quantity = q;
+        }
+        if let Some(p) = changes.price_paise {
+            order.price_paise = Some(p);
+        }
+        Ok(())
+    }
+
+    /// Cancels all open/pending orders owned by `plugin_id` (kill switch / fault).
+    pub fn cancel_all_for_plugin(&self, plugin_id: &str) -> usize {
+        let mut st = self.inner.lock().unwrap();
+        let ids: Vec<u64> = st
+            .orders
+            .iter()
+            .filter_map(|(&id, o)| {
+                if matches!(&o.owner, OrderOrigin::Plugin(p) if p == plugin_id)
+                    && matches!(o.status, OrderStatus::Pending | OrderStatus::Open)
+                {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let count = ids.len();
+        for id in ids {
+            if let Some(o) = st.orders.get_mut(&id) {
+                o.status = OrderStatus::Cancelled;
+            }
+        }
+        count
+    }
+
+    /// Flattens all open positions immediately (used by trader daily-loss flatten & `on_fault = Flatten`).
+    pub fn flatten_all(&self) -> Vec<String> {
+        let mut st = self.inner.lock().unwrap();
+        let syms: Vec<String> = st.positions.keys().cloned().collect();
+        for sym in &syms {
+            st.positions.insert(sym.clone(), 0);
+        }
+        syms
+    }
+
+    pub fn drain_updates_for_plugin(&self, plugin_id: &str) -> Vec<OrderUpdateEvent> {
+        self.inner
+            .lock()
+            .unwrap()
+            .updates_by_plugin
+            .remove(plugin_id)
+            .unwrap_or_default()
+    }
+
+    /// Attributes realized P&L in paise for fills matching `plg_<plugin_id>_` (E17).
+    pub fn attributed_pnl_paise(&self, plugin_id: &str) -> i64 {
+        let prefix = format!("plg_{plugin_id}_");
+        self.inner
+            .lock()
+            .unwrap()
+            .fills
+            .iter()
+            .filter(|f| f.correlation_id.starts_with(&prefix))
+            .map(|f| f.realized_pnl_paise)
+            .sum()
+    }
+
+    /// Fair round-robin batch scheduler across engine + plugins sharing the global bucket (E21).
+    pub fn run_fair_round_robin(&self, queues: &mut [VecDeque<OrderIntent>], now_ms: i64) -> usize {
+        if queues.is_empty() {
+            return 0;
+        }
+        let mut accepted = 0usize;
+        let mut stalled = 0usize;
+        let n = queues.len();
+        loop {
+            let idx = {
+                let mut st = self.inner.lock().unwrap();
+                let cur = st.rr_cursor % n;
+                st.rr_cursor = (cur + 1) % n;
+                cur
+            };
+            if let Some(intent) = queues[idx].pop_front() {
+                if self.submit(&intent, now_ms).is_ok() {
+                    accepted += 1;
+                    stalled = 0;
+                } else {
+                    queues[idx].push_front(intent);
+                    break;
+                }
+            } else {
+                stalled += 1;
+                if stalled >= n {
+                    break;
+                }
+            }
+        }
+        accepted
+    }
+}
+
+#[derive(Default)]
+struct PluginExecState {
+    entry_bucket: MinuteBucket,
+    reduce_bucket: MinuteBucket,
+    idempotency: HashMap<String, IdempotencyRecord>,
+    daily_loss_limit_paise: Option<i64>,
+    disabled: bool,
+    flattened: bool,
+}
+
+/// Host execution coordinator validating plugin intents, enforcing per-plugin caps,
+/// paper-first sessions, idempotency, plugin daily loss limits, and audit logging.
+#[derive(Clone)]
+pub struct ExecutionService {
+    trader: TraderStateHandle,
+    audit: AuditLog,
+    clock: HostClock,
+    next_intent_id: Arc<AtomicU64>,
+    plugins: Arc<Mutex<HashMap<String, PluginExecState>>>,
+    paper_first: Arc<Mutex<HashMap<String, PaperFirstEntry>>>,
+    kill_switch_requested: Arc<AtomicBool>,
+}
+
+impl ExecutionService {
+    pub fn new(trader: TraderStateHandle, audit: AuditLog, clock: HostClock) -> Self {
+        Self {
+            trader,
+            audit,
+            clock,
+            next_intent_id: Arc::new(AtomicU64::new(1)),
+            plugins: Arc::new(Mutex::new(HashMap::new())),
+            paper_first: Arc::new(Mutex::new(HashMap::new())),
+            kill_switch_requested: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn trader(&self) -> &TraderStateHandle {
+        &self.trader
+    }
+
+    pub fn trigger_kill_switch(&self, plugin_id: Option<&str>) {
+        if let Some(pid) = plugin_id {
+            if let Some(p) = self.plugins.lock().unwrap().get_mut(pid) {
+                p.disabled = true;
+            }
+            self.trader.cancel_all_for_plugin(pid);
+        } else {
+            self.kill_switch_requested.store(true, Ordering::SeqCst);
+            self.trader.set_kill_switch(true);
+        }
+    }
+
+    pub fn set_plugin_daily_loss_limit(&self, plugin_id: &str, limit_paise: i64) {
+        self.plugins
+            .lock()
+            .unwrap()
+            .entry(plugin_id.to_string())
+            .or_default()
+            .daily_loss_limit_paise = Some(limit_paise.abs());
+    }
+
+    pub fn is_plugin_disabled(&self, plugin_id: &str) -> bool {
+        self.plugins
+            .lock()
+            .unwrap()
+            .get(plugin_id)
+            .is_some_and(|p| p.disabled)
+    }
+
+    pub fn is_plugin_flattened(&self, plugin_id: &str) -> bool {
+        self.plugins
+            .lock()
+            .unwrap()
+            .get(plugin_id)
+            .is_some_and(|p| p.flattened)
+    }
+
+    /// Computes capability + execute-limit fingerprint for paper-first tracking (E13).
+    pub fn paper_first_fingerprint(manifest: &Manifest) -> String {
+        let mut hasher = Sha256::new();
+        let cap_debug = format!("{:?}", manifest.capabilities);
+        hasher.update(manifest.plugin.id.as_bytes());
+        hasher.update(b":");
+        hasher.update(cap_debug.as_bytes());
+        let d = hasher.finalize();
+        let mut hex = String::with_capacity(d.len() * 2);
+        for b in d {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        hex
+    }
+
+    pub fn register_manifest_for_paper_first(&self, manifest: &Manifest) {
+        let fp = Self::paper_first_fingerprint(manifest);
+        let mut map = self.paper_first.lock().unwrap();
+        match map.get_mut(&manifest.plugin.id) {
+            Some(entry) if entry.fingerprint == fp => {}
+            _ => {
+                map.insert(
+                    manifest.plugin.id.clone(),
+                    PaperFirstEntry {
+                        fingerprint: fp,
+                        sessions_completed: 0,
+                        user_override: false,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn record_paper_session(&self, plugin_id: &str) {
+        if let Some(entry) = self.paper_first.lock().unwrap().get_mut(plugin_id) {
+            entry.sessions_completed = entry.sessions_completed.saturating_add(1);
+        }
+    }
+
+    pub fn override_paper_first(&self, plugin_id: &str) {
+        if let Some(entry) = self.paper_first.lock().unwrap().get_mut(plugin_id) {
+            entry.user_override = true;
+        }
+    }
+
+    pub fn export_idempotency_snapshot(&self) -> Vec<(String, String, u64, i64)> {
+        let mut out = Vec::new();
+        for (pid, st) in self.plugins.lock().unwrap().iter() {
+            for (cid, rec) in &st.idempotency {
+                out.push((pid.clone(), cid.clone(), rec.intent_id, rec.created_ms));
+            }
+        }
+        out
+    }
+
+    pub fn import_idempotency_snapshot(&self, snap: &[(String, String, u64, i64)]) {
+        let mut map = self.plugins.lock().unwrap();
+        let mut max_id = 0u64;
+        for (pid, cid, intent_id, created_ms) in snap {
+            max_id = max_id.max(*intent_id);
+            map.entry(pid.clone()).or_default().idempotency.insert(
+                cid.clone(),
+                IdempotencyRecord {
+                    intent_id: *intent_id,
+                    created_ms: *created_ms,
+                },
+            );
+        }
+        if max_id >= self.next_intent_id.load(Ordering::SeqCst) {
+            self.next_intent_id.store(max_id + 1, Ordering::SeqCst);
+        }
+    }
+
+    /// Validates and submits a plugin order intent through all P7 checks.
+    pub fn order_submit(
+        &self,
+        plugin_id: &str,
+        cap: &ExecuteCap,
+        backtest_support: BacktestSupport,
+        raw: &RawOrderIntent,
+        mode: RunMode,
+    ) -> Result<u64, ExecutionError> {
+        let res = self.order_submit_inner(plugin_id, cap, backtest_support, raw, mode);
+        let outcome = match &res {
+            Ok(id) => format!("accepted intent_id={id}"),
+            Err(e) => format!("rejected {} ({})", e.code, e.message),
+        };
+        let strat = raw.strategy_id.as_deref().unwrap_or("-");
+        self.audit.record(
+            plugin_id,
+            "order_submit",
+            res.as_ref().map(|_| 0).unwrap_or_else(|e| e.abi_err),
+            format!(
+                "strategy={} {} {} {} outcome={}",
+                strat, raw.side, raw.symbol, raw.order_type, outcome
+            ),
+        );
+        res
+    }
+
+    fn order_submit_inner(
+        &self,
+        plugin_id: &str,
+        cap: &ExecuteCap,
+        backtest_support: BacktestSupport,
+        raw: &RawOrderIntent,
+        mode: RunMode,
+    ) -> Result<u64, ExecutionError> {
+        if mode == RunMode::Backtest && backtest_support == BacktestSupport::None {
+            return Err(ExecutionError::new(
+                "PL0607",
+                ABI_ERR_UNSUPPORTED_MODE,
+                "execute is unavailable in backtest when backtest.support = none",
+            ));
+        }
+
+        if mode == RunMode::Live {
+            let map = self.paper_first.lock().unwrap();
+            if let Some(pf) = map.get(plugin_id) {
+                if !pf.user_override && pf.sessions_completed < 3 {
+                    return Err(ExecutionError::new(
+                        "PL0607",
+                        ABI_ERR_PERMISSION_DENIED,
+                        format!(
+                            "paper-first gate: {}/3 paper sessions completed",
+                            pf.sessions_completed
+                        ),
+                    ));
+                }
+            }
+        }
+
+        if self.kill_switch_requested.load(Ordering::SeqCst) && !raw.reduce_only {
+            return Err(ExecutionError::new(
+                "PL0611",
+                ABI_ERR_PERMISSION_DENIED,
+                "kill switch active",
+            ));
+        }
+
+        // Parse & validate intent fields (PL0601).
+        let side = OrderSide::parse(&raw.side).ok_or_else(|| {
+            ExecutionError::new("PL0601", ABI_ERR_INVALID_ARG, "invalid order side")
+        })?;
+        let order_type = OrderType::parse(&raw.order_type).ok_or_else(|| {
+            ExecutionError::new("PL0601", ABI_ERR_INVALID_ARG, "invalid order_type")
+        })?;
+        let product = ProductType::parse(&raw.product)
+            .ok_or_else(|| ExecutionError::new("PL0601", ABI_ERR_INVALID_ARG, "invalid product"))?;
+        let quantity = parse_strict_i64(&raw.quantity, "quantity")?;
+        if quantity <= 0 {
+            return Err(ExecutionError::new(
+                "PL0601",
+                ABI_ERR_INVALID_ARG,
+                "quantity must be positive",
+            ));
+        }
+        let price_paise = match &raw.price_paise {
+            Some(v) => Some(parse_strict_i64(v, "price_paise")?),
+            None => None,
+        };
+        let trigger_paise = match &raw.trigger_paise {
+            Some(v) => Some(parse_strict_i64(v, "trigger_paise")?),
+            None => None,
+        };
+
+        let tick = self.trader.tick_size(&raw.symbol);
+        if let Some(p) = price_paise {
+            if p <= 0 || p % tick != 0 {
+                return Err(ExecutionError::new(
+                    "PL0601",
+                    ABI_ERR_INVALID_ARG,
+                    "price_paise must be positive and aligned to tick size",
+                ));
+            }
+        }
+        if let Some(t) = trigger_paise {
+            if t <= 0 || t % tick != 0 {
+                return Err(ExecutionError::new(
+                    "PL0601",
+                    ABI_ERR_INVALID_ARG,
+                    "trigger_paise must be positive and aligned to tick size",
+                ));
+            }
+        }
+
+        let now_ms = self.clock.now_ms();
+
+        // Check plugin daily loss limit & disabled state (E14).
+        {
+            let mut pmap = self.plugins.lock().unwrap();
+            let pst = pmap.entry(plugin_id.to_string()).or_default();
+            if pst.disabled {
+                return Err(ExecutionError::new(
+                    "PL0610",
+                    ABI_ERR_PERMISSION_DENIED,
+                    "plugin execution is disabled",
+                ));
+            }
+            if let Some(limit) = pst.daily_loss_limit_paise {
+                let pnl = self.trader.attributed_pnl_paise(plugin_id);
+                if pnl <= -limit {
+                    pst.disabled = true;
+                    self.trader.cancel_all_for_plugin(plugin_id);
+                    if cap.on_fault == FaultAction::Flatten {
+                        pst.flattened = true;
+                        self.trader.flatten_all();
+                    }
+                    self.audit.record(
+                        plugin_id,
+                        "daily_loss_breach",
+                        ABI_ERR_PERMISSION_DENIED,
+                        format!("pnl={pnl} limit=-{limit} on_fault={:?}", cap.on_fault),
+                    );
+                    return Err(ExecutionError::new(
+                        "PL0610",
+                        ABI_ERR_PERMISSION_DENIED,
+                        "plugin daily loss limit reached",
+                    ));
+                }
+            }
+
+            // Idempotency check within 24 hours (E12).
+            if let Some(ref cid) = raw.client_id {
+                if let Some(rec) = pst.idempotency.get(cid) {
+                    if now_ms.saturating_sub(rec.created_ms) < MS_PER_24H {
+                        return Ok(rec.intent_id);
+                    }
+                }
+            }
+        }
+
+        // Symbol allowlist (PL0606).
+        if !cap.symbols.is_empty() && !cap.symbols.iter().any(|s| s == &raw.symbol) {
+            return Err(ExecutionError::new(
+                "PL0606",
+                ABI_ERR_PERMISSION_DENIED,
+                format!("symbol '{}' not in execute allowlist", raw.symbol),
+            ));
+        }
+
+        // Exposure caps (skipped for reduce_only exits, E02, E03, E05).
+        if !raw.reduce_only {
+            if quantity as u64 > cap.max_order_qty {
+                return Err(ExecutionError::new(
+                    "PL0602",
+                    ABI_ERR_TOO_LARGE,
+                    "quantity exceeds max_order_qty",
+                ));
+            }
+
+            let ref_price = match price_paise {
+                Some(p) => p,
+                None => self.trader.last_price(&raw.symbol).ok_or_else(|| {
+                    ExecutionError::new(
+                        "PL0601",
+                        ABI_ERR_INVALID_ARG,
+                        "missing last price for market order notional check",
+                    )
+                })?,
+            };
+            let notional = quantity.checked_mul(ref_price).ok_or_else(|| {
+                ExecutionError::new("PL0601", ABI_ERR_INVALID_ARG, "notional overflow")
+            })?;
+            if notional > cap.max_notional_paise {
+                return Err(ExecutionError::new(
+                    "PL0603",
+                    ABI_ERR_TOO_LARGE,
+                    "notional exceeds max_notional_paise",
+                ));
+            }
+
+            if self.trader.open_order_count_for_plugin(plugin_id) >= cap.max_open_orders as usize {
+                return Err(ExecutionError::new(
+                    "PL0605",
+                    ABI_ERR_TOO_LARGE,
+                    "open order cap reached",
+                ));
+            }
+        }
+
+        // Per-plugin rate bucket (reduce_only uses separate, more generous bucket, E04).
+        {
+            let mut pmap = self.plugins.lock().unwrap();
+            let pst = pmap.entry(plugin_id.to_string()).or_default();
+            let ok = if raw.reduce_only {
+                let generous = cap
+                    .max_orders_per_min
+                    .saturating_mul(REDUCE_ONLY_BURST_MULTIPLIER);
+                pst.reduce_bucket.try_take(now_ms, generous.max(1))
+            } else {
+                pst.entry_bucket.try_take(now_ms, cap.max_orders_per_min)
+            };
+            if !ok {
+                return Err(ExecutionError::new(
+                    "PL0604",
+                    ABI_ERR_RATE_LIMITED,
+                    "plugin orders_per_min cap exceeded",
+                ));
+            }
+        }
+
+        let intent_id = self.next_intent_id.fetch_add(1, Ordering::SeqCst);
+        let intent = OrderIntent {
+            intent_id,
+            correlation_id: format!("plg_{plugin_id}_{intent_id}"),
+            origin: OrderOrigin::Plugin(plugin_id.to_string()),
+            strategy_id: raw.strategy_id.clone(),
+            symbol: raw.symbol.clone(),
+            side,
+            quantity,
+            order_type,
+            price_paise,
+            trigger_paise,
+            product,
+            client_id: raw.client_id.clone(),
+            reduce_only: raw.reduce_only,
+        };
+
+        self.trader.submit(&intent, now_ms)?;
+
+        if let Some(ref cid) = raw.client_id {
+            self.plugins
+                .lock()
+                .unwrap()
+                .entry(plugin_id.to_string())
+                .or_default()
+                .idempotency
+                .insert(
+                    cid.clone(),
+                    IdempotencyRecord {
+                        intent_id,
+                        created_ms: now_ms,
+                    },
+                );
+        }
+
+        Ok(intent_id)
+    }
+
+    pub fn order_cancel(
+        &self,
+        plugin_id: &str,
+        intent_id: u64,
+        strategy_id: Option<&str>,
+    ) -> Result<(), ExecutionError> {
+        let res = match self.trader.get_order_owner(intent_id) {
+            Some(OrderOrigin::Plugin(ref owner)) if owner == plugin_id => {
+                self.trader.cancel(intent_id)
+            }
+            _ => Err(ExecutionError::new(
+                "PL0609",
+                ABI_ERR_NOT_FOUND,
+                "order not found or owned by another actor",
+            )),
+        };
+        let outcome = match &res {
+            Ok(()) => "cancelled".to_string(),
+            Err(e) => format!("rejected {} ({})", e.code, e.message),
+        };
+        self.audit.record(
+            plugin_id,
+            "order_cancel",
+            res.as_ref().map(|_| 0).unwrap_or_else(|e| e.abi_err),
+            format!(
+                "strategy={} intent_id={} outcome={}",
+                strategy_id.unwrap_or("-"),
+                intent_id,
+                outcome
+            ),
+        );
+        res
+    }
+
+    pub fn order_modify(
+        &self,
+        plugin_id: &str,
+        intent_id: u64,
+        raw: &RawOrderModify,
+    ) -> Result<(), ExecutionError> {
+        let res = (|| {
+            match self.trader.get_order_owner(intent_id) {
+                Some(OrderOrigin::Plugin(ref owner)) if owner == plugin_id => {}
+                _ => {
+                    return Err(ExecutionError::new(
+                        "PL0609",
+                        ABI_ERR_NOT_FOUND,
+                        "order not found or owned by another actor",
+                    ))
+                }
+            }
+            let quantity = match &raw.quantity {
+                Some(v) => {
+                    let q = parse_strict_i64(v, "quantity")?;
+                    if q <= 0 {
+                        return Err(ExecutionError::new(
+                            "PL0601",
+                            ABI_ERR_INVALID_ARG,
+                            "quantity must be positive",
+                        ));
+                    }
+                    Some(q)
+                }
+                None => None,
+            };
+            let price_paise = match &raw.price_paise {
+                Some(v) => {
+                    let p = parse_strict_i64(v, "price_paise")?;
+                    if p <= 0 {
+                        return Err(ExecutionError::new(
+                            "PL0601",
+                            ABI_ERR_INVALID_ARG,
+                            "price_paise must be positive",
+                        ));
+                    }
+                    Some(p)
+                }
+                None => None,
+            };
+            let trigger_paise = match &raw.trigger_paise {
+                Some(v) => Some(parse_strict_i64(v, "trigger_paise")?),
+                None => None,
+            };
+            self.trader.modify(
+                intent_id,
+                &OrderModify {
+                    quantity,
+                    price_paise,
+                    trigger_paise,
+                },
+            )
+        })();
+        let outcome = match &res {
+            Ok(()) => "modified".to_string(),
+            Err(e) => format!("rejected {} ({})", e.code, e.message),
+        };
+        self.audit.record(
+            plugin_id,
+            "order_modify",
+            res.as_ref().map(|_| 0).unwrap_or_else(|e| e.abi_err),
+            format!(
+                "strategy={} intent_id={} outcome={}",
+                raw.strategy_id.as_deref().unwrap_or("-"),
+                intent_id,
+                outcome
+            ),
+        );
+        res
+    }
+}
+
+fn parse_strict_i64(v: &serde_json::Value, field: &str) -> Result<i64, ExecutionError> {
+    match v {
+        serde_json::Value::Number(n) => n.as_i64().ok_or_else(|| {
+            ExecutionError::new(
+                "PL0601",
+                ABI_ERR_INVALID_ARG,
+                format!("{field} must be an exact integer in i64 range"),
+            )
+        }),
+        _ => Err(ExecutionError::new(
+            "PL0601",
+            ABI_ERR_INVALID_ARG,
+            format!("{field} must be a JSON integer"),
+        )),
+    }
+}

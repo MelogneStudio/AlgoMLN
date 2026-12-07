@@ -8,6 +8,7 @@ pub mod api_access;
 pub mod dsl_bridge;
 pub mod dsl_runtime;
 pub mod error;
+pub mod execution;
 pub mod key_store;
 pub mod loader;
 pub mod manifest;
@@ -41,6 +42,11 @@ pub use dsl_runtime::{
     plugin_check, CallSiteState, CompareOutcome, DslArg, DslValue, PurePluginInstance,
 };
 pub use error::{Diagnostic, Severity};
+pub use execution::{
+    ExecutionError, ExecutionService, FillAttribution, OrderIntent, OrderModify, OrderOrigin,
+    OrderSide, OrderStatus, OrderType, OrderUpdateEvent, ProductType, RawOrderIntent,
+    RawOrderModify, TraderStateHandle,
+};
 pub use key_store::{
     hmac_sha256, is_valid_key_name, FailingKeyBackend, KeyBackend, KeyBackendError, KeyIpcCommand,
     KeyStoreError, KeyStoreService, MemoryKeyBackend, OsKeyringBackend, ALLOWED_KEY_IPC_COMMANDS,
