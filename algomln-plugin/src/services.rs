@@ -98,7 +98,7 @@ impl LogService {
                 burst_tokens: burst_f,
                 last_burst_ms: now_ms,
                 per_min_cap: per_min_f,
-                sustained_tokens: per_min_f,
+                sustained_tokens: burst_f.min(per_min_f),
                 last_sustained_ms: now_ms,
                 minute_start_ms: now_ms,
                 last_summary_ms: now_ms,
