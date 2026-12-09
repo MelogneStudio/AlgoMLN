@@ -1662,7 +1662,7 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                         let Ok(sb) = read_guest_bytes(data, sptr, slen) else {
                             return ABI_ERR_INVALID_ARG;
                         };
-                        let secret = sb.to_vec();
+                        let secret = zeroize::Zeroizing::new(sb.to_vec());
                         let d = caller.data();
                         match d.key_store.key_put(
                             &d.plugin_id,
