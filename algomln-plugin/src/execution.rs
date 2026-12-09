@@ -941,6 +941,13 @@ impl ExecutionService {
         }
 
         // Parse & validate intent fields (PL0601).
+        if raw.symbol.trim().is_empty() {
+            return Err(ExecutionError::new(
+                "PL0601",
+                ABI_ERR_INVALID_ARG,
+                "symbol must not be empty",
+            ));
+        }
         let side = OrderSide::parse(&raw.side).ok_or_else(|| {
             ExecutionError::new("PL0601", ABI_ERR_INVALID_ARG, "invalid order side")
         })?;
@@ -965,6 +972,23 @@ impl ExecutionService {
             Some(v) => Some(parse_strict_i64(v, "trigger_paise")?),
             None => None,
         };
+        if matches!(order_type, OrderType::Limit | OrderType::StopLossLimit) && price_paise.is_none()
+        {
+            return Err(ExecutionError::new(
+                "PL0601",
+                ABI_ERR_INVALID_ARG,
+                "price_paise is required for LIMIT and SL_LIMIT orders",
+            ));
+        }
+        if matches!(order_type, OrderType::StopLoss | OrderType::StopLossLimit)
+            && trigger_paise.is_none()
+        {
+            return Err(ExecutionError::new(
+                "PL0601",
+                ABI_ERR_INVALID_ARG,
+                "trigger_paise is required for SL and SL_LIMIT orders",
+            ));
+        }
 
         let tick = self.trader.tick_size(&raw.symbol);
         if let Some(p) = price_paise {
