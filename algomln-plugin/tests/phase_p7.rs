@@ -454,7 +454,12 @@ fn e11_cancel_or_modify_foreign_order_gives_pl0609() {
         .order_submit("p1", &cap, BacktestSupport::Full, &raw, RunMode::Paper)
         .unwrap();
 
-    assert_eq!(svc.order_cancel("p2", id, None).unwrap_err().code, "PL0609");
+    assert_eq!(
+        svc.order_cancel("p2", BacktestSupport::Full, id, None, RunMode::Paper)
+            .unwrap_err()
+            .code,
+        "PL0609"
+    );
     let mod_req = RawOrderModify {
         quantity: Some(serde_json::json!(3)),
         price_paise: None,
@@ -462,11 +467,17 @@ fn e11_cancel_or_modify_foreign_order_gives_pl0609() {
         strategy_id: None,
     };
     assert_eq!(
-        svc.order_modify("p2", id, &mod_req).unwrap_err().code,
+        svc.order_modify("p2", &cap, BacktestSupport::Full, id, &mod_req, RunMode::Paper)
+            .unwrap_err()
+            .code,
         "PL0609"
     );
-    assert!(svc.order_modify("p1", id, &mod_req).is_ok());
-    assert!(svc.order_cancel("p1", id, None).is_ok());
+    assert!(svc
+        .order_modify("p1", &cap, BacktestSupport::Full, id, &mod_req, RunMode::Paper)
+        .is_ok());
+    assert!(svc
+        .order_cancel("p1", BacktestSupport::Full, id, None, RunMode::Paper)
+        .is_ok());
 }
 
 #[test]
@@ -945,6 +956,8 @@ fn e22_every_submit_cancel_and_modify_writes_audit_entry() {
         .unwrap();
     svc.order_modify(
         "p1",
+        &cap,
+        BacktestSupport::Full,
         id,
         &RawOrderModify {
             quantity: Some(serde_json::json!(4)),
@@ -952,9 +965,17 @@ fn e22_every_submit_cancel_and_modify_writes_audit_entry() {
             trigger_paise: None,
             strategy_id: Some("strat-alpha".into()),
         },
+        RunMode::Paper,
     )
     .unwrap();
-    svc.order_cancel("p1", id, Some("strat-alpha")).unwrap();
+    svc.order_cancel(
+        "p1",
+        BacktestSupport::Full,
+        id,
+        Some("strat-alpha"),
+        RunMode::Paper,
+    )
+    .unwrap();
 
     let entries = audit.entries();
     assert_eq!(entries.len(), 3);

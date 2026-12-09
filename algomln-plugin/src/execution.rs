@@ -353,6 +353,22 @@ impl TraderStateHandle {
             .map(|o| o.owner.clone())
     }
 
+    pub fn get_order_modify_context(
+        &self,
+        intent_id: u64,
+    ) -> Option<(OrderOrigin, String, i64, Option<i64>, bool, OrderStatus)> {
+        self.inner.lock().unwrap().orders.get(&intent_id).map(|o| {
+            (
+                o.owner.clone(),
+                o.symbol.clone(),
+                o.quantity,
+                o.price_paise,
+                o.reduce_only,
+                o.status,
+            )
+        })
+    }
+
     pub fn open_order_count_for_plugin(&self, plugin_id: &str) -> usize {
         self.inner
             .lock()
@@ -637,11 +653,21 @@ impl TraderStateHandle {
                 "unknown order",
             ));
         };
+        if !matches!(order.status, OrderStatus::Pending | OrderStatus::Open) {
+            return Err(ExecutionError::new(
+                "PL0609",
+                ABI_ERR_NOT_FOUND,
+                "order is not modifiable",
+            ));
+        }
         if let Some(q) = changes.quantity {
             order.quantity = q;
         }
         if let Some(p) = changes.price_paise {
             order.price_paise = Some(p);
+        }
+        if let Some(t) = changes.trigger_paise {
+            order.trigger_paise = Some(t);
         }
         Ok(())
     }
@@ -1257,18 +1283,28 @@ impl ExecutionService {
     pub fn order_cancel(
         &self,
         plugin_id: &str,
+        backtest_support: BacktestSupport,
         intent_id: u64,
         strategy_id: Option<&str>,
+        mode: RunMode,
     ) -> Result<(), ExecutionError> {
-        let res = match self.trader.get_order_owner(intent_id) {
-            Some(OrderOrigin::Plugin(ref owner)) if owner == plugin_id => {
-                self.trader.cancel(intent_id)
+        let res = if mode == RunMode::Backtest && backtest_support == BacktestSupport::None {
+            Err(ExecutionError::new(
+                "PL0607",
+                ABI_ERR_UNSUPPORTED_MODE,
+                "execute is unavailable in backtest when backtest.support = none",
+            ))
+        } else {
+            match self.trader.get_order_owner(intent_id) {
+                Some(OrderOrigin::Plugin(ref owner)) if owner == plugin_id => {
+                    self.trader.cancel(intent_id)
+                }
+                _ => Err(ExecutionError::new(
+                    "PL0609",
+                    ABI_ERR_NOT_FOUND,
+                    "order not found or owned by another actor",
+                )),
             }
-            _ => Err(ExecutionError::new(
-                "PL0609",
-                ABI_ERR_NOT_FOUND,
-                "order not found or owned by another actor",
-            )),
         };
         let outcome = match &res {
             Ok(()) => "cancelled".to_string(),
@@ -1291,20 +1327,43 @@ impl ExecutionService {
     pub fn order_modify(
         &self,
         plugin_id: &str,
+        cap: &ExecuteCap,
+        backtest_support: BacktestSupport,
         intent_id: u64,
         raw: &RawOrderModify,
+        mode: RunMode,
     ) -> Result<(), ExecutionError> {
         let res = (|| {
-            match self.trader.get_order_owner(intent_id) {
-                Some(OrderOrigin::Plugin(ref owner)) if owner == plugin_id => {}
-                _ => {
-                    return Err(ExecutionError::new(
-                        "PL0609",
-                        ABI_ERR_NOT_FOUND,
-                        "order not found or owned by another actor",
-                    ))
-                }
+            if mode == RunMode::Backtest && backtest_support == BacktestSupport::None {
+                return Err(ExecutionError::new(
+                    "PL0607",
+                    ABI_ERR_UNSUPPORTED_MODE,
+                    "execute is unavailable in backtest when backtest.support = none",
+                ));
             }
+            let (symbol, cur_qty, cur_price, reduce_only, status) =
+                match self.trader.get_order_modify_context(intent_id) {
+                    Some((OrderOrigin::Plugin(ref owner), sym, qty, price, ro, st))
+                        if owner == plugin_id =>
+                    {
+                        (sym, qty, price, ro, st)
+                    }
+                    _ => {
+                        return Err(ExecutionError::new(
+                            "PL0609",
+                            ABI_ERR_NOT_FOUND,
+                            "order not found or owned by another actor",
+                        ))
+                    }
+                };
+            if !matches!(status, OrderStatus::Pending | OrderStatus::Open) {
+                return Err(ExecutionError::new(
+                    "PL0609",
+                    ABI_ERR_NOT_FOUND,
+                    "order is not modifiable",
+                ));
+            }
+            let tick = self.trader.tick_size(&symbol);
             let quantity = match &raw.quantity {
                 Some(v) => {
                     let q = parse_strict_i64(v, "quantity")?;
@@ -1322,11 +1381,11 @@ impl ExecutionService {
             let price_paise = match &raw.price_paise {
                 Some(v) => {
                     let p = parse_strict_i64(v, "price_paise")?;
-                    if p <= 0 {
+                    if p <= 0 || p % tick != 0 {
                         return Err(ExecutionError::new(
                             "PL0601",
                             ABI_ERR_INVALID_ARG,
-                            "price_paise must be positive",
+                            "price_paise must be positive and aligned to tick size",
                         ));
                     }
                     Some(p)
@@ -1334,9 +1393,44 @@ impl ExecutionService {
                 None => None,
             };
             let trigger_paise = match &raw.trigger_paise {
-                Some(v) => Some(parse_strict_i64(v, "trigger_paise")?),
+                Some(v) => {
+                    let t = parse_strict_i64(v, "trigger_paise")?;
+                    if t <= 0 || t % tick != 0 {
+                        return Err(ExecutionError::new(
+                            "PL0601",
+                            ABI_ERR_INVALID_ARG,
+                            "trigger_paise must be positive and aligned to tick size",
+                        ));
+                    }
+                    Some(t)
+                }
                 None => None,
             };
+            if !reduce_only {
+                let eff_qty = quantity.unwrap_or(cur_qty);
+                if eff_qty as u64 > cap.max_order_qty {
+                    return Err(ExecutionError::new(
+                        "PL0602",
+                        ABI_ERR_TOO_LARGE,
+                        "quantity exceeds max_order_qty",
+                    ));
+                }
+                if let Some(ref_price) = price_paise
+                    .or(cur_price)
+                    .or_else(|| self.trader.last_price(&symbol))
+                {
+                    let notional = eff_qty.checked_mul(ref_price).ok_or_else(|| {
+                        ExecutionError::new("PL0601", ABI_ERR_INVALID_ARG, "notional overflow")
+                    })?;
+                    if notional > cap.max_notional_paise {
+                        return Err(ExecutionError::new(
+                            "PL0603",
+                            ABI_ERR_TOO_LARGE,
+                            "notional exceeds max_notional_paise",
+                        ));
+                    }
+                }
+            }
             self.trader.modify(
                 intent_id,
                 &OrderModify {

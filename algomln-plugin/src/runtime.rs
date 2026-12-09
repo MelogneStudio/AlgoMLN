@@ -2049,11 +2049,23 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                     "algomln",
                     "order_cancel",
                     |caller: Caller<'_, StoreData>, intent_id: i64| -> i32 {
+                        let d = caller.data();
                         let Ok(id) = u64::try_from(intent_id) else {
+                            d.audit.record(
+                                &d.plugin_id,
+                                "order_cancel",
+                                ABI_ERR_INVALID_ARG,
+                                format!("strategy=- intent_id={intent_id} outcome=rejected PL0601 (invalid intent_id)"),
+                            );
                             return ABI_ERR_INVALID_ARG;
                         };
-                        let d = caller.data();
-                        match d.execution.order_cancel(&d.plugin_id, id, None) {
+                        match d.execution.order_cancel(
+                            &d.plugin_id,
+                            d.backtest_support,
+                            id,
+                            None,
+                            d.clock.mode(),
+                        ) {
                             Ok(()) => ABI_OK,
                             Err(e) => e.abi_err,
                         }
@@ -2068,6 +2080,13 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                      len: i32|
                      -> i32 {
                         let Ok(id) = u64::try_from(intent_id) else {
+                            let d = caller.data();
+                            d.audit.record(
+                                &d.plugin_id,
+                                "order_modify",
+                                ABI_ERR_INVALID_ARG,
+                                format!("strategy=- intent_id={intent_id} outcome=rejected PL0601 (invalid intent_id)"),
+                            );
                             return ABI_ERR_INVALID_ARG;
                         };
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
@@ -2081,7 +2100,17 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                             return ABI_ERR_INVALID_ARG;
                         };
                         let d = caller.data();
-                        match d.execution.order_modify(&d.plugin_id, id, &raw) {
+                        let Some(cap) = d.execute_cap.as_ref() else {
+                            return ABI_ERR_PERMISSION_DENIED;
+                        };
+                        match d.execution.order_modify(
+                            &d.plugin_id,
+                            cap,
+                            d.backtest_support,
+                            id,
+                            &raw,
+                            d.clock.mode(),
+                        ) {
                             Ok(()) => ABI_OK,
                             Err(e) => e.abi_err,
                         }
