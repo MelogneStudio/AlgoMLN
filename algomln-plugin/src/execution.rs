@@ -761,6 +761,7 @@ pub struct ExecutionService {
     clock: HostClock,
     next_intent_id: Arc<AtomicU64>,
     plugins: Arc<Mutex<HashMap<String, PluginExecState>>>,
+    submit_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     paper_first: Arc<Mutex<HashMap<String, PaperFirstEntry>>>,
     kill_switch_requested: Arc<AtomicBool>,
 }
@@ -773,6 +774,7 @@ impl ExecutionService {
             clock,
             next_intent_id: Arc::new(AtomicU64::new(1)),
             plugins: Arc::new(Mutex::new(HashMap::new())),
+            submit_locks: Arc::new(Mutex::new(HashMap::new())),
             paper_first: Arc::new(Mutex::new(HashMap::new())),
             kill_switch_requested: Arc::new(AtomicBool::new(false)),
         }
@@ -904,6 +906,11 @@ impl ExecutionService {
         raw: &RawOrderIntent,
         mode: RunMode,
     ) -> Result<u64, ExecutionError> {
+        let plugin_lock = {
+            let mut locks = self.submit_locks.lock().unwrap();
+            Arc::clone(locks.entry(plugin_id.to_string()).or_default())
+        };
+        let _guard = plugin_lock.lock().unwrap();
         let res = self.order_submit_inner(plugin_id, cap, backtest_support, raw, mode);
         let outcome = match &res {
             Ok(id) => format!("accepted intent_id={id}"),
