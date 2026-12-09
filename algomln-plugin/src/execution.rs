@@ -717,7 +717,13 @@ impl TraderStateHandle {
         let open: Vec<(String, i64)> = st
             .positions
             .iter()
-            .filter_map(|(sym, &pos)| if pos != 0 { Some((sym.clone(), pos)) } else { None })
+            .filter_map(|(sym, &pos)| {
+                if pos != 0 {
+                    Some((sym.clone(), pos))
+                } else {
+                    None
+                }
+            })
             .collect();
         let mut syms = Vec::with_capacity(open.len());
         for (sym, pos) in open {
@@ -764,9 +770,9 @@ impl TraderStateHandle {
             .fills
             .iter()
             .filter(|f| {
-                f.correlation_id
-                    .strip_prefix(&prefix)
-                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                f.correlation_id.strip_prefix(&prefix).is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                })
             })
             .map(|f| f.realized_pnl_paise)
             .fold(0i64, |acc, v| acc.saturating_add(v))
@@ -1081,7 +1087,8 @@ impl ExecutionService {
             Some(v) => Some(parse_strict_i64(v, "trigger_paise")?),
             None => None,
         };
-        if matches!(order_type, OrderType::Limit | OrderType::StopLossLimit) && price_paise.is_none()
+        if matches!(order_type, OrderType::Limit | OrderType::StopLossLimit)
+            && price_paise.is_none()
         {
             return Err(ExecutionError::new(
                 "PL0601",

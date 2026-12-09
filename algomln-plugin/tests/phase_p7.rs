@@ -467,13 +467,27 @@ fn e11_cancel_or_modify_foreign_order_gives_pl0609() {
         strategy_id: None,
     };
     assert_eq!(
-        svc.order_modify("p2", &cap, BacktestSupport::Full, id, &mod_req, RunMode::Paper)
-            .unwrap_err()
-            .code,
+        svc.order_modify(
+            "p2",
+            &cap,
+            BacktestSupport::Full,
+            id,
+            &mod_req,
+            RunMode::Paper
+        )
+        .unwrap_err()
+        .code,
         "PL0609"
     );
     assert!(svc
-        .order_modify("p1", &cap, BacktestSupport::Full, id, &mod_req, RunMode::Paper)
+        .order_modify(
+            "p1",
+            &cap,
+            BacktestSupport::Full,
+            id,
+            &mod_req,
+            RunMode::Paper
+        )
         .is_ok());
     assert!(svc
         .order_cancel("p1", BacktestSupport::Full, id, None, RunMode::Paper)

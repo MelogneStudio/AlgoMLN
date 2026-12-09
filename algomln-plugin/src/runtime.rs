@@ -1179,8 +1179,13 @@ fn scheduler_loop(
                     continue;
                 }
                 store.set_epoch_deadline(budgets.event_ticks);
-                let call_res =
-                    invoke_guest_with_payload(&mut store, &instance, &export, &prefix_args, &payload);
+                let call_res = invoke_guest_with_payload(
+                    &mut store,
+                    &instance,
+                    &export,
+                    &prefix_args,
+                    &payload,
+                );
                 slot.executed_events.fetch_add(1, Ordering::Relaxed);
                 match &call_res {
                     Ok(_) => {
@@ -1233,7 +1238,9 @@ fn invoke_guest_with_payload(
                 .is_ok()
             {
                 let ptr = out[0].i32().unwrap_or(0);
-                if let Some(wasmtime::Extern::Memory(mem)) = instance.get_export(&mut *store, "memory") {
+                if let Some(wasmtime::Extern::Memory(mem)) =
+                    instance.get_export(&mut *store, "memory")
+                {
                     if write_guest_bytes(mem.data_mut(&mut *store), ptr, len_i32, payload).is_ok() {
                         alloc_ptr = Some((ptr, len_i32));
                         args.push(CallArg::I32(ptr));
