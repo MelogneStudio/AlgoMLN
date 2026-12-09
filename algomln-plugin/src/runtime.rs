@@ -825,6 +825,46 @@ impl PluginHost {
         self.call_if_exported(id, "_algomln_on_position", CallKind::Event)
     }
 
+    /// Drains pending `OrderUpdateEvent`s for each active plugin and dispatches
+    /// `_algomln_on_order_update(ptr, len)` to its scheduler queue (E16).
+    pub fn deliver_order_updates(&self) {
+        let slots: Vec<(String, Arc<PluginSlot>)> = self
+            .plugins
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (id, slot) in slots {
+            let st = *slot.state.lock().unwrap();
+            if !matches!(st, PluginState::Loaded | PluginState::Enabled) {
+                continue;
+            }
+            let events = self.execution.trader().drain_updates_for_plugin(&id);
+            if events.is_empty() {
+                continue;
+            }
+            let (lock, cv) = &*slot.queue_lock;
+            let mut qs = lock.lock().unwrap();
+            if qs.closed {
+                continue;
+            }
+            for ev in events {
+                let payload = serde_json::to_vec(&ev).unwrap_or_default();
+                if qs.queue.len() >= slot.queue_cap {
+                    qs.queue.pop_front();
+                    slot.dropped_events.fetch_add(1, Ordering::Relaxed);
+                }
+                qs.queue.push_back(Task::EventPayload {
+                    export: "_algomln_on_order_update".to_string(),
+                    prefix_args: Vec::new(),
+                    payload,
+                });
+            }
+            cv.notify_one();
+        }
+    }
+
     /// Records the set of plugin IDs that an active strategy depends on (X14).
     pub fn register_strategy_deps(&self, strategy_id: &str, plugin_ids: &[String]) {
         self.strategy_deps

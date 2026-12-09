@@ -15,7 +15,7 @@ const REDUCE_ONLY_BURST_MULTIPLIER: u32 = 4;
 const DEFAULT_GLOBAL_BROKER_RPM: u32 = 120;
 const DEFAULT_TICK_SIZE_PAISE: i64 = 5;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum OrderSide {
     Buy,
     Sell,
@@ -75,7 +75,7 @@ pub enum OrderOrigin {
     Plugin(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum OrderStatus {
     Pending,
     Open,
@@ -108,7 +108,7 @@ pub struct OrderModify {
     pub trigger_paise: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct OrderUpdateEvent {
     pub seq: u64,
     pub intent_id: u64,
