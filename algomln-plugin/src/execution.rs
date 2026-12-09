@@ -762,12 +762,19 @@ impl TraderStateHandle {
                 cur
             };
             if let Some(intent) = queues[idx].pop_front() {
-                if self.submit(&intent, now_ms).is_ok() {
-                    accepted += 1;
-                    stalled = 0;
-                } else {
-                    queues[idx].push_front(intent);
-                    break;
+                match self.submit(&intent, now_ms) {
+                    Ok(()) => {
+                        accepted += 1;
+                        stalled = 0;
+                    }
+                    Err(e) if matches!(e.code, "PL0604" | "PL0611") => {
+                        queues[idx].push_front(intent);
+                        break;
+                    }
+                    Err(_) => {
+                        // Drop per-intent rejections (e.g. PL0608) without starving other queues.
+                        stalled = 0;
+                    }
                 }
             } else {
                 stalled += 1;
