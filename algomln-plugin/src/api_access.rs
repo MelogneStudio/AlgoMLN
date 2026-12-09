@@ -497,6 +497,14 @@ impl ApiAccessService {
                         )
                     })?;
 
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    return Err(ApiAccessError::new(
+                        "PL0709",
+                        crate::abi::ABI_ERR_PERMISSION_DENIED,
+                        "redirect URL must not contain userinfo",
+                    ));
+                }
+
                 let next_scheme = parsed.scheme();
                 if cur_scheme == "https" && next_scheme == "http" {
                     return Err(ApiAccessError::new(
