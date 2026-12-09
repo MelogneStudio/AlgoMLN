@@ -649,24 +649,38 @@ impl TraderStateHandle {
     /// Cancels all open/pending orders owned by `plugin_id` (kill switch / fault).
     pub fn cancel_all_for_plugin(&self, plugin_id: &str) -> usize {
         let mut st = self.inner.lock().unwrap();
-        let ids: Vec<u64> = st
+        let ids: Vec<(u64, String, OrderSide)> = st
             .orders
             .iter()
             .filter_map(|(&id, o)| {
                 if matches!(&o.owner, OrderOrigin::Plugin(p) if p == plugin_id)
                     && matches!(o.status, OrderStatus::Pending | OrderStatus::Open)
                 {
-                    Some(id)
+                    Some((id, o.symbol.clone(), o.side))
                 } else {
                     None
                 }
             })
             .collect();
         let count = ids.len();
-        for id in ids {
+        for (id, symbol, side) in ids {
             if let Some(o) = st.orders.get_mut(&id) {
                 o.status = OrderStatus::Cancelled;
             }
+            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+            st.updates_by_plugin
+                .entry(plugin_id.to_string())
+                .or_default()
+                .push(OrderUpdateEvent {
+                    seq,
+                    intent_id: id,
+                    correlation_id: format!("plg_{plugin_id}_{id}"),
+                    symbol,
+                    side,
+                    status: OrderStatus::Cancelled,
+                    filled_qty: 0,
+                    avg_fill_paise: 0,
+                });
         }
         count
     }
@@ -674,9 +688,34 @@ impl TraderStateHandle {
     /// Flattens all open positions immediately (used by trader daily-loss flatten & `on_fault = Flatten`).
     pub fn flatten_all(&self) -> Vec<String> {
         let mut st = self.inner.lock().unwrap();
-        let syms: Vec<String> = st.positions.keys().cloned().collect();
-        for sym in &syms {
-            st.positions.insert(sym.clone(), 0);
+        let open: Vec<(String, i64)> = st
+            .positions
+            .iter()
+            .filter_map(|(sym, &pos)| if pos != 0 { Some((sym.clone(), pos)) } else { None })
+            .collect();
+        let mut syms = Vec::with_capacity(open.len());
+        for (sym, pos) in open {
+            let side = if pos > 0 {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            };
+            let qty = pos.saturating_abs();
+            let fill_price = st
+                .last_prices_paise
+                .get(&sym)
+                .copied()
+                .or_else(|| st.avg_entry_paise.get(&sym).copied())
+                .unwrap_or(0);
+            Self::apply_fill_locked(
+                &mut st,
+                &format!("eng_flatten_{sym}"),
+                &sym,
+                side,
+                qty,
+                fill_price,
+            );
+            syms.push(sym);
         }
         syms
     }
