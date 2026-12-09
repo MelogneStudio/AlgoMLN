@@ -690,7 +690,7 @@ impl TraderStateHandle {
             .unwrap_or_default()
     }
 
-    /// Attributes realized P&L in paise for fills matching `plg_<plugin_id>_` (E17).
+    /// Attributes realized P&L in paise for fills matching `plg_<plugin_id>_<digits>` (E17).
     pub fn attributed_pnl_paise(&self, plugin_id: &str) -> i64 {
         let prefix = format!("plg_{plugin_id}_");
         self.inner
@@ -698,9 +698,13 @@ impl TraderStateHandle {
             .unwrap()
             .fills
             .iter()
-            .filter(|f| f.correlation_id.starts_with(&prefix))
+            .filter(|f| {
+                f.correlation_id
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            })
             .map(|f| f.realized_pnl_paise)
-            .sum()
+            .fold(0i64, |acc, v| acc.saturating_add(v))
     }
 
     /// Fair round-robin batch scheduler across engine + plugins sharing the global bucket (E21).
