@@ -78,6 +78,9 @@ struct StoreData {
     api_access_cap: Option<ApiAccessCap>,
     execution: ExecutionService,
     execute_cap: Option<ExecuteCap>,
+    queue_lock: Arc<(Mutex<QueueState>, Condvar)>,
+    queue_cap: usize,
+    dropped_events: Arc<AtomicU64>,
 }
 
 /// Safely slices `len` bytes from guest memory at `ptr`, rejecting negative,
@@ -126,6 +129,11 @@ enum Task {
         args: Vec<CallArg>,
         reply: Option<CallReply>,
     },
+    EventPayload {
+        export: String,
+        prefix_args: Vec<CallArg>,
+        payload: Vec<u8>,
+    },
     Shutdown {
         call_unload: bool,
         reply: Arc<(Mutex<bool>, Condvar)>,
@@ -142,7 +150,7 @@ struct PluginSlot {
     state: Mutex<PluginState>,
     consecutive_timeouts: Mutex<u32>,
     killed: AtomicBool,
-    dropped_events: AtomicU64,
+    dropped_events: Arc<AtomicU64>,
     executed_events: AtomicU64,
     queue_cap: usize,
     queue_lock: Arc<(Mutex<QueueState>, Condvar)>,
@@ -448,6 +456,15 @@ impl PluginHost {
             self.execution.register_manifest_for_paper_first(manifest);
         }
 
+        let queue_lock = Arc::new((
+            Mutex::new(QueueState {
+                queue: VecDeque::with_capacity(16),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let dropped_events = Arc::new(AtomicU64::new(0));
+
         let mut store = Store::new(
             &self.engine,
             StoreData {
@@ -476,6 +493,9 @@ impl PluginHost {
                 api_access_cap,
                 execution: self.execution.clone(),
                 execute_cap,
+                queue_lock: Arc::clone(&queue_lock),
+                queue_cap: self.cfg.queue_capacity,
+                dropped_events: Arc::clone(&dropped_events),
             },
         );
         store.limiter(|d| &mut d.limiter);
@@ -516,18 +536,11 @@ impl PluginHost {
             )]);
         }
 
-        let queue_lock = Arc::new((
-            Mutex::new(QueueState {
-                queue: VecDeque::with_capacity(16),
-                closed: false,
-            }),
-            Condvar::new(),
-        ));
         let slot = Arc::new(PluginSlot {
             state: Mutex::new(PluginState::Loaded),
             consecutive_timeouts: Mutex::new(0),
             killed: AtomicBool::new(false),
-            dropped_events: AtomicU64::new(0),
+            dropped_events,
             executed_events: AtomicU64::new(0),
             queue_cap: self.cfg.queue_capacity,
             queue_lock: Arc::clone(&queue_lock),
@@ -1111,8 +1124,107 @@ fn scheduler_loop(
                     rcv.notify_all();
                 }
             }
+            Task::EventPayload {
+                export,
+                prefix_args,
+                payload,
+            } => {
+                let st = *slot.state.lock().unwrap();
+                if slot.killed.load(Ordering::Relaxed)
+                    || matches!(
+                        st,
+                        PluginState::Faulted | PluginState::Unloaded | PluginState::Quarantined
+                    )
+                {
+                    continue;
+                }
+                store.set_epoch_deadline(budgets.event_ticks);
+                let call_res =
+                    invoke_guest_with_payload(&mut store, &instance, &export, &prefix_args, &payload);
+                slot.executed_events.fetch_add(1, Ordering::Relaxed);
+                match &call_res {
+                    Ok(_) => {
+                        *slot.consecutive_timeouts.lock().unwrap() = 0;
+                    }
+                    Err(d) if d.code == "PL0301" => {
+                        let mut ct = slot.consecutive_timeouts.lock().unwrap();
+                        *ct += 1;
+                        if *ct >= 3 {
+                            *slot.state.lock().unwrap() = PluginState::Faulted;
+                        }
+                    }
+                    Err(_) => {
+                        *slot.state.lock().unwrap() = PluginState::Faulted;
+                    }
+                }
+            }
         }
     }
+}
+
+fn invoke_guest_with_payload(
+    store: &mut Store<StoreData>,
+    instance: &Instance,
+    export: &str,
+    prefix_args: &[CallArg],
+    payload: &[u8],
+) -> Result<Vec<CallArg>, Diagnostic> {
+    let Some(func) = instance.get_func(&mut *store, export) else {
+        if export.starts_with("_algomln_on_") {
+            return Ok(Vec::new());
+        }
+        return Err(Diagnostic::error(
+            "PL0204",
+            format!("missing export `{export}`"),
+        ));
+    };
+    let param_count = func.ty(&*store).params().len();
+    if param_count == prefix_args.len() {
+        return invoke_guest(store, instance, export, prefix_args);
+    }
+    let mut args = prefix_args.to_vec();
+    let mut alloc_ptr: Option<(i32, i32)> = None;
+    if !payload.is_empty() {
+        let len_i32 = i32::try_from(payload.len()).unwrap_or(i32::MAX);
+        if let Some(alloc_fn) = instance.get_func(&mut *store, "_algomln_alloc") {
+            let mut out = [Val::I32(0)];
+            if alloc_fn
+                .call(&mut *store, &[Val::I32(len_i32)], &mut out)
+                .is_ok()
+            {
+                let ptr = out[0].i32().unwrap_or(0);
+                if let Some(wasmtime::Extern::Memory(mem)) = instance.get_export(&mut *store, "memory") {
+                    if write_guest_bytes(mem.data_mut(&mut *store), ptr, len_i32, payload).is_ok() {
+                        alloc_ptr = Some((ptr, len_i32));
+                        args.push(CallArg::I32(ptr));
+                        args.push(CallArg::I32(len_i32));
+                    } else {
+                        args.push(CallArg::I32(0));
+                        args.push(CallArg::I32(0));
+                    }
+                } else {
+                    args.push(CallArg::I32(0));
+                    args.push(CallArg::I32(0));
+                }
+            } else {
+                args.push(CallArg::I32(0));
+                args.push(CallArg::I32(0));
+            }
+        } else {
+            args.push(CallArg::I32(0));
+            args.push(CallArg::I32(0));
+        }
+    } else {
+        args.push(CallArg::I32(0));
+        args.push(CallArg::I32(0));
+    }
+    let res = invoke_guest(store, instance, export, &args);
+    if let Some((ptr, len)) = alloc_ptr {
+        if let Some(free_fn) = instance.get_func(&mut *store, "_algomln_free") {
+            let _ = free_fn.call(&mut *store, &[Val::I32(ptr), Val::I32(len)], &mut []);
+        }
+    }
+    res
 }
 
 fn invoke_guest(
@@ -1819,26 +1931,27 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                         let Ok(greq) = serde_json::from_slice::<GuestHttpReq>(rb) else {
                             return i64::from(ABI_ERR_INVALID_ARG);
                         };
-                        let d = caller.data();
-                        let Some(cap) = d.api_access_cap.as_ref() else {
-                            return i64::from(ABI_ERR_PERMISSION_DENIED);
-                        };
-                        let handle =
-                            match d
-                                .api_access
-                                .allocate_handle(&d.plugin_id, cap, d.clock.mode())
-                            {
-                                Ok(h) => h,
-                                Err(e) => return i64::from(e.abi_err),
-                            };
                         let auth = match (greq.auth_header, greq.auth_key) {
                             (Some(header_name), Some(key_name)) => Some(HttpAuthRef {
                                 header_name,
                                 key_name,
                                 prefix: greq.auth_prefix,
                             }),
-                            _ => None,
+                            (None, None) => None,
+                            _ => return i64::from(ABI_ERR_INVALID_ARG),
                         };
+                        let d = caller.data();
+                        let Some(cap) = d.api_access_cap.as_ref().cloned() else {
+                            return i64::from(ABI_ERR_PERMISSION_DENIED);
+                        };
+                        let handle =
+                            match d
+                                .api_access
+                                .allocate_handle(&d.plugin_id, &cap, d.clock.mode())
+                            {
+                                Ok(h) => h,
+                                Err(e) => return i64::from(e.abi_err),
+                            };
                         let req = HttpRequest {
                             method: greq.method,
                             host: greq.host,
@@ -1850,10 +1963,39 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                             auth,
                             timeout_ms: greq.timeout_ms,
                         };
-                        let _ =
-                            d.api_access
-                                .execute_request(&d.plugin_id, cap, &req, d.clock.mode());
-                        d.api_access.release_handle(&d.plugin_id, handle);
+                        let plugin_id = d.plugin_id.clone();
+                        let queue_lock = Arc::clone(&d.queue_lock);
+                        let queue_cap = d.queue_cap;
+                        let dropped_events = Arc::clone(&d.dropped_events);
+                        d.api_access.dispatch_with_handle(
+                            plugin_id,
+                            cap,
+                            req,
+                            handle,
+                            move |h, res| {
+                                let (status, payload) = match res {
+                                    Ok(resp) => (i32::from(resp.status), resp.body),
+                                    Err(err) => (err.abi_err, Vec::new()),
+                                };
+                                let (lock, cv) = &*queue_lock;
+                                let mut qs = lock.lock().unwrap();
+                                if !qs.closed {
+                                    if qs.queue.len() >= queue_cap {
+                                        qs.queue.pop_front();
+                                        dropped_events.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    qs.queue.push_back(Task::EventPayload {
+                                        export: "_algomln_on_http_response".to_string(),
+                                        prefix_args: vec![
+                                            CallArg::I64(i64::try_from(h).unwrap_or(1)),
+                                            CallArg::I32(status),
+                                        ],
+                                        payload,
+                                    });
+                                    cv.notify_one();
+                                }
+                            },
+                        );
                         i64::try_from(handle).unwrap_or(1)
                     },
                 )?;

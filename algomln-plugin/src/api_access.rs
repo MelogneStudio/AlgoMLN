@@ -296,9 +296,41 @@ impl ApiAccessService {
         mode: RunMode,
     ) -> Result<HttpResponse, ApiAccessError> {
         let handle = self.allocate_handle(plugin_id, cap, mode)?;
+        self.execute_with_handle(plugin_id, cap, req, handle)
+    }
+
+    /// Executes an already-allocated request handle synchronously and releases it.
+    pub fn execute_with_handle(
+        &self,
+        plugin_id: &str,
+        cap: &ApiAccessCap,
+        req: &HttpRequest,
+        handle: u64,
+    ) -> Result<HttpResponse, ApiAccessError> {
         let res = self.execute_inner(plugin_id, cap, req, handle);
         self.release_handle(plugin_id, handle);
         res
+    }
+
+    /// Dispatches an already-allocated request handle asynchronously, invoking `on_done`
+    /// with the result after releasing the handle.
+    pub fn dispatch_with_handle<F>(
+        self: &Arc<Self>,
+        plugin_id: String,
+        cap: ApiAccessCap,
+        req: HttpRequest,
+        handle: u64,
+        on_done: F,
+    ) where
+        F: FnOnce(u64, Result<HttpResponse, ApiAccessError>) + Send + 'static,
+    {
+        let svc = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name(format!("algomln-http-{handle}"))
+            .spawn(move || {
+                let res = svc.execute_with_handle(&plugin_id, &cap, &req, handle);
+                on_done(handle, res);
+            });
     }
 
     fn execute_inner(
