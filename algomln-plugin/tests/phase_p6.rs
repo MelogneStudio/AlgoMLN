@@ -711,6 +711,121 @@ fn n19_bad_tls_handshake_gives_pl0712() {
     assert_eq!(err.code, "PL0712");
 }
 
+fn decode_b64_fixture(s: &str) -> Vec<u8> {
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
+            b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
+        let a = val(chunk[0]).unwrap();
+        let b = val(chunk[1]).unwrap();
+        let c = if chunk.len() > 2 && chunk[2] != b'=' {
+            Some(val(chunk[2]).unwrap())
+        } else {
+            None
+        };
+        let d = if chunk.len() > 3 && chunk[3] != b'=' {
+            Some(val(chunk[3]).unwrap())
+        } else {
+            None
+        };
+        let n = (a << 18) | (b << 12) | (c.unwrap_or(0) << 6) | d.unwrap_or(0);
+        out.push((n >> 16) as u8);
+        if c.is_some() {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if d.is_some() {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn spawn_tls_server(cert_b64: &str, key_b64: &str) -> u16 {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let cert = CertificateDer::from(decode_b64_fixture(cert_b64));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode_b64_fixture(key_b64)));
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = std_listener.local_addr().unwrap().port();
+    std_listener.set_nonblocking(true).unwrap();
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = acceptor.accept(stream).await;
+            }
+        });
+    });
+    port
+}
+
+#[test]
+fn n19_expired_self_signed_and_wrong_host_certs_give_pl0712() {
+    const SELF_SIGNED_CERT: &str = "MIICwjCCAaqgAwIBAgIIdYMAq/FCTnowDQYJKoZIhvcNAQELBQAwFDESMBAGA1UEAxMJbG9jYWxob3N0MB4XDTI2MTIwODEwNDEzM1oXDTM2MTIwOTEwNDEzM1owFDESMBAGA1UEAxMJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7uqQdOJBTNSPO6nGxtwMq9l7ZL3NOEZnLdWPE/zNIgzpVxNY7xTd0RR9SQGGHJ2WQvizvabNBF2YVrrOagnb61D3YPdfWr9ZYmGa5LttAs4b3dhk0/xT3OKMotrO6Bqh18zX6KksqtfX0Qh4YTo3ihvNfW9T4jL3pI6jQ15wBzPXfxMD8SA5+UZX5mYpFPbIjDuIq0dz5vyaVhtzZwW72uMDFdSKpTi5tlMSJb8zQn+8KLBwZYL6PsogXM0zDSZ7nby7dUn4+wcVUcEB5lEjqRspDjg+nPAeflZiln+LkYyHZPivrUJ3IM0qYhmZoBKR8P0WRw/E1RFWUbODbqhCqQIDAQABoxgwFjAUBgNVHREEDTALgglsb2NhbGhvc3QwDQYJKoZIhvcNAQELBQADggEBABIdqtus28teaYc4cLYPDAJEUxl51xV4CC92zhbq5cNNn+5xK2tAG0TYsgf5/Jx8kp7ih4N4fxmaw7CGEFL5OlBfDl2zzfFqvE5aYZ/JsaL78aoLhrJjB6EtEPMVxY1gDcSelYHw3EV8tUHkyKe1/RhHAIc3gzMghiqqtrqNrkfZjLRbgYn+fQQn5b2mXc2YViOedCyrgdkPCuLl23hmkx5I9XEa4OltvyMzefw5BPdJ980GHBbMj4pQoZy5LcVzLjHA1DyYf+ZX8vLEzTYt9G2+iBHFmse03g8OGPrsgJti8+V07+UEI7dJZZ5esyjhdiY67M+2+69MUPTZ2Ynm1YQ=";
+    const SELF_SIGNED_KEY: &str = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDu6pB04kFM1I87qcbG3Ayr2Xtkvc04Rmct1Y8T/M0iDOlXE1jvFN3RFH1JAYYcnZZC+LO9ps0EXZhWus5qCdvrUPdg919av1liYZrku20Czhvd2GTT/FPc4oyi2s7oGqHXzNfoqSyq19fRCHhhOjeKG819b1PiMvekjqNDXnAHM9d/EwPxIDn5RlfmZikU9siMO4irR3Pm/JpWG3NnBbva4wMV1IqlOLm2UxIlvzNCf7wosHBlgvo+yiBczTMNJnudvLt1Sfj7BxVRwQHmUSOpGykOOD6c8B5+VmKWf4uRjIdk+K+tQncgzSpiGZmgEpHw/RZHD8TVEVZRs4NuqEKpAgMBAAECggEBAIjmbaocL5DHx99HNHikhLpAH32laJ+Tb/IKijbIx/536YkUtAQjL8trczLPJbrl7cEoY04L8zRKMU2ZM0f9qD+ZoHa2qLQGK0C9bxUb9KYD1mHzaisyThem1TFIMgE7qXtPjHRr5AVtMuQ7d0c3JbYEomX60dUuoUpw1Up4JbdpuMNTUa0cBx+ZSe+GhU5WpwFGpIqmiAs5On8OYfbVvGmNlBjXhjSH1mvxf9v4rVgxSP0pVtBH8KbW1u0qj8Yp7fA+j7/EjZTM6AWFUS5+BMswl3k75Cl7jhUvqFT070b3Jn/6K94JD7g/3AtUvq6ObzS12XG3Pmxn3K8On6W0eRUCgYEA75EES8PE+N3mCsf0zW9zXXWrNhdDdBuh33k/ap71HHiW/4TvQddOnrxema5Bu4wIUmNM/eELpYgkrfBm5vpkvp9WpTyUhSiP8+yk04trUmcvToCgMDpi2t/IH4FzvypD0wr5SlSI5f7pzyBiufgolW4zaAIWsLMgK88NHfj5dhcCgYEA/04hHlyPQocFZ/c1Ki0htRujViX3wEZhKQmkM+JVP3rhE9lZgfU93Bj61QuwUE+rC0wt7U70QOQbEBS1cztvoFxsNWMBpN5GpGGeEWlHwXmC9lxoFr81+ZoO6NdJ7WKLEms9esqjUVtfSALLac0PKUi/SmAnk6CKCZItVa0QRT8CgYBXELMo/es2Lx8NyAH2L40T6FHjBK1lIy2/VAdyLncSc9kc4Ck8Go3eLsOKwsPs70WO+7vdgM6EyGfcN0SOqW23wZzxzISFqGo40kZNA5xrhEizFRgirvWCalYG7TstvKSNrK1REEv4mp5KwpBe2guV00kngarRaShGA6fWvsea3QKBgQClnPgM6vwfqtjN7WX2expfkpMtIioJ9121skRrR8oHCN4S8y6GCCFdsnKcWx2/qz6IcJ1mUI5Pvej0UIq4OnkZ7HphU11QpsPqhEx2fPYIQpu61ozLHLSVuuMrFeUl8YPHqftSuTqiXwR7AR0U/+ly3XcBd0iVElIZDVMNPdvNHwKBgBLC8LPD71F6xscnuXpWhjT5nETbIGgPoOD8nPHcq7yjLT87sN6bYrPw9ldX9A+oxetn3IRbgtFYI9SyKWudAmqFwSArK5iTxqAC9aDYLIZaI6hQo8uyAECPB2GfHDS70WxE+S3SFcfgENwu5JPv7P9BKMPfg/fN4Ivq7tTCl6zF";
+    const EXPIRED_CERT: &str = "MIICwjCCAaqgAwIBAgIINF//CgECemwwDQYJKoZIhvcNAQELBQAwFDESMBAGA1UEAxMJbG9jYWxob3N0MB4XDTIwMDEwMTAwMDAwMFoXDTIxMDEwMTAwMDAwMFowFDESMBAGA1UEAxMJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAql8U4kLVEyjFvFhNp2jMJ5U4dczHlwX/KQi77f4LzmpWqczLqRC/QUXs6RzHyacF7vRklSkO9mR/j2by/ghfTqZooamPnF6/5zFCg7Img49l2MiizVBpjq3vr2kwNh1XFcMVYCy4PlFa1zkVCsGjRSc98MWKuNTDWOZeJIF0F1mNkGfZDObgYOzMOuU8wfM1q9qcwu1pEqfD7qANQxA+0d3xSXISOVwzC2IB0mBdKYwupYq2S7aDJ9zWUz16RdNgbzZ7sU3KyQsXkPRKkyyFKR/ECHgghtJWs+6rcAzlru85L1+bE5s3KzVsMfrR2ESuLECZnpb2qA8isHTwhAeqHQIDAQABoxgwFjAUBgNVHREEDTALgglsb2NhbGhvc3QwDQYJKoZIhvcNAQELBQADggEBAEg5z2+95rJnmVoT5sfD9hjoE5POBick4Vk9sMHFejcKrJGfai8fAie0zoW3TelFEdtVJZ6qA5YwvCaSR6pteGOVrUhxaSHRfBOgnC0zlog6LvYfrhgIM+xDS58KH+W3H5jw1oWXhwW0STglF2MztU67AuVRcQkUurQMNTzOJGKn6ABK4AhOWaGUGdxNabHCEU38N7puhhUbwBqljw2BQY5iY5Z6GPqZOOzLwJ9iY/pp/5TyC+0UwlRx5S566FfDQ04WQa9vV/+eJvpqM3mFgHYbL+sEuCHv3QXKqdQCicErfW4VRvq/s/3P7d/6X4O6i2eSX78bq8eslxp8a/n52aM=";
+    const EXPIRED_KEY: &str = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCqXxTiQtUTKMW8WE2naMwnlTh1zMeXBf8pCLvt/gvOalapzMupEL9BRezpHMfJpwXu9GSVKQ72ZH+PZvL+CF9OpmihqY+cXr/nMUKDsiaDj2XYyKLNUGmOre+vaTA2HVcVwxVgLLg+UVrXORUKwaNFJz3wxYq41MNY5l4kgXQXWY2QZ9kM5uBg7Mw65TzB8zWr2pzC7WkSp8PuoA1DED7R3fFJchI5XDMLYgHSYF0pjC6lirZLtoMn3NZTPXpF02BvNnuxTcrJCxeQ9EqTLIUpH8QIeCCG0laz7qtwDOWu7zkvX5sTmzcrNWwx+tHYRK4sQJmelvaoDyKwdPCEB6odAgMBAAECggEAVoHy+7RNtu3EAY+g1nlq+EpXodD6I2AjILXTntOZMRVjrdJUMyNSyZT056T6eRT6+UtU6zwu4cND1g/DIGQl6KysgjGzvwWJUZ38lRxXXAPrBflSWQgUoSMGij3SAhhByMYGy4/JebMbeh785TpPaeS0GdZkSteV3UUT1lt5FAVLAe/ErGCGxljnumngr2LiC15EjqxeGlhhcSTM+bASrm6jEBq4aHjkC+V7Hjb6S0ObzDgXaICSN0Fn3Vs/1BcGIPplHJOh4BTf+EotW7vSuwhwFhJLWTXalrRkUlQLhxgdwOChA3YErVQToomxTO7P79GctY0iA1st0E0kosoKbQKBgQDi06B43ciIR92gIsX+2VFOS+gZcd13eCvMeGymFjF9qzKAKKgYHa/Xru5RoFCAQUqhgKOdSWwYZNJMgR3C3MhisjyYPL843kd+AkZTB5iZh1GAlNGkAb4BKWl65INaOa7bycxo9M/dHDPb8+tjzt5zO+3pCnU0iJMm8RaR2j8DpwKBgQDASKOo/VAAVFQfwJA2eaoKKR3s1ZUeeKOWVWNmFECNgwGfbyq8UQGtDAxdC1O0HfofEPqMaDcl8wZ7tLpiAAD7G284sagdbowOVAEAD+NqlUPL1kl9fDsduVz0fOrya4m0EPD7ZD8beS/SXeI6HKGHZQeAgvJpRdMi1vSpJbpsmwKBgQDFvlURyde+51gQ+P+/k1lMduRa+mdmdb9JPFsL2CFBO3SFQex5Sbg4wepGAwrrJQCZF3qL7qxr/8lOpOl7LdsMH/KvjZXvT+jns7f3PpIMlmm5PQQehN5OSPoKBxl0GQGV3rFzdqmYS7PyNw2pL3nC4CYimdlf+QjAVEGm2atB1QKBgDTkxoB6DkPI7ss9QW560VeyL9Uye67CKN315z3xXECRRSUCg5MCBaAArHX7466sgF2DYii1klYSIDpvYMYMkjiBN3s1A7X07voSCaRmunxbSycLb3PhdLGciAGJS2gcROkPr/q3fNSl5Y3M3ap2rch89i9X1i83UflHgE33Xuz5AoGBAMrc5SPf1XTSS7HLpoe5z4CieY6E5C4h3wJmJwgiJUDPfoCPbirUo09qUGL7C6dgQB7nb6qK6xssvz+5LD21j4glPFFoA4VQpey/8B+MK7RF2vWEukNYUk5Z4mHoznjRpJc+plnB5FV3c33Zph9LrhzCYG7AzsiMlIZE9vK4S+hu";
+    const WRONG_HOST_CERT: &str = "MIIC2jCCAcKgAwIBAgIIA8DEHXvhkPcwDQYJKoZIhvcNAQELBQAwHDEaMBgGA1UEAxMRd3JvbmcuZXhhbXBsZS5jb20wHhcNMjYxMjA4MTA0MTQ0WhcNMzYxMjA5MTA0MTQ0WjAcMRowGAYDVQQDExF3cm9uZy5leGFtcGxlLmNvbTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALLQtpZi9d9RObSfOzRMipDoix930zmv+Pi5CeejS6qymiRFcfIIgvQQd0QC1DkPvySncnQ6I+1+YMLTh96mQK9zn8YjkoLpRxJo+7MDiakvLLccKaSR8j2A8qgBmKyfmWDIKXH29fjGEKTWjfcul9Qs4KOR7pOHlISyhiipHbPpRl1NLnpQp0OkAzcHt3YweT1c7TIHrLeWysY1ljVYjGX2cXWIfpeQeIiWyu/ZTlST6waJT88GNHO1I0odFDUbKD60E3gQowagKCGbualoh538ZZnu06/9HF7hxvkRWpSOYKUPd/By9BLdo1G0+65zGysEcOrcKydvs8CSF9McQQkCAwEAAaMgMB4wHAYDVR0RBBUwE4IRd3JvbmcuZXhhbXBsZS5jb20wDQYJKoZIhvcNAQELBQADggEBAGIoGB7GhaNvrsT0j2+AzdCxGrYbzDURJN0PjcncNItlDQMjnDouS+HTPLD7UoiqcX/ReFz0lHMybKCYXQvXLZaiIVWm5i0MmDQPLCI6Y7cHNyv4zicDflCryJjQOZU4QyGkCoAF2TB8GKwkrtoTNYWapTPR9XE0iR0gldb5VwaYns4W+MBMOpdY2XgTerL6nGTy8Hq+bovtEPcNmr72frHdnNIWriA5muqxa3Z06eercZn34z0aoG4KQLZmRt/I84EL6+pDlzDJmiNzoTpZ7laBe4IdgO8WSoGDAWqvXJvJKc9Kkjx9W2pqEtFVv/0ysWoX+rFedqR9hJ9PRW7j26E=";
+    const WRONG_HOST_KEY: &str = "MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQCy0LaWYvXfUTm0nzs0TIqQ6Isfd9M5r/j4uQnno0uqspokRXHyCIL0EHdEAtQ5D78kp3J0OiPtfmDC04fepkCvc5/GI5KC6UcSaPuzA4mpLyy3HCmkkfI9gPKoAZisn5lgyClx9vX4xhCk1o33LpfULOCjke6Th5SEsoYoqR2z6UZdTS56UKdDpAM3B7d2MHk9XO0yB6y3lsrGNZY1WIxl9nF1iH6XkHiIlsrv2U5Uk+sGiU/PBjRztSNKHRQ1Gyg+tBN4EKMGoCghm7mpaIed/GWZ7tOv/Rxe4cb5EVqUjmClD3fwcvQS3aNRtPuucxsrBHDq3Csnb7PAkhfTHEEJAgMBAAECggEAY3uEqaRC4ExDS37vJEiVKsuFYyt6A3Uokc/4d7u8xCn7YcSVAS/FE135zIe6ZEijchQKtCkIhf+ye5HN3IwoHrS4JjbyMwzvsolfxxdnxg1t1i2/6UQdPiR4XAoPU7KzVUnm7PWVoSMobVzEvMlaRPv2umndDoz2juD3jLWRxd5LP/RuWjywSHJMOOt7+pAmZsySZ3sTWTf7Cskpgure95KAMTxkTlt4/OZelsdorxMfbNR9vzPuavccI1xTwFpykPZlUNXCL+mMbrKZKbb6HYBg/NsDk9FqVACTbGsSRYxxpwgz+FwrDGppvjRa13Z+iFbuHP724RbrgifkAfmotQKBgQDOD6/UcOsXbpTBBMuInfyFdDu3M/f02KfWBNM0HzgUAB2eRncIsZTl5qDKF9U85aM88LpP8soDI6OqMHC5Yr5xHImddgDVHt50VhwYnUyZ31m+hud4Ahs4lM+FtsE7abn/vBmhbzXCz97cFSCEkfqjecJvoeiaQ1lBsb1BGBUMEwKBgQDeJqY0ClDzcrdyXf5HHAbekWVHr3vYjzn4ADcxk47SxYkfNhXWhNT3waNacoR2J/bVh9crB15eEtqNb/l+9H9zJrynin9HnsCHAURF2MMXM5WDNVkuHq2S5Sjm/pjXrhtjuquorjdDf6mEymoevmCKEWyJSUC3P1YsO0eiX9pp8wKBgQC09tvQ8xXTLz8eQCrLIQwK26gx3UbuVXMYJoahKKWkEvHv9SxGi0YbnS4qLUIMyBNSyoqk+bDljuAF76KffJOJXKmSinZytDhi7Nih2UrTe24iP/F52Ee1qiKR6IzMs64wZC4SM0uAefPbTgaPxm/aL21NgmB3UZxKcGCnkRGy1wKBgQC6A2rP0IOQFdJ9tS6hpFosK1q+97Wf0+4aNzQAEypYWodC1yraAUfCXSXHKnS36ybIDYKhyP2/j9Ho9IXZRCkj5p+5OkLxWYCkiu77/VD+MHdU8mrGL3HvumrRYQXiMytECp6KE7a6kj8DrenF7GsxsP1Mx0WlKyegydJlqBVe+QKBgQCgJGfgk2QGzt0wOInL/ruhST8r39bLubCEGivFIx/YNQO4wyDeAPkxlTAp9dxW8ipcL27zHcJujUrVR6LYkSwGgq/fDLYSgQkr4XRjQda/vNspI2/i4NdMmsxXWIp2CYroMWAcwZb+ix47jEz/SB9J9AHlPBSp+VGQvl5eVR/Yiw==";
+
+    for (cert_b64, key_b64) in [
+        (SELF_SIGNED_CERT, SELF_SIGNED_KEY),
+        (EXPIRED_CERT, EXPIRED_KEY),
+        (WRONG_HOST_CERT, WRONG_HOST_KEY),
+    ] {
+        let port = spawn_tls_server(cert_b64, key_b64);
+        let cfg = ApiAccessConfig {
+            test_allow_loopback: true,
+            ..ApiAccessConfig::default()
+        };
+        let svc = ApiAccessService::new(
+            MockResolver::single(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+            KeyStoreService::default(),
+            AuditLog::new(),
+            cfg,
+        )
+        .unwrap();
+        let cap = api_cap(vec!["localhost"], vec![port], vec!["GET"], vec![]);
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            host: "localhost".to_string(),
+            port: Some(port),
+            use_http_dev: false,
+            path_and_query: "/".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            auth: None,
+            timeout_ms: None,
+        };
+        let err = svc
+            .execute_request("p1", &cap, &req, RunMode::Live)
+            .unwrap_err();
+        assert_eq!(err.code, "PL0712");
+    }
+}
+
 #[test]
 fn n20_backtest_returns_neg7_and_paper_mode_works() {
     let port = spawn_http_server(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec());
