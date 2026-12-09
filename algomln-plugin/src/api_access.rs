@@ -729,10 +729,10 @@ fn sanitize_audit_path(path_and_query: &str) -> String {
         .split_once('?')
         .map(|(p, _)| p)
         .unwrap_or(path_and_query);
-    if path_only.len() <= MAX_AUDIT_PATH_CHARS {
+    if path_only.chars().count() <= MAX_AUDIT_PATH_CHARS {
         path_only.to_string()
     } else {
-        let mut s = path_only[..MAX_AUDIT_PATH_CHARS].to_string();
+        let mut s: String = path_only.chars().take(MAX_AUDIT_PATH_CHARS).collect();
         s.push_str("...");
         s
     }
