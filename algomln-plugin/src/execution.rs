@@ -215,6 +215,8 @@ struct TrackedOrder {
     side: OrderSide,
     quantity: i64,
     price_paise: Option<i64>,
+    trigger_paise: Option<i64>,
+    reduce_only: bool,
     status: OrderStatus,
 }
 
@@ -387,11 +389,24 @@ impl TraderStateHandle {
 
         if intent.reduce_only {
             let cur_pos = st.positions.get(&intent.symbol).copied().unwrap_or(0);
-            let valid_reduce = match intent.side {
-                OrderSide::Buy => cur_pos < 0 && intent.quantity <= cur_pos.abs(),
-                OrderSide::Sell => cur_pos > 0 && intent.quantity <= cur_pos,
+            let open_reduce_qty: i64 = st
+                .orders
+                .values()
+                .filter(|o| {
+                    o.symbol == intent.symbol
+                        && o.side == intent.side
+                        && o.reduce_only
+                        && matches!(o.status, OrderStatus::Pending | OrderStatus::Open)
+                })
+                .fold(0i64, |acc, o| acc.saturating_add(o.quantity));
+            let capacity = match intent.side {
+                OrderSide::Buy if cur_pos < 0 => {
+                    cur_pos.saturating_abs().saturating_sub(open_reduce_qty)
+                }
+                OrderSide::Sell if cur_pos > 0 => cur_pos.saturating_sub(open_reduce_qty),
+                _ => 0,
             };
-            if !valid_reduce {
+            if capacity <= 0 || intent.quantity > capacity {
                 return Err(ExecutionError::new(
                     "PL0608",
                     ABI_ERR_PERMISSION_DENIED,
@@ -423,6 +438,8 @@ impl TraderStateHandle {
                 side: intent.side,
                 quantity: intent.quantity,
                 price_paise: intent.price_paise,
+                trigger_paise: intent.trigger_paise,
+                reduce_only: intent.reduce_only,
                 status: initial_status,
             },
         );
