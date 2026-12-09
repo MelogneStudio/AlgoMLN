@@ -669,7 +669,7 @@ fn e15_e20_kill_switch_and_10000_orders_capped_and_timed_out() {
         svc.order_submit("p1", &cap, BacktestSupport::Full, &raw, RunMode::Paper)
             .unwrap_err()
             .code,
-        "PL0610"
+        "PL0611"
     );
     assert_eq!(trader.total_broker_orders(), 0);
 

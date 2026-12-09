@@ -744,6 +744,7 @@ struct PluginExecState {
     idempotency: HashMap<String, IdempotencyRecord>,
     daily_loss_limit_paise: Option<i64>,
     disabled: bool,
+    kill_switch_active: bool,
     flattened: bool,
 }
 
@@ -784,7 +785,7 @@ impl ExecutionService {
                 .unwrap()
                 .entry(pid.to_string())
                 .or_default()
-                .disabled = true;
+                .kill_switch_active = true;
             self.trader.cancel_all_for_plugin(pid);
         } else {
             self.kill_switch_requested.store(true, Ordering::SeqCst);
@@ -1029,10 +1030,17 @@ impl ExecutionService {
 
         let now_ms = self.clock.now_ms();
 
-        // Check plugin daily loss limit & disabled state (E14).
+        // Check plugin daily loss limit, kill switch & disabled state (E14, E15).
         {
             let mut pmap = self.plugins.lock().unwrap();
             let pst = pmap.entry(plugin_id.to_string()).or_default();
+            if pst.kill_switch_active && !raw.reduce_only {
+                return Err(ExecutionError::new(
+                    "PL0611",
+                    ABI_ERR_PERMISSION_DENIED,
+                    "kill switch active",
+                ));
+            }
             if pst.disabled {
                 return Err(ExecutionError::new(
                     "PL0610",
