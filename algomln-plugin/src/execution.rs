@@ -940,8 +940,9 @@ impl ExecutionService {
 
         if mode == RunMode::Live {
             let map = self.paper_first.lock().unwrap();
-            if let Some(pf) = map.get(plugin_id) {
-                if !pf.user_override && pf.sessions_completed < 3 {
+            match map.get(plugin_id) {
+                Some(pf) if pf.user_override || pf.sessions_completed >= 3 => {}
+                Some(pf) => {
                     return Err(ExecutionError::new(
                         "PL0607",
                         ABI_ERR_PERMISSION_DENIED,
@@ -949,6 +950,13 @@ impl ExecutionService {
                             "paper-first gate: {}/3 paper sessions completed",
                             pf.sessions_completed
                         ),
+                    ));
+                }
+                None => {
+                    return Err(ExecutionError::new(
+                        "PL0607",
+                        ABI_ERR_PERMISSION_DENIED,
+                        "paper-first gate: plugin has no recorded paper sessions",
                     ));
                 }
             }
