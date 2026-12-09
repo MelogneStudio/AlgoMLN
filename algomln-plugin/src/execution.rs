@@ -297,7 +297,8 @@ impl TraderStateHandle {
     }
 
     pub fn add_realized_pnl(&self, delta_paise: i64) {
-        self.inner.lock().unwrap().daily_pnl_paise += delta_paise;
+        let mut st = self.inner.lock().unwrap();
+        st.daily_pnl_paise = st.daily_pnl_paise.saturating_add(delta_paise);
     }
 
     pub fn set_kill_switch(&self, active: bool) {
@@ -530,14 +531,18 @@ impl TraderStateHandle {
             .get(symbol)
             .copied()
             .unwrap_or(fill_price_paise);
-        let next_pos = prev_pos + signed;
+        let next_pos = prev_pos.saturating_add(signed);
 
         let realized = if prev_pos != 0 && prev_pos.signum() != signed.signum() {
-            let closed = prev_pos.abs().min(signed.abs());
+            let closed = prev_pos.saturating_abs().min(signed.saturating_abs());
             if prev_pos > 0 {
-                (fill_price_paise - prev_avg) * closed
+                fill_price_paise
+                    .saturating_sub(prev_avg)
+                    .saturating_mul(closed)
             } else {
-                (prev_avg - fill_price_paise) * closed
+                prev_avg
+                    .saturating_sub(fill_price_paise)
+                    .saturating_mul(closed)
             }
         } else {
             0
@@ -547,10 +552,14 @@ impl TraderStateHandle {
             st.positions.remove(symbol);
             st.avg_entry_paise.remove(symbol);
         } else if prev_pos == 0 || prev_pos.signum() == signed.signum() {
-            let total_cost = prev_pos.abs() * prev_avg + qty * fill_price_paise;
+            let total_cost = prev_pos
+                .saturating_abs()
+                .saturating_mul(prev_avg)
+                .saturating_add(qty.saturating_mul(fill_price_paise));
             st.positions.insert(symbol.to_string(), next_pos);
+            let denom = next_pos.saturating_abs().max(1);
             st.avg_entry_paise
-                .insert(symbol.to_string(), total_cost / next_pos.abs());
+                .insert(symbol.to_string(), total_cost / denom);
         } else {
             st.positions.insert(symbol.to_string(), next_pos);
             if next_pos.signum() != prev_pos.signum() {
@@ -559,7 +568,7 @@ impl TraderStateHandle {
             }
         }
 
-        st.daily_pnl_paise += realized;
+        st.daily_pnl_paise = st.daily_pnl_paise.saturating_add(realized);
         st.fills.push(FillAttribution {
             correlation_id: correlation_id.to_string(),
             symbol: symbol.to_string(),
