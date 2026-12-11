@@ -13,31 +13,6 @@ export struct SymbolRowUi {
     has_open_position: bool,
 }
 
-component TitleBarButton inherits Rectangle {
-    in property <string> label;
-    in property <bool> is_close: false;
-    callback clicked();
-
-    width: 40px;
-    height: 32px;
-    border-radius: 6px;
-    background: touch.has-hover ? (root.is_close ? #FF656544 : DesignTokens.hover_bg) : transparent;
-
-    Text {
-        text: root.label;
-        color: touch.has-hover && root.is_close ? DesignTokens.text_red : DesignTokens.text_grey;
-        font-family: DesignTokens.font_ui;
-        font-size: DesignTokens.font_size_body;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
 component SegmentButton inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
@@ -225,7 +200,7 @@ export component BacktestViewerWindow inherits Window {
             HorizontalLayout {
                 padding-left: 16px;
                 padding-right: 12px;
-                alignment: space-between;
+                alignment: start;
 
                 Text {
                     text: root.window_title;
@@ -234,25 +209,6 @@ export component BacktestViewerWindow inherits Window {
                     font-size: DesignTokens.font_size_title;
                     font-weight: 600;
                     vertical-alignment: center;
-                }
-
-                HorizontalLayout {
-                    spacing: 4px;
-                    alignment: center;
-
-                    TitleBarButton {
-                        label: "—";
-                        clicked => { root.minimize_window(); }
-                    }
-                    TitleBarButton {
-                        label: root.is_maximized ? "❐" : "□";
-                        clicked => { root.toggle_maximize(); }
-                    }
-                    TitleBarButton {
-                        label: "✕";
-                        is_close: true;
-                        clicked => { root.close_window(); }
-                    }
                 }
             }
         }
