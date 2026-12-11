@@ -190,10 +190,9 @@ pub fn run_viewer_window(run_dir: &Path, data_dir: &Path) -> Result<(), String> 
     let loader = Arc::new(CatalogCandleLoader::new(data_dir));
     let vm = Rc::new(RefCell::new(BacktestViewModel::new(run, loader)));
 
-    // Probe backend capability: DX12 first, Vulkan second, solid #050505 fallback.
-    // Note: In wgpu 30 on Windows, DX12 HWND swapchains report only Opaque alpha;
-    // Vulkan reports [Opaque, Inherit], enabling Windows 11 Mica transparency.
-    let backend_choice = select_backend_env();
+    // Probe backend capability: DX12 first (opaque only in wgpu 30), Vulkan second (Inherit -> Mica),
+    // solid #050505 fallback if neither supports transparency.
+    let backend_choice = select_and_configure_backend();
 
     let ui = BacktestViewerWindow::new()
         .map_err(|e| format!("failed to create viewer window (no display or GPU?): {e}"))?;
@@ -260,57 +259,54 @@ pub fn run_viewer_window(run_dir: &Path, data_dir: &Path) -> Result<(), String> 
         sync_sidebar_ui(&ui, &vm.borrow(), &search_query.borrow(), *sort_by.borrow(), *sort_order.borrow());
     }
 
-    // Wire window chrome & Mica after winit creates the HWND
-    {
-        let weak = ui.as_weak();
-        let want_mica = backend_choice != GraphicsBackendChoice::SolidFallback;
-        slint::Timer::single_shot(Duration::from_millis(1), move || {
-            if let Some(ui) = weak.upgrade() {
-                let mica_ok = if want_mica {
-                    apply_win11_mica_and_corners(ui.window())
-                } else {
-                    apply_win11_corners_only(ui.window());
-                    false
-                };
-                ui.set_mica_active(mica_ok);
-            }
-        });
-    }
+    let want_mica = backend_choice != GraphicsBackendChoice::SolidFallback;
 
     wire_window_chrome(&ui);
     wire_chart_callbacks(&ui, &chart_state);
     wire_viewer_callbacks(&ui, &vm, &chart_state, &sort_by, &sort_order, &search_query);
-    wire_wgpu_renderer(&ui, &chart_state)?;
+    wire_wgpu_renderer(&ui, &chart_state, want_mica)?;
 
-    ui.run()
+    ui.show()
+        .map_err(|e| format!("failed to show viewer window: {e}"))?;
+    if want_mica {
+        let mica_ok = apply_win11_mica_and_corners(ui.window());
+        ui.set_mica_active(mica_ok);
+    } else {
+        apply_win11_corners_only(ui.window());
+        ui.set_mica_active(false);
+    }
+
+    slint::run_event_loop()
         .map_err(|e| format!("viewer event loop error: {e}"))?;
     Ok(())
 }
 
-fn select_backend_env() -> GraphicsBackendChoice {
-    if std::env::var_os("WGPU_BACKEND").is_some() {
-        return GraphicsBackendChoice::VulkanTransparent;
-    }
-    // In wgpu 30 on Windows, DX12 HWND swapchains only advertise CompositeAlphaMode::Opaque,
-    // whereas Vulkan advertises [Opaque, Inherit]. Prefer Vulkan when available for Mica.
+fn select_and_configure_backend() -> GraphicsBackendChoice {
     let vk_instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
-    if pollster::block_on(vk_instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let has_vulkan = pollster::block_on(vk_instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         compatible_surface: None,
         force_fallback_adapter: false,
         apply_limit_buckets: false,
     }))
-    .is_ok()
-    {
-        std::env::set_var("WGPU_BACKEND", "vulkan");
-        return GraphicsBackendChoice::VulkanTransparent;
-    }
+    .is_ok();
 
-    std::env::set_var("WGPU_BACKEND", "dx12");
-    GraphicsBackendChoice::SolidFallback
+    let mut wgpu_settings = slint::wgpu_30::WGPUSettings::default();
+    let choice = if has_vulkan {
+        wgpu_settings.backends = wgpu::Backends::VULKAN;
+        GraphicsBackendChoice::VulkanTransparent
+    } else {
+        wgpu_settings.backends = wgpu::Backends::DX12;
+        GraphicsBackendChoice::SolidFallback
+    };
+
+    let _ = slint::BackendSelector::new()
+        .require_wgpu_30(slint::wgpu_30::WGPUConfiguration::Automatic(wgpu_settings))
+        .select();
+    choice
 }
 
 fn win32_hwnd(win: &slint::Window) -> Option<HWND> {
@@ -818,8 +814,10 @@ fn wire_chart_callbacks(ui: &BacktestViewerWindow, state: &Rc<RefCell<ChartState
 fn wire_wgpu_renderer(
     ui: &BacktestViewerWindow,
     state: &Rc<RefCell<ChartState>>,
+    want_mica: bool,
 ) -> Result<(), String> {
     let renderer_slot: Rc<RefCell<Option<ChartRenderer>>> = Rc::new(RefCell::new(None));
+    let mica_applied = Rc::new(RefCell::new(false));
     let st_rc = Rc::clone(state);
     let r_rc = Rc::clone(&renderer_slot);
     let weak = ui.as_weak();
@@ -837,6 +835,11 @@ fn wire_wgpu_renderer(
                 }
                 slint::RenderingState::BeforeRendering => {
                     let Some(ui) = weak.upgrade() else { return };
+                    if want_mica && !*mica_applied.borrow() {
+                        let ok = apply_win11_mica_and_corners(ui.window());
+                        ui.set_mica_active(ok);
+                        *mica_applied.borrow_mut() = true;
+                    }
                     let dpr = ui.window().scale_factor();
                     let logical_w = ui.get_plot_width().max(64.0);
                     let logical_h = ui.get_plot_height().max(64.0);
