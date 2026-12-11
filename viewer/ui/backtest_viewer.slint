@@ -1,0 +1,685 @@
+import { ListView } from "std-widgets.slint";
+import { DesignTokens } from "tokens.slint";
+import { ChartWidget, IndicatorUi, PriceTickUi, TimeTickUi, TooltipRowUi } from "chart_widget.slint";
+
+export { IndicatorUi, PriceTickUi, TimeTickUi, TooltipRowUi }
+
+export struct SymbolRowUi {
+    symbol: string,
+    trades_text: string,
+    pnl_text: string,
+    pnl_sign: int, // 1 = positive, -1 = negative, 0 = zero
+    selected: bool,
+    has_open_position: bool,
+}
+
+component TitleBarButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> is_close: false;
+    callback clicked();
+
+    width: 40px;
+    height: 32px;
+    border-radius: 6px;
+    background: touch.has-hover ? (root.is_close ? #FF656544 : DesignTokens.hover_bg) : transparent;
+
+    Text {
+        text: root.label;
+        color: touch.has-hover && root.is_close ? DesignTokens.text_red : DesignTokens.text_grey;
+        font-family: DesignTokens.font_ui;
+        font-size: DesignTokens.font_size_body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SegmentButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: DesignTokens.control_height;
+    min-width: 38px;
+    border-radius: DesignTokens.segmented_radius;
+    background: root.active ? DesignTokens.hover_bg : (touch.has-hover ? DesignTokens.hover_bg : transparent);
+    border-width: root.active ? 1px : 0px;
+    border-color: root.active ? DesignTokens.selected_border : transparent;
+
+    Text {
+        text: root.label;
+        color: root.active ? DesignTokens.text_blue : DesignTokens.text_grey;
+        font-family: DesignTokens.font_ui;
+        font-size: DesignTokens.font_size_small;
+        font-weight: root.active ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component BacktestViewerWindow inherits Window {
+    title: "AlgoMLN Backtest Viewer";
+    min-width: 960px;
+    min-height: 600px;
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    no-frame: true;
+    background: transparent;
+    default-font-family: DesignTokens.font_ui;
+
+    // Platform & window chrome state
+    in property <bool> mica_active: false;
+    in property <bool> is_maximized: false;
+    in property <string> window_title: "AlgoMLN Backtest Viewer";
+
+    // Stock list & portfolio state
+    in property <[SymbolRowUi]> symbol_rows: [];
+    in property <bool> portfolio_selected: true;
+    in property <string> portfolio_trades_text: "0";
+    in property <string> portfolio_pnl_text: "₹0";
+    in property <int> portfolio_pnl_sign: 0;
+    in property <bool> has_any_trades: false;
+    in property <string> sort_column: "name";
+    in property <bool> sort_ascending: true;
+    in-out property <string> search_query: "";
+
+    // Chart status & active preset ("1D", "1W", "1M", "All", or "")
+    in property <string> chart_status: "ready"; // "loading" | "ready" | "unavailable" | "error"
+    in property <string> chart_status_message: "";
+    in-out property <string> active_preset: "";
+
+    // ChartWidget forwarded properties (required by attach_chart_controller! / ChartController)
+    in-out property <image> chart_texture <=> chart.chart_texture;
+    in-out property <length> plot_width <=> chart.plot_width;
+    in-out property <length> plot_height <=> chart.plot_height;
+    in-out property <color> background_color <=> chart.background_color;
+    in-out property <color> up_color <=> chart.up_color;
+    in-out property <color> down_color <=> chart.down_color;
+    in-out property <[PriceTickUi]> price_ticks <=> chart.price_ticks;
+    in-out property <[TimeTickUi]> time_ticks <=> chart.time_ticks;
+    in-out property <bool> crosshair_active <=> chart.crosshair_active;
+    in-out property <length> crosshair_x <=> chart.crosshair_x;
+    in-out property <length> crosshair_y <=> chart.crosshair_y;
+    in-out property <length> crosshair_snapped_x <=> chart.crosshair_snapped_x;
+    in-out property <string> crosshair_price <=> chart.crosshair_price;
+    in-out property <string> crosshair_time <=> chart.crosshair_time;
+    in-out property <bool> last_price_visible <=> chart.last_price_visible;
+    in-out property <length> last_price_y <=> chart.last_price_y;
+    in-out property <string> last_price_str <=> chart.last_price_str;
+    in-out property <color> last_price_color <=> chart.last_price_color;
+    in-out property <bool> auto_y_mode <=> chart.auto_y_mode;
+    in-out property <bool> hud_active <=> chart.hud_active;
+    in-out property <string> hud_open <=> chart.hud_open;
+    in-out property <string> hud_high <=> chart.hud_high;
+    in-out property <string> hud_low <=> chart.hud_low;
+    in-out property <string> hud_close <=> chart.hud_close;
+    in-out property <string> hud_volume <=> chart.hud_volume;
+    in-out property <color> hud_ohlc_color <=> chart.hud_ohlc_color;
+    in-out property <bool> allow_zoom <=> chart.allow_zoom;
+    in-out property <bool> allow_pan <=> chart.allow_pan;
+    in-out property <bool> show_crosshair <=> chart.show_crosshair;
+    in-out property <bool> show_tooltip <=> chart.show_tooltip;
+    in-out property <bool> show_axes <=> chart.show_axes;
+    in-out property <string> chart_type <=> chart.chart_type;
+    in-out property <bool> show_volume <=> chart.show_volume;
+    in-out property <bool> show_indicators <=> chart.show_indicators;
+    in-out property <bool> show_markers <=> chart.show_markers;
+    in-out property <[IndicatorUi]> indicators <=> chart.indicators;
+    in-out property <bool> menu_open <=> chart.menu_open;
+    in-out property <bool> tooltip_visible <=> chart.tooltip_visible;
+    in-out property <length> tooltip_x <=> chart.tooltip_x;
+    in-out property <length> tooltip_y <=> chart.tooltip_y;
+    in-out property <string> tooltip_title <=> chart.tooltip_title;
+    in-out property <[TooltipRowUi]> tooltip_rows <=> chart.tooltip_rows;
+    in-out property <float> visible_bars <=> chart.visible_bars;
+    in-out property <float> visible_from <=> chart.visible_from;
+    in-out property <float> visible_to <=> chart.visible_to;
+    in-out property <float> total_bars <=> chart.total_bars;
+    in-out property <string> visible_range_str <=> chart.visible_range_str;
+    in-out property <bool> show_navigation_controls <=> chart.show_navigation_controls;
+
+    // ChartWidget callbacks
+    callback pointer_moved(length, length);
+    callback pointer_left();
+    callback drag_started(length, length);
+    callback drag_ended();
+    callback dragged(length, length);
+    callback scrolled(length, length);
+    callback price_axis_scrolled(length, length);
+    callback toggle_auto_y();
+    callback toggle_allow_zoom(bool);
+    callback toggle_allow_pan(bool);
+    callback toggle_show_crosshair(bool);
+    callback toggle_show_axes(bool);
+    callback toggle_chart_type(string);
+    callback toggle_show_volume(bool);
+    callback toggle_show_indicators(bool);
+    callback zoom_in();
+    callback zoom_out();
+    callback reset_zoom();
+    callback scroll_to_end();
+    callback scroll_to_start();
+    callback pan_bars(float);
+    callback set_visible_bars(float);
+    callback set_visible_range(float, float);
+    callback set_from_index(float);
+    callback marker_hovered(string);
+    callback marker_clicked(string);
+    callback pointer_position_changed(length, length);
+    callback visible_range_changed(float, float);
+    callback visible_time_range_changed(float, float);
+
+    // Host / Viewer callbacks
+    callback drag_window();
+    callback resize_window(string); // "n", "s", "e", "w", "nw", "ne", "sw", "se"
+    callback minimize_window();
+    callback toggle_maximize();
+    callback close_window();
+    callback search_changed(string);
+    callback search_accepted();
+    callback preset_selected(string);
+    callback sort_clicked(string);
+    callback portfolio_clicked();
+    callback symbol_clicked(string);
+
+    // Root window fill (#050505 @ 70% over Mica, or solid #050505 fallback)
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: root.mica_active ? DesignTokens.window_bg_mica : DesignTokens.window_bg_solid;
+        border-radius: DesignTokens.window_radius;
+
+        // Custom 48px title bar
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: DesignTokens.title_bar_height;
+            background: transparent;
+
+            // Drag & double-click maximize area
+            TouchArea {
+                width: parent.width - 140px;
+                height: parent.height;
+                pointer-event(ev) => {
+                    if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                        root.drag_window();
+                    }
+                }
+                double-clicked => {
+                    root.toggle_maximize();
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 12px;
+                alignment: space-between;
+
+                Text {
+                    text: root.window_title;
+                    color: DesignTokens.text_grey;
+                    font-family: DesignTokens.font_ui;
+                    font-size: DesignTokens.font_size_title;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: center;
+
+                    TitleBarButton {
+                        label: "—";
+                        clicked => { root.minimize_window(); }
+                    }
+                    TitleBarButton {
+                        label: root.is_maximized ? "❐" : "□";
+                        clicked => { root.toggle_maximize(); }
+                    }
+                    TitleBarButton {
+                        label: "✕";
+                        is_close: true;
+                        clicked => { root.close_window(); }
+                    }
+                }
+            }
+        }
+
+        // LARGE FRAME: #3a3a3a @ 50%, radius 12, 8px from left/right/bottom directly under title bar
+        Rectangle {
+            x: DesignTokens.outer_margin;
+            y: DesignTokens.title_bar_height;
+            width: parent.width - 2 * DesignTokens.outer_margin;
+            height: parent.height - DesignTokens.title_bar_height - DesignTokens.outer_margin;
+            background: DesignTokens.large_frame_bg;
+            border-radius: DesignTokens.large_frame_radius;
+
+            HorizontalLayout {
+                padding: 0px;
+                spacing: DesignTokens.frame_gap;
+
+                // CHART FRAME (flexible width)
+                Rectangle {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+                    background: DesignTokens.inner_frame_bg;
+                    border-width: DesignTokens.inner_stroke_width;
+                    border-color: DesignTokens.inner_frame_border;
+                    border-radius: DesignTokens.inner_frame_radius;
+                    clip: true;
+
+                    // ChartMelogne rect filling the frame (transparent clear color)
+                    chart := ChartWidget {
+                        width: 100%;
+                        height: 100%;
+                        background_color: transparent;
+                        up_color: DesignTokens.text_green;
+                        down_color: DesignTokens.text_red;
+                        show_menu_button: false;
+                        show_navigation_controls: false;
+                        show_tooltip: true;
+                        tooltip_bg: #111111e6;
+                        tooltip_border_color: DesignTokens.inner_frame_border;
+                        tooltip_title_color: DesignTokens.text_grey;
+                        tooltip_label_color: DesignTokens.text_grey;
+                        tooltip_neutral_color: DesignTokens.text_grey;
+                        tooltip_positive_color: DesignTokens.text_green;
+                        tooltip_negative_color: DesignTokens.text_red;
+                        tooltip_label_font_family: DesignTokens.font_ui;
+                        tooltip_value_font_family: DesignTokens.font_mono;
+
+                        pointer_moved(x, y) => { root.pointer_moved(x, y); }
+                        pointer_left => { root.pointer_left(); }
+                        drag_started(x, y) => {
+                            root.active_preset = "";
+                            root.drag_started(x, y);
+                        }
+                        drag_ended => { root.drag_ended(); }
+                        dragged(x, y) => {
+                            root.active_preset = "";
+                            root.dragged(x, y);
+                        }
+                        scrolled(dy, cx) => {
+                            root.active_preset = "";
+                            root.scrolled(dy, cx);
+                        }
+                        price_axis_scrolled(dy, cy) => { root.price_axis_scrolled(dy, cy); }
+                        toggle_auto_y => { root.toggle_auto_y(); }
+                        toggle_allow_zoom(v) => { root.toggle_allow_zoom(v); }
+                        toggle_allow_pan(v) => { root.toggle_allow_pan(v); }
+                        toggle_show_crosshair(v) => { root.toggle_show_crosshair(v); }
+                        toggle_show_axes(v) => { root.toggle_show_axes(v); }
+                        toggle_chart_type(v) => { root.toggle_chart_type(v); }
+                        toggle_show_volume(v) => { root.toggle_show_volume(v); }
+                        toggle_show_indicators(v) => { root.toggle_show_indicators(v); }
+                        zoom_in => { root.zoom_in(); }
+                        zoom_out => { root.zoom_out(); }
+                        reset_zoom => { root.reset_zoom(); }
+                        scroll_to_end => { root.scroll_to_end(); }
+                        scroll_to_start => { root.scroll_to_start(); }
+                        pan_bars(d) => { root.pan_bars(d); }
+                        set_visible_bars(b) => { root.set_visible_bars(b); }
+                        set_visible_range(f, t) => { root.set_visible_range(f, t); }
+                        set_from_index(f) => { root.set_from_index(f); }
+                        marker_hovered(id) => { root.marker_hovered(id); }
+                        marker_clicked(id) => { root.marker_clicked(id); }
+                        pointer_position_changed(x, y) => { root.pointer_position_changed(x, y); }
+                        visible_range_changed(f, t) => { root.visible_range_changed(f, t); }
+                        visible_time_range_changed(f, t) => { root.visible_time_range_changed(f, t); }
+                    }
+
+                    // Loading / Unavailable / Error / Empty state overlay
+                    if root.chart_status != "ready" : Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: transparent;
+
+                        Text {
+                            text: root.chart_status == "loading" ? "Loading candles..." : root.chart_status_message;
+                            color: root.chart_status == "error" ? DesignTokens.text_red : DesignTokens.text_grey;
+                            font-family: DesignTokens.font_ui;
+                            font-size: DesignTokens.font_size_body;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // Top-left: Stock search box (pointer-shielded from ChartWidget)
+                    TouchArea {
+                        x: DesignTokens.overlay_margin;
+                        y: DesignTokens.overlay_margin;
+                        width: 210px;
+                        height: DesignTokens.control_height;
+
+                        Rectangle {
+                            width: 100%;
+                            height: 100%;
+                            background: DesignTokens.chip_bg;
+                            border-width: DesignTokens.chip_stroke_width;
+                            border-color: search_input.has-focus ? DesignTokens.selected_border : DesignTokens.chip_border;
+                            border-radius: DesignTokens.search_radius;
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+
+                                search_input := TextInput {
+                                    text <=> root.search_query;
+                                    color: DesignTokens.text_grey;
+                                    font-family: DesignTokens.font_ui;
+                                    font-size: DesignTokens.font_size_body;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                    edited => { root.search_changed(self.text); }
+                                    accepted => { root.search_accepted(); }
+                                }
+                            }
+
+                            if root.search_query == "" && !search_input.has-focus : Text {
+                                x: 10px;
+                                text: "Search symbol...";
+                                color: DesignTokens.text_grey.with-alpha(0.5);
+                                font-family: DesignTokens.font_ui;
+                                font-size: DesignTokens.font_size_body;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // Top-right: Multi-segmented control 1D / 1W / 1M / All (pointer-shielded)
+                    TouchArea {
+                        x: parent.width - self.width - DesignTokens.overlay_margin;
+                        y: DesignTokens.overlay_margin;
+                        width: 164px;
+                        height: DesignTokens.control_height;
+
+                        Rectangle {
+                            width: 100%;
+                            height: 100%;
+                            background: DesignTokens.chip_bg;
+                            border-width: DesignTokens.chip_stroke_width;
+                            border-color: DesignTokens.chip_border;
+                            border-radius: DesignTokens.segmented_radius;
+
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 2px;
+
+                                SegmentButton {
+                                    label: "1D";
+                                    active: root.active_preset == "1D";
+                                    clicked => { root.preset_selected("1D"); }
+                                }
+                                SegmentButton {
+                                    label: "1W";
+                                    active: root.active_preset == "1W";
+                                    clicked => { root.preset_selected("1W"); }
+                                }
+                                SegmentButton {
+                                    label: "1M";
+                                    active: root.active_preset == "1M";
+                                    clicked => { root.preset_selected("1M"); }
+                                }
+                                SegmentButton {
+                                    label: "All";
+                                    active: root.active_preset == "All";
+                                    clicked => { root.preset_selected("All"); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // STOCK LIST FRAME (fixed width held in DesignTokens.stock_list_width)
+                Rectangle {
+                    width: DesignTokens.stock_list_width;
+                    vertical-stretch: 1;
+                    background: DesignTokens.inner_frame_bg;
+                    border-width: DesignTokens.inner_stroke_width;
+                    border-color: DesignTokens.inner_frame_border;
+                    border-radius: DesignTokens.inner_frame_radius;
+                    clip: true;
+
+                    VerticalLayout {
+                        padding-left: DesignTokens.card_padding_x;
+                        padding-right: DesignTokens.card_padding_x;
+                        padding-top: DesignTokens.card_padding_y;
+                        padding-bottom: DesignTokens.card_padding_y;
+                        spacing: DesignTokens.card_gap;
+
+                        // Title
+                        Text {
+                            text: "Stocks traded";
+                            color: DesignTokens.text_grey;
+                            font-family: DesignTokens.font_ui;
+                            font-size: DesignTokens.font_size_title;
+                            font-weight: 600;
+                        }
+
+                        // Sortable header row: Name | Trades | P&L
+                        HorizontalLayout {
+                            height: DesignTokens.header_height;
+                            padding-left: DesignTokens.chip_padding_x;
+                            padding-right: DesignTokens.chip_padding_x;
+                            spacing: DesignTokens.chip_gap;
+
+                            TouchArea {
+                                horizontal-stretch: 1;
+                                mouse-cursor: pointer;
+                                clicked => { root.sort_clicked("name"); }
+                                Text {
+                                    text: root.sort_column == "name" ? (root.sort_ascending ? "Name ▲" : "Name ▼") : "Name";
+                                    color: DesignTokens.text_grey;
+                                    font-family: DesignTokens.font_ui;
+                                    font-size: DesignTokens.font_size_small;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            TouchArea {
+                                width: 56px;
+                                mouse-cursor: pointer;
+                                clicked => { root.sort_clicked("trades"); }
+                                Text {
+                                    text: root.sort_column == "trades" ? (root.sort_ascending ? "Trades ▲" : "Trades ▼") : "Trades";
+                                    color: DesignTokens.text_grey;
+                                    font-family: DesignTokens.font_ui;
+                                    font-size: DesignTokens.font_size_small;
+                                    font-weight: 500;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            TouchArea {
+                                width: 96px;
+                                mouse-cursor: pointer;
+                                clicked => { root.sort_clicked("pnl"); }
+                                Text {
+                                    text: root.sort_column == "pnl" ? (root.sort_ascending ? "P&L ▲" : "P&L ▼") : "P&L";
+                                    color: DesignTokens.text_grey;
+                                    font-family: DesignTokens.font_ui;
+                                    font-size: DesignTokens.font_size_small;
+                                    font-weight: 500;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        // Pinned Portfolio row
+                        Rectangle {
+                            height: DesignTokens.chip_height;
+                            background: portfolio_touch.has-hover ? DesignTokens.hover_bg : DesignTokens.chip_bg;
+                            border-width: DesignTokens.chip_stroke_width;
+                            border-color: root.portfolio_selected ? DesignTokens.selected_border : DesignTokens.chip_border;
+                            border-radius: DesignTokens.chip_radius;
+
+                            HorizontalLayout {
+                                padding-left: DesignTokens.chip_padding_x;
+                                padding-right: DesignTokens.chip_padding_x;
+                                spacing: DesignTokens.chip_gap;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "Portfolio";
+                                    color: DesignTokens.text_grey;
+                                    font-family: DesignTokens.font_ui;
+                                    font-size: DesignTokens.font_size_body;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    width: 56px;
+                                    text: root.portfolio_trades_text;
+                                    color: DesignTokens.text_grey;
+                                    font-family: DesignTokens.font_mono;
+                                    font-size: DesignTokens.font_size_body;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    width: 96px;
+                                    text: root.portfolio_pnl_text;
+                                    color: root.portfolio_pnl_sign > 0 ? DesignTokens.text_green : (root.portfolio_pnl_sign < 0 ? DesignTokens.text_red : DesignTokens.text_grey);
+                                    font-family: DesignTokens.font_mono;
+                                    font-size: DesignTokens.font_size_body;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            portfolio_touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.portfolio_clicked(); }
+                            }
+                        }
+
+                        // Empty state for zero-trade run or empty search result
+                        if root.symbol_rows.length == 0 : Rectangle {
+                            vertical-stretch: 1;
+                            Text {
+                                text: root.search_query != "" ? "No matching symbols" : (root.has_any_trades ? "No symbols" : "No trades in this run");
+                                color: DesignTokens.text_grey;
+                                font-family: DesignTokens.font_ui;
+                                font-size: DesignTokens.font_size_body;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // Virtualized symbol chips list
+                        if root.symbol_rows.length > 0 : ListView {
+                            vertical-stretch: 1;
+                            for row in root.symbol_rows : Rectangle {
+                                height: DesignTokens.chip_height + 4px;
+                                background: transparent;
+
+                                Rectangle {
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: DesignTokens.chip_height;
+                                    background: chip_touch.has-hover ? DesignTokens.hover_bg : DesignTokens.chip_bg;
+                                    border-width: DesignTokens.chip_stroke_width;
+                                    border-color: row.selected ? DesignTokens.selected_border : DesignTokens.chip_border;
+                                    border-radius: DesignTokens.chip_radius;
+
+                                    HorizontalLayout {
+                                        padding-left: DesignTokens.chip_padding_x;
+                                        padding-right: DesignTokens.chip_padding_x;
+                                        spacing: DesignTokens.chip_gap;
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: row.symbol;
+                                            color: DesignTokens.text_grey;
+                                            font-family: DesignTokens.font_ui;
+                                            font-size: DesignTokens.font_size_body;
+                                            font-weight: row.selected ? 600 : 400;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            width: 56px;
+                                            text: row.trades_text;
+                                            color: DesignTokens.text_grey;
+                                            font-family: DesignTokens.font_mono;
+                                            font-size: DesignTokens.font_size_body;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            width: 96px;
+                                            text: row.pnl_text;
+                                            color: row.pnl_sign > 0 ? DesignTokens.text_green : (row.pnl_sign < 0 ? DesignTokens.text_red : DesignTokens.text_grey);
+                                            font-family: DesignTokens.font_mono;
+                                            font-size: DesignTokens.font_size_body;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    chip_touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.symbol_clicked(row.symbol); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Frameless resize edge & corner hit targets
+        TouchArea {
+            x: 0px; y: 0px; width: parent.width; height: DesignTokens.resize_border;
+            mouse-cursor: ns-resize;
+            pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.resize_window("n"); } }
+        }
+        TouchArea {
+            x: 0px; y: parent.height - DesignTokens.resize_border; width: parent.width; height: DesignTokens.resize_border;
+            mouse-cursor: ns-resize;
+            pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.resize_window("s"); } }
+        }
+        TouchArea {
+            x: 0px; y: 0px; width: DesignTokens.resize_border; height: parent.height;
+            mouse-cursor: ew-resize;
+            pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.resize_window("w"); } }
+        }
+        TouchArea {
+            x: parent.width - DesignTokens.resize_border; y: 0px; width: DesignTokens.resize_border; height: parent.height;
+            mouse-cursor: ew-resize;
+            pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.resize_window("e"); } }
+        }
+        TouchArea {
+            x: 0px; y: 0px; width: DesignTokens.resize_border * 2; height: DesignTokens.resize_border * 2;
+            mouse-cursor: nwse-resize;
+            pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.resize_window("nw"); } }
+        }
+        TouchArea {
+            x: parent.width - DesignTokens.resize_border * 2; y: 0px; width: DesignTokens.resize_border * 2; height: DesignTokens.resize_border * 2;
+            mouse-cursor: nesw-resize;
+            pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.resize_window("ne"); } }
+        }
+        TouchArea {
+            x: 0px; y: parent.height - DesignTokens.resize_border * 2; width: DesignTokens.resize_border * 2; height: DesignTokens.resize_border * 2;
+            mouse-cursor: nesw-resize;
+            pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.resize_window("sw"); } }
+        }
+        TouchArea {
+            x: parent.width - DesignTokens.resize_border * 2; y: parent.height - DesignTokens.resize_border * 2; width: DesignTokens.resize_border * 2; height: DesignTokens.resize_border * 2;
+            mouse-cursor: nwse-resize;
+            pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.resize_window("se"); } }
+        }
+    }
+}

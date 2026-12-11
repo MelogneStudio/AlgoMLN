@@ -7,6 +7,16 @@ rust-version = "1.75"
 [features]
 default = []
 chartmelogne = ["dep:chartmelogne-core"]
+ui = [
+    "chartmelogne",
+    "dep:chartmelogne-render",
+    "dep:chartmelogne-slint",
+    "dep:slint",
+    "dep:wgpu",
+    "dep:pollster",
+    "dep:raw-window-handle",
+    "dep:windows-sys",
+]
 
 [dependencies]
 algomln = { path = ".." }
@@ -17,4 +27,28 @@ csv = "1.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+
 chartmelogne-core = { path = "../../ChartMelogne/chartmelogne-rs/crates/core", optional = true }
+chartmelogne-render = { path = "../../ChartMelogne/chartmelogne-rs/crates/render", optional = true }
+chartmelogne-slint = { path = "../../ChartMelogne/chartmelogne-rs/crates/slint", optional = true }
+slint = { version = "~1.18", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-femtovg-wgpu",
+    "unstable-wgpu-30",
+    "raw-window-handle-06",
+    "compat-1-18",
+], optional = true }
+wgpu = { version = "30", optional = true }
+pollster = { version = "0.4", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+], optional = true }
+
+[build-dependencies]
+slint-build = "~1.18"

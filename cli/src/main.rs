@@ -16,9 +16,9 @@ fn main() -> ExitCode {
 }
 fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
-    let command = args.next().ok_or("usage: algomln run|data|index|chart ...")?;
+    let command = args.next().ok_or("usage: algomln run|data|index|chart|view ...")?;
     if command == "--help" || command == "-h" {
-        println!("algomln run <strategy> [--data DIR] [--tf 1m] [--from DATE] [--to DATE] [--update --master CSV] [--allow-gaps] [--allow-unresolved] [--replay FILE] [--live] [--record FILE] [--mode ticker|quote] [--exec dry|sandbox|live]\nalgomln data <update|status|verify|import|bulk> [options]\nalgomln index <list|show|refresh> [options]\nalgomln chart [RUN_DIR] [--data DIR] [--symbol SYM] [--source trades|fills] [--out DIR] [--chartmelogne PATH] [--screenshot FILE] [--no-launch]");
+        println!("algomln run <strategy> [--data DIR] [--tf 1m] [--from DATE] [--to DATE] [--update --master CSV] [--allow-gaps] [--allow-unresolved] [--replay FILE] [--live] [--record FILE] [--mode ticker|quote] [--exec dry|sandbox|live] [--show]\nalgomln data <update|status|verify|import|bulk> [options]\nalgomln index <list|show|refresh> [options]\nalgomln chart [RUN_DIR] [--data DIR] [--symbol SYM] [--source trades|fills] [--out DIR] [--chartmelogne PATH] [--screenshot FILE] [--no-launch]\nalgomln view [RUN_DIR] [--data DIR]");
         return Ok(());
     }
     if command == "data" {
@@ -30,9 +30,12 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     if command == "chart" {
         return chart_cli::main_entry(args.collect());
     }
+    if command == "view" {
+        return view_entry(args.collect());
+    }
     if command != "run" {
         return Err(
-            "usage: algomln run <file.algomln> ... | algomln data <update|status|verify|import|bulk> | algomln index <list|show|refresh> | algomln chart [RUN_DIR] ..."
+            "usage: algomln run <file.algomln> ... | algomln data <update|status|verify|import|bulk> | algomln index <list|show|refresh> | algomln chart [RUN_DIR] ... | algomln view [RUN_DIR]"
                 .into(),
         );
     }
@@ -51,6 +54,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 | "--timings"
                 | "--live"
                 | "--allow-unresolved"
+                | "--show"
         ) {
             opts.insert(k, "true".into());
             continue;
@@ -463,12 +467,11 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("execution mode (end): {exec_mode}");
     let out_start = std::time::Instant::now();
-    sim::write_results(
-        opts.get("--out")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("run-output")),
-        &result,
-    )?;
+    let out_dir = opts
+        .get("--out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("run-output"));
+    sim::write_results(&out_dir, &result)?;
     let out_time = out_start.elapsed();
     if opts.contains_key("--timings") {
         println!("timings:");
@@ -477,7 +480,56 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         println!("  trader:            {:?}", result.timings.trader);
         println!("  output writing:    {:?}", out_time);
     }
+    if opts.contains_key("--show") {
+        launch_viewer(&out_dir, &data)?;
+    }
     Ok(())
+}
+
+fn view_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("usage: algomln view [RUN_DIR] [--data DIR]");
+        return Ok(());
+    }
+    let mut run_dir: Option<PathBuf> = None;
+    let mut data_dir = PathBuf::from("data");
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if !arg.starts_with("--") {
+            if run_dir.is_none() {
+                run_dir = Some(PathBuf::from(arg));
+                continue;
+            }
+            return Err(format!("unexpected argument {arg}").into());
+        }
+        if arg == "--data" {
+            data_dir = PathBuf::from(it.next().ok_or("missing value for --data")?);
+        } else {
+            return Err(format!("unknown option {arg}").into());
+        }
+    }
+    let run_dir = run_dir.unwrap_or_else(|| PathBuf::from("run-output"));
+    launch_viewer(&run_dir, &data_dir)
+}
+
+#[cfg(feature = "viewer")]
+fn launch_viewer(
+    run_dir: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    algomln_viewer::ui_app::run_viewer_window(run_dir, data_dir)?;
+    Ok(())
+}
+
+#[cfg(not(feature = "viewer"))]
+fn launch_viewer(
+    _run_dir: &std::path::Path,
+    _data_dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Err(
+        "viewer UI is not enabled in this build; rebuild or run with `--features viewer` (e.g. `cargo run -p algomln-cli --features viewer -- view run-output`)"
+            .into(),
+    )
 }
 
 fn validate_date_range(from: Option<i64>, to: Option<i64>) -> Result<(), String> {

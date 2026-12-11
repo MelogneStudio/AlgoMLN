@@ -5,6 +5,8 @@ pub mod viewmodel;
 
 #[cfg(feature = "chartmelogne")]
 pub mod chartmelogne_adapter;
+#[cfg(feature = "ui")]
+pub mod ui_app;
 
 pub use candles::{CandleLoadError, CandleLoader, CandleStatus, CatalogCandleLoader, LazyCandleManager};
 pub use format::{format_inr, format_price_inr, format_timestamp_ist};

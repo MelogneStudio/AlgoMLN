@@ -1,0 +1,68 @@
+// Centralized design tokens for the AlgoMLN backtest viewer.
+// Every visual constant lives here so Figma refinements are one-line edits.
+
+import "../assets/fonts/DMSans-Regular.ttf";
+import "../assets/fonts/DMSans-Medium.ttf";
+import "../assets/fonts/DMSans-SemiBold.ttf";
+import "../assets/fonts/DMMono-Regular.ttf";
+import "../assets/fonts/DMMono-Medium.ttf";
+
+export global DesignTokens {
+    // Window & frame fills
+    out property <color> window_bg_mica: #050505b3;   // #050505 @ 70%
+    out property <color> window_bg_solid: #050505;    // fallback when Mica/alpha unavailable
+    out property <color> large_frame_bg: #3a3a3a80;   // #3a3a3a @ 50%
+    out property <color> inner_frame_bg: #11111166;   // #111111 @ 40%
+    out property <color> inner_frame_border: #4f4f4f;
+
+    // Chips, search box & segmented control
+    out property <color> chip_bg: #3d3d3d33;          // #3d3d3d @ 20%
+    out property <color> chip_border: #5d5d5d;
+    out property <color> selected_border: #7CAADE;    // blue accent for selected chip/segment
+    out property <color> hover_bg: #3d3d3d55;
+
+    // Text & accent palette (ONLY these accents)
+    out property <color> text_grey: #BDBDBD;
+    out property <color> text_green: #65FF65;
+    out property <color> text_red: #FF6565;
+    out property <color> text_yellow: #FFC965;
+    out property <color> text_blue: #7CAADE;
+
+    // Corner radii
+    // 0px in native-corner mode (DWM defines outer shape); change to 20px if custom corners are used.
+    out property <length> window_radius: 0px;
+    out property <length> large_frame_radius: 12px;
+    out property <length> inner_frame_radius: 12px;
+    out property <length> chip_radius: 8px;
+    out property <length> search_radius: 8px;
+    out property <length> segmented_radius: 8px;
+
+    // Stroke widths
+    out property <length> inner_stroke_width: 1px;
+    out property <length> chip_stroke_width: 1px;
+
+    // Outer layout geometry
+    out property <length> title_bar_height: 48px;
+    out property <length> outer_margin: 8px;
+    out property <length> frame_gap: 8px;
+    out property <length> stock_list_width: 320px;
+
+    // Card & control internals (placeholders for Figma refinement)
+    out property <length> card_padding_x: 12px;
+    out property <length> card_padding_y: 12px;
+    out property <length> card_gap: 8px;
+    out property <length> chip_height: 40px;
+    out property <length> chip_padding_x: 10px;
+    out property <length> chip_gap: 6px;
+    out property <length> header_height: 24px;
+    out property <length> control_height: 30px;
+    out property <length> overlay_margin: 12px;
+    out property <length> resize_border: 5px;
+
+    // Typography
+    out property <string> font_ui: "DM Sans";
+    out property <string> font_mono: "DM Mono";
+    out property <length> font_size_title: 14px;
+    out property <length> font_size_body: 13px;
+    out property <length> font_size_small: 11px;
+}
