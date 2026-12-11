@@ -14,6 +14,7 @@ use chartmelogne_core::tooltip::compute_tooltip_placement;
 use chartmelogne_core::types::{CandleData, ChartMarker, ChartType, ViewportMode};
 use chartmelogne_core::viewport::{Viewport, ViewportOptions};
 use chartmelogne_render::{ChartRenderer, ViewParams};
+use i_slint_backend_winit::WinitWindowAccessor;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 use slint::wgpu_30::wgpu;
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -28,11 +29,7 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
 };
 use windows_sys::Win32::UI::Controls::MARGINS;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsZoomed, SendMessageW, ShowWindow, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_NCLBUTTONDOWN,
-};
+use winit::window::ResizeDirection;
 
 slint::include_modules!();
 
@@ -209,29 +206,59 @@ pub fn run_viewer_window(run_dir: &Path, data_dir: &Path) -> Result<(), String> 
     ui.set_allow_zoom(true);
     ui.set_allow_pan(true);
 
-    // Initial state: Portfolio equity curve
-    let initial_equity = build_equity_candle_data(vm.borrow().equity_series());
-    let has_equity = !initial_equity.time.is_empty();
+    // Default to first symbol in Candlestick mode (falls back to Portfolio equity curve if no symbols)
+    let first_symbol = vm
+        .borrow()
+        .symbols_filtered("", SymbolSortBy::Name, SortOrder::Ascending)
+        .into_iter()
+        .next()
+        .map(|s| s.symbol);
+
     let chart_state = Rc::new(RefCell::new(ChartState::new(
-        initial_equity,
+        CandleData {
+            time: vec![],
+            open: vec![],
+            high: vec![],
+            low: vec![],
+            close: vec![],
+            volume: vec![],
+            flags: None,
+        },
         Vec::new(),
-        ChartType::Area,
-        false,
+        ChartType::Candlestick,
+        true,
     )));
-    if has_equity {
-        ui.set_chart_type("area".into());
-        ui.set_show_volume(false);
-        ui.set_chart_status("ready".into());
-    } else {
-        ui.set_chart_status("unavailable".into());
-        ui.set_chart_status_message("No equity data in this run".into());
-    }
 
     let sort_by = Rc::new(RefCell::new(SymbolSortBy::Name));
     let sort_order = Rc::new(RefCell::new(SortOrder::Ascending));
     let search_query = Rc::new(RefCell::new(String::new()));
 
-    sync_sidebar_ui(&ui, &vm.borrow(), &search_query.borrow(), *sort_by.borrow(), *sort_order.borrow());
+    if let Some(sym) = first_symbol {
+        activate_symbol(
+            &ui,
+            &vm,
+            &chart_state,
+            &sym,
+            &search_query.borrow(),
+            *sort_by.borrow(),
+            *sort_order.borrow(),
+        );
+    } else {
+        let initial_equity = build_equity_candle_data(vm.borrow().equity_series());
+        let has_equity = !initial_equity.time.is_empty();
+        chart_state
+            .borrow_mut()
+            .set_dataset(initial_equity, Vec::new(), ChartType::Area, false);
+        ui.set_chart_type("area".into());
+        ui.set_show_volume(false);
+        if has_equity {
+            ui.set_chart_status("ready".into());
+        } else {
+            ui.set_chart_status("unavailable".into());
+            ui.set_chart_status_message("No equity data in this run".into());
+        }
+        sync_sidebar_ui(&ui, &vm.borrow(), &search_query.borrow(), *sort_by.borrow(), *sort_order.borrow());
+    }
 
     // Wire window chrome & Mica after winit creates the HWND
     {
@@ -403,36 +430,30 @@ fn wire_window_chrome(ui: &BacktestViewerWindow) {
         let weak = ui.as_weak();
         ui.on_drag_window(move || {
             if let Some(ui) = weak.upgrade() {
-                if let Some(hwnd) = win32_hwnd(ui.window()) {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
-                    }
-                }
+                ui.window().with_winit_window(|w| {
+                    let _ = w.drag_window();
+                });
             }
         });
     }
     {
         let weak = ui.as_weak();
         ui.on_resize_window(move |dir| {
-            let hit = match dir.as_str() {
-                "n" => HTTOP,
-                "s" => HTBOTTOM,
-                "e" => HTRIGHT,
-                "w" => HTLEFT,
-                "nw" => HTTOPLEFT,
-                "ne" => HTTOPRIGHT,
-                "sw" => HTBOTTOMLEFT,
-                "se" => HTBOTTOMRIGHT,
+            let edge = match dir.as_str() {
+                "n" => ResizeDirection::North,
+                "s" => ResizeDirection::South,
+                "e" => ResizeDirection::East,
+                "w" => ResizeDirection::West,
+                "nw" => ResizeDirection::NorthWest,
+                "ne" => ResizeDirection::NorthEast,
+                "sw" => ResizeDirection::SouthWest,
+                "se" => ResizeDirection::SouthEast,
                 _ => return,
             };
             if let Some(ui) = weak.upgrade() {
-                if let Some(hwnd) = win32_hwnd(ui.window()) {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                        SendMessageW(hwnd, WM_NCLBUTTONDOWN, hit as usize, 0);
-                    }
-                }
+                ui.window().with_winit_window(|w| {
+                    let _ = w.drag_resize_window(edge);
+                });
             }
         });
     }
@@ -440,11 +461,7 @@ fn wire_window_chrome(ui: &BacktestViewerWindow) {
         let weak = ui.as_weak();
         ui.on_minimize_window(move || {
             if let Some(ui) = weak.upgrade() {
-                if let Some(hwnd) = win32_hwnd(ui.window()) {
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                    }
-                }
+                ui.window().with_winit_window(|w| w.set_minimized(true));
             }
         });
     }
@@ -452,13 +469,11 @@ fn wire_window_chrome(ui: &BacktestViewerWindow) {
         let weak = ui.as_weak();
         ui.on_toggle_maximize(move || {
             if let Some(ui) = weak.upgrade() {
-                if let Some(hwnd) = win32_hwnd(ui.window()) {
-                    unsafe {
-                        let zoomed = IsZoomed(hwnd) != 0;
-                        let _ = ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
-                        ui.set_is_maximized(!zoomed);
-                    }
-                }
+                ui.window().with_winit_window(|w| {
+                    let next = !w.is_maximized();
+                    w.set_maximized(next);
+                    ui.set_is_maximized(next);
+                });
             }
         });
     }

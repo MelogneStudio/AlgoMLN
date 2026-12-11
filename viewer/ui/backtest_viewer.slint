@@ -206,12 +206,14 @@ export component BacktestViewerWindow inherits Window {
             height: DesignTokens.title_bar_height;
             background: transparent;
 
-            // Drag & double-click maximize area
+            // Drag & double-click maximize area (strictly bounded to title bar left of buttons)
             TouchArea {
+                x: 0px;
+                y: 0px;
                 width: parent.width - 140px;
                 height: parent.height;
-                pointer-event(ev) => {
-                    if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                moved => {
+                    if self.pressed {
                         root.drag_window();
                     }
                 }

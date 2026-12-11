@@ -15,6 +15,8 @@ ui = [
     "dep:wgpu",
     "dep:pollster",
     "dep:raw-window-handle",
+    "dep:i-slint-backend-winit",
+    "dep:winit",
     "dep:windows-sys",
 ]
 
@@ -42,12 +44,12 @@ slint = { version = "~1.18", default-features = false, features = [
 wgpu = { version = "30", optional = true }
 pollster = { version = "0.4", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
+i-slint-backend-winit = { version = "~1.18", optional = true }
+winit = { version = "0.30", optional = true }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_UI_Controls",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_WindowsAndMessaging",
 ], optional = true }
 
 [build-dependencies]
