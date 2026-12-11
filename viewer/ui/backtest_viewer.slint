@@ -13,6 +13,20 @@ export struct SymbolRowUi {
     has_open_position: bool,
 }
 
+component NativeCaptionHitbox inherits Rectangle {
+    in property <bool> is_close: false;
+    callback clicked();
+
+    width: 46px;
+    height: 32px;
+    background: touch.has-hover ? (root.is_close ? #FF656544 : DesignTokens.hover_bg) : transparent;
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 component SegmentButton inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
@@ -199,8 +213,8 @@ export component BacktestViewerWindow inherits Window {
 
             HorizontalLayout {
                 padding-left: 16px;
-                padding-right: 12px;
-                alignment: start;
+                padding-right: 0px;
+                alignment: space-between;
 
                 Text {
                     text: root.window_title;
@@ -209,6 +223,24 @@ export component BacktestViewerWindow inherits Window {
                     font-size: DesignTokens.font_size_title;
                     font-weight: 600;
                     vertical-alignment: center;
+                }
+
+                // Transparent hitboxes over the native Win11 caption buttons (no duplicate glyphs)
+                HorizontalLayout {
+                    y: 0px;
+                    spacing: 0px;
+                    alignment: start;
+
+                    NativeCaptionHitbox {
+                        clicked => { root.minimize_window(); }
+                    }
+                    NativeCaptionHitbox {
+                        clicked => { root.toggle_maximize(); }
+                    }
+                    NativeCaptionHitbox {
+                        is_close: true;
+                        clicked => { root.close_window(); }
+                    }
                 }
             }
         }
