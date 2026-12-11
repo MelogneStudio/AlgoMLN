@@ -60,8 +60,10 @@ algomln <command> [options]
 
 ### Synopsis
 ```text
-algomln run <strategy> [--data DIR] [--tf 1m] [--from DATE] [--to DATE] [--update --master CSV] [--allow-gaps] [--replay FILE] [--live] [--record FILE] [options]
+algomln run <strategy> [--data DIR] [--tf 1m] [--from DATE] [--to DATE] [--update --master CSV] [--allow-gaps] [--replay FILE] [--live] [--record FILE] [--show] [options]
 algomln data <status|verify|update|import|bulk> [options]
+algomln chart [RUN_DIR] [--data DIR] [--symbol SYM] [--source trades|fills] [--out DIR] [--chartmelogne PATH] [--screenshot FILE] [--no-launch]
+algomln view [RUN_DIR] [--data DIR]
 algomln --help | -h
 ```
 
@@ -104,6 +106,7 @@ cargo run -p algomln-cli -- run <strategy.algomln> [options]
 | `--replay <FILE>` | None | Replays recorded tick stream through the live candle builder and simulation engine. |
 | `--csv-tz <TZ>` | None | Timezone for legacy CSV timestamps (e.g. `Asia/Kolkata`). |
 | `--skip-bad` | Flag | Ignores malformed bars when reading from legacy CSV source. |
+| `--show` | Flag | Opens the backtest viewer window after the run completes (requires `--features viewer`). |
 
 ---
 
@@ -363,7 +366,45 @@ CSVs must contain headers: `ts` (Unix epoch seconds or ISO timestamp), `open`, `
 
 ---
 
-## 5. Environment Variables & Authentication
+## 5. Backtest Visualization (`algomln view` & `algomln chart`)
+
+### 5.1. `algomln view` (In-App Slint Backtest Viewer)
+Opens the interactive Slint + ChartMelogne backtest viewer for a completed run-output folder. Requires the `viewer` Cargo feature on `algomln-cli`.
+
+```bash
+cargo run -p algomln-cli --features viewer -- view [RUN_DIR] [--data <DIR>]
+```
+
+| Argument / Option | Default | Description |
+|---|---|---|
+| `[RUN_DIR]` | `run-output` | Path to the backtest run-output folder (`manifest.json`, `metrics.json`, `equity.csv`, `trades.csv`, `fills.csv`, `open_positions.json`). |
+| `--data <DIR>` | `data` | Root directory for Parquet candle partitions and `catalog.sqlite` (candles are loaded lazily per selected symbol). |
+
+You can also pass `--show` to `algomln run` when built with `--features viewer` to open the viewer immediately after a backtest completes.
+
+---
+
+### 5.2. `algomln chart` (Standalone `chartmelogne.exe` Export & Launcher)
+Exports a single symbol's candles and trade/fill markers from a multi-symbol run-output folder into `<RUN_DIR>/charts/<SYMBOL>/` (`candles.csv`, `markers.csv`, `chart.toml`) and launches `chartmelogne.exe`.
+
+```bash
+cargo run -p algomln-cli -- chart [RUN_DIR] [--data <DIR>] [--symbol <SYM>] [--source trades|fills] [--out <DIR>] [--chartmelogne <PATH>] [--screenshot <FILE>] [--no-launch]
+```
+
+| Argument / Option | Default | Description |
+|---|---|---|
+| `[RUN_DIR]` | `run-output` | Path to the backtest run-output folder. |
+| `--data <DIR>` | `data` | Root directory for Parquet candle partitions and `catalog.sqlite`. |
+| `--symbol <SYM>` | First symbol | Symbol to export and display (case-insensitive). |
+| `--source <trades\|fills>` | `trades` | Marker source (`trades.csv` entry/exit pairs or `fills.csv` individual fills). |
+| `--out <DIR>` | `<RUN_DIR>/charts` | Base directory for exported per-symbol chart bundles. |
+| `--chartmelogne <PATH>` | Auto-detected | Explicit path to `chartmelogne.exe` (falls back to `CHARTMELOGNE_BIN`, executable directory, or working directory). |
+| `--screenshot <FILE>` | None | Forward `--screenshot <FILE>` to `chartmelogne.exe` for headless PNG rendering. |
+| `--no-launch` | Flag | Export `candles.csv`, `markers.csv`, and `chart.toml` without launching `chartmelogne.exe`. |
+
+---
+
+## 6. Environment Variables & Authentication
 
 Connecting to the Dhan API requires access credentials. These can be set via environment variables or stored securely in your OS keychain.
 
@@ -372,6 +413,7 @@ Connecting to the Dhan API requires access credentials. These can be set via env
 | `DHAN_ACCESS_TOKEN` | Dhan API Bearer token (JWT). Required for `--live` feed and REST endpoints when not in keychain. |
 | `DHAN_CLIENT_ID` | Dhan 10-digit Client ID. |
 | `DHAN_API_BASE` | API base URL (default: `https://api.dhan.co/v2`). |
+| `CHARTMELOGNE_BIN` | Optional path to `chartmelogne.exe` used by `algomln chart`. |
 
 ### Keyring Alternative
 AlgoMLN also checks the OS keychain for credentials under:
