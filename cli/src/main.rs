@@ -1,4 +1,5 @@
 use algomln::sim::{self, DateRange, FeeModel, FileSource, GapPolicy, RunConfig, Timeframe};
+mod chart_cli;
 mod data_cli;
 mod index_cli;
 use chrono::{FixedOffset, NaiveDate, TimeZone};
@@ -15,9 +16,9 @@ fn main() -> ExitCode {
 }
 fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
-    let command = args.next().ok_or("usage: algomln run|data|index ...")?;
+    let command = args.next().ok_or("usage: algomln run|data|index|chart ...")?;
     if command == "--help" || command == "-h" {
-        println!("algomln run <strategy> [--data DIR] [--tf 1m] [--from DATE] [--to DATE] [--update --master CSV] [--allow-gaps] [--allow-unresolved] [--replay FILE] [--live] [--record FILE] [--mode ticker|quote] [--exec dry|sandbox|live]\nalgomln data <update|status|verify|import|bulk> [options]\nalgomln index <list|show|refresh> [options]");
+        println!("algomln run <strategy> [--data DIR] [--tf 1m] [--from DATE] [--to DATE] [--update --master CSV] [--allow-gaps] [--allow-unresolved] [--replay FILE] [--live] [--record FILE] [--mode ticker|quote] [--exec dry|sandbox|live]\nalgomln data <update|status|verify|import|bulk> [options]\nalgomln index <list|show|refresh> [options]\nalgomln chart [RUN_DIR] [--data DIR] [--symbol SYM] [--source trades|fills] [--out DIR] [--chartmelogne PATH] [--screenshot FILE] [--no-launch]");
         return Ok(());
     }
     if command == "data" {
@@ -26,9 +27,12 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     if command == "index" {
         return index_cli::main_entry(args.collect());
     }
+    if command == "chart" {
+        return chart_cli::main_entry(args.collect());
+    }
     if command != "run" {
         return Err(
-            "usage: algomln run <file.algomln> ... | algomln data <update|status|verify|import|bulk> | algomln index <list|show|refresh>"
+            "usage: algomln run <file.algomln> ... | algomln data <update|status|verify|import|bulk> | algomln index <list|show|refresh> | algomln chart [RUN_DIR] ..."
                 .into(),
         );
     }

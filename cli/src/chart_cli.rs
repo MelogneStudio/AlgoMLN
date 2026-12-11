@@ -1,0 +1,508 @@
+use algomln::indicators::Candle;
+use algomln::sim::{CandleSource, DateRange, Timeframe};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerSource {
+    Trades,
+    Fills,
+}
+
+impl MarkerSource {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "trades" => Ok(Self::Trades),
+            "fills" => Ok(Self::Fills),
+            other => Err(format!(
+                "invalid --source '{other}' (expected 'trades' or 'fills')"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunManifestInfo {
+    pub symbols: Vec<String>,
+    pub timeframe: Timeframe,
+    pub range: DateRange,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawManifest {
+    #[serde(default)]
+    symbols: Vec<String>,
+    #[serde(default)]
+    resolved_symbols: Vec<String>,
+    timeframe: Option<String>,
+    range: Option<RawRange>,
+    config: Option<RawManifestConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawManifestConfig {
+    timeframe: Option<String>,
+    range: Option<RawRange>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRange {
+    from: Option<i64>,
+    to: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TradeCsvRow {
+    symbol: String,
+    entry_ts: i64,
+    exit_ts: i64,
+    qty: i64,
+    avg_entry: String,
+    avg_exit: String,
+    net_pnl: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct FillCsvRow {
+    ts: i64,
+    symbol: String,
+    order_id: String,
+    side: String,
+    qty: i64,
+    price: String,
+}
+
+/// Entrypoint for `algomln chart`.
+pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "usage: algomln chart [RUN_DIR] [--data DIR] [--symbol SYM] [--source trades|fills] [--out DIR] [--chartmelogne PATH] [--screenshot FILE] [--no-launch]"
+        );
+        return Ok(());
+    }
+
+    let mut run_dir: Option<PathBuf> = None;
+    let mut opts = BTreeMap::new();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if !arg.starts_with("--") {
+            if run_dir.is_none() {
+                run_dir = Some(PathBuf::from(arg));
+                continue;
+            }
+            return Err(format!("unexpected argument {arg}").into());
+        }
+        if arg == "--no-launch" {
+            opts.insert(arg, "true".to_string());
+            continue;
+        }
+        if ![
+            "--data",
+            "--symbol",
+            "--source",
+            "--out",
+            "--chartmelogne",
+            "--screenshot",
+        ]
+        .contains(&arg.as_str())
+        {
+            return Err(format!("unknown option {arg}").into());
+        }
+        let val = it
+            .next()
+            .ok_or_else(|| format!("missing value for {arg}"))?;
+        opts.insert(arg, val);
+    }
+
+    let run_dir = run_dir.unwrap_or_else(|| PathBuf::from("run-output"));
+    let data_dir = PathBuf::from(opts.get("--data").map(String::as_str).unwrap_or("data"));
+    let source_kind = match opts.get("--source") {
+        Some(s) => MarkerSource::parse(s)?,
+        None => MarkerSource::Trades,
+    };
+
+    let manifest_path = run_dir.join("manifest.json");
+    let manifest_raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+    let manifest = parse_manifest(&manifest_raw)?;
+
+    let symbol = resolve_symbol(&manifest.symbols, opts.get("--symbol").map(String::as_str))?;
+    if manifest.symbols.len() > 1 && !opts.contains_key("--symbol") {
+        println!(
+            "multiple symbols in run ({}); showing {symbol} (pass --symbol <SYM> to choose another)",
+            manifest.symbols.join(", ")
+        );
+    }
+
+    let out_base = opts
+        .get("--out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| run_dir.join("charts"));
+    let chart_dir = out_base.join(&symbol);
+    fs::create_dir_all(&chart_dir)?;
+
+    let candles = load_symbol_candles(&data_dir, &symbol, manifest.timeframe, manifest.range)?;
+    if candles.is_empty() {
+        return Err(format!(
+            "no candles found for {symbol} ({}) in {}",
+            manifest.timeframe.as_str(),
+            data_dir.display()
+        )
+        .into());
+    }
+
+    let candles_path = chart_dir.join("candles.csv");
+    write_candles_csv(&candles_path, &candles)?;
+
+    let markers_path = chart_dir.join("markers.csv");
+    let marker_count = match source_kind {
+        MarkerSource::Trades => {
+            let trades_path = run_dir.join("trades.csv");
+            export_trade_markers_csv(&trades_path, &markers_path, &symbol)?
+        }
+        MarkerSource::Fills => {
+            let fills_path = run_dir.join("fills.csv");
+            export_fill_markers_csv(&fills_path, &markers_path, &symbol)?
+        }
+    };
+
+    let toml_path = chart_dir.join("chart.toml");
+    write_chart_manifest(&toml_path, &symbol, manifest.timeframe, marker_count > 0)?;
+
+    println!(
+        "exported {} candles and {} marker rows for {symbol} -> {}",
+        candles.len(),
+        marker_count,
+        toml_path.display()
+    );
+
+    if opts.contains_key("--no-launch") {
+        return Ok(());
+    }
+
+    let bin = find_chartmelogne_bin(opts.get("--chartmelogne").map(Path::new))?;
+    let mut cmd = Command::new(&bin);
+    cmd.arg(&toml_path);
+    if let Some(shot) = opts.get("--screenshot") {
+        cmd.arg("--screenshot").arg(shot);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to launch {}: {e}", bin.display()))?;
+    if !status.success() {
+        return Err(format!("chartmelogne exited with {status}").into());
+    }
+    Ok(())
+}
+
+/// Parse `manifest.json` from a backtest run-output folder.
+pub fn parse_manifest(raw: &str) -> Result<RunManifestInfo, String> {
+    let parsed: RawManifest =
+        serde_json::from_str(raw).map_err(|e| format!("invalid manifest.json: {e}"))?;
+
+    let symbols = if !parsed.resolved_symbols.is_empty() {
+        parsed.resolved_symbols
+    } else {
+        parsed.symbols
+    };
+    if symbols.is_empty() {
+        return Err("manifest.json contains no symbols".to_string());
+    }
+
+    let tf_str = parsed
+        .timeframe
+        .or_else(|| parsed.config.as_ref().and_then(|c| c.timeframe.clone()))
+        .ok_or_else(|| "manifest.json missing timeframe".to_string())?;
+    let timeframe = parse_manifest_timeframe(&tf_str)?;
+
+    let raw_range = parsed
+        .range
+        .or_else(|| parsed.config.and_then(|c| c.range));
+    let range = match raw_range {
+        Some(r) => DateRange {
+            from: r.from,
+            to: r.to,
+        },
+        None => DateRange::default(),
+    };
+
+    Ok(RunManifestInfo {
+        symbols,
+        timeframe,
+        range,
+    })
+}
+
+fn parse_manifest_timeframe(s: &str) -> Result<Timeframe, String> {
+    match s {
+        "M1" | "1m" => Ok(Timeframe::M1),
+        "M5" | "5m" => Ok(Timeframe::M5),
+        "M15" | "15m" => Ok(Timeframe::M15),
+        "M25" | "25m" => Ok(Timeframe::M25),
+        "M60" | "60m" => Ok(Timeframe::M60),
+        "D1" | "1d" => Ok(Timeframe::D1),
+        other => Err(format!("unsupported timeframe in manifest.json: '{other}'")),
+    }
+}
+
+/// Select the requested symbol (case-insensitive match against manifest symbols) or default to the first.
+pub fn resolve_symbol(symbols: &[String], requested: Option<&str>) -> Result<String, String> {
+    let Some(req) = requested else {
+        return symbols
+            .first()
+            .cloned()
+            .ok_or_else(|| "manifest.json contains no symbols".to_string());
+    };
+    symbols
+        .iter()
+        .find(|s| s.eq_ignore_ascii_case(req))
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "symbol '{req}' not in backtest run (available: {})",
+                symbols.join(", ")
+            )
+        })
+}
+
+fn load_symbol_candles(
+    data_dir: &Path,
+    symbol: &str,
+    tf: Timeframe,
+    range: DateRange,
+) -> Result<Vec<Candle>, Box<dyn std::error::Error>> {
+    let mut source = algomln_data::CatalogSource::new(
+        algomln_data::Store::new(data_dir),
+        data_dir.join("catalog.sqlite"),
+    );
+    source.warmup_bars = 0;
+    let stream = source.open(&[symbol.to_string()], tf, range)?;
+    let mut candles = Vec::new();
+    for item in stream {
+        let (_sym, candle) = item?;
+        candles.push(candle);
+    }
+    Ok(candles)
+}
+
+/// Write candles in ChartMelogne CSV format (`time,open,high,low,close,volume`).
+pub fn write_candles_csv(path: &Path, candles: &[Candle]) -> Result<(), std::io::Error> {
+    let file = File::create(path)?;
+    let mut w = BufWriter::new(file);
+    writeln!(w, "time,open,high,low,close,volume")?;
+    for c in candles {
+        writeln!(
+            w,
+            "{},{},{},{},{},{}",
+            c.timestamp,
+            c.open,
+            c.high,
+            c.low,
+            c.close,
+            c.volume.max(0.0).round() as u64
+        )?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// Filter `trades.csv` for `symbol` and write ChartMelogne entry/exit markers CSV.
+pub fn export_trade_markers_csv(
+    trades_csv: &Path,
+    out_csv: &Path,
+    symbol: &str,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut rdr = csv::Reader::from_path(trades_csv)
+        .map_err(|e| format!("failed to open {}: {e}", trades_csv.display()))?;
+    let mut w = BufWriter::new(File::create(out_csv)?);
+    writeln!(w, "entry_time,exit_time,entry_price,exit_price,side,id")?;
+    let mut count = 0usize;
+    for row in rdr.deserialize::<TradeCsvRow>() {
+        let r = row?;
+        if !r.symbol.eq_ignore_ascii_case(symbol) {
+            continue;
+        }
+        // ChartMelogne splits CSV lines by ',', so keep labels comma-free.
+        let label = format!("q{} {:+.2}", r.qty, r.net_pnl);
+        writeln!(
+            w,
+            "{},{},{},{},buy,{}",
+            r.entry_ts, r.exit_ts, r.avg_entry, r.avg_exit, label
+        )?;
+        count += 1;
+    }
+    w.flush()?;
+    Ok(count)
+}
+
+/// Filter `fills.csv` for `symbol` and write ChartMelogne point markers CSV.
+pub fn export_fill_markers_csv(
+    fills_csv: &Path,
+    out_csv: &Path,
+    symbol: &str,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut rdr = csv::Reader::from_path(fills_csv)
+        .map_err(|e| format!("failed to open {}: {e}", fills_csv.display()))?;
+    let mut w = BufWriter::new(File::create(out_csv)?);
+    writeln!(w, "time,kind,price,id")?;
+    let mut count = 0usize;
+    for row in rdr.deserialize::<FillCsvRow>() {
+        let r = row?;
+        if !r.symbol.eq_ignore_ascii_case(symbol) {
+            continue;
+        }
+        let kind = match r.side.trim().to_ascii_lowercase().as_str() {
+            "sell" | "short" => "sell",
+            _ => "buy",
+        };
+        let clean_id = r.order_id.replace(',', "_");
+        writeln!(w, "{},{},{},{} q{}", r.ts, kind, r.price, clean_id, r.qty)?;
+        count += 1;
+    }
+    w.flush()?;
+    Ok(count)
+}
+
+/// Write a ChartMelogne TOML manifest pointing to `candles.csv` and `markers.csv`.
+pub fn write_chart_manifest(
+    path: &Path,
+    symbol: &str,
+    tf: Timeframe,
+    has_markers: bool,
+) -> Result<(), std::io::Error> {
+    let mut content = format!(
+        "title = \"AlgoMLN - {} ({})\"\nsymbol = \"{}\"\n\n[candles]\npath = \"candles.csv\"\n",
+        symbol,
+        tf.as_str(),
+        symbol
+    );
+    if has_markers {
+        content.push_str("\n[[markers]]\npath = \"markers.csv\"\n");
+    }
+    fs::write(path, content)
+}
+
+fn find_chartmelogne_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        if p.exists() {
+            return Ok(p.to_path_buf());
+        }
+        return Err(format!("chartmelogne binary not found at {}", p.display()));
+    }
+    if let Ok(env_path) = std::env::var("CHARTMELOGNE_BIN") {
+        let p = PathBuf::from(&env_path);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("chartmelogne.exe");
+            if candidate.exists() {
+                return Ok(candidate);
+            }
+        }
+    }
+    let cwd_candidate = PathBuf::from("chartmelogne.exe");
+    if cwd_candidate.exists() {
+        return Ok(std::env::current_dir()
+            .map(|d| d.join("chartmelogne.exe"))
+            .unwrap_or(cwd_candidate));
+    }
+    Err(
+        "chartmelogne.exe not found (pass --chartmelogne <PATH>, set CHARTMELOGNE_BIN, or place chartmelogne.exe in the working directory)"
+            .to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_manifest_reads_symbols_tf_and_range() {
+        let raw = r#"{
+            "config": { "timeframe": "M1", "range": { "from": 1735669800, "to": 1736101799 } },
+            "range": { "from": 1735669800, "to": 1736101799 },
+            "symbols": ["RELIANCE", "TCS"],
+            "timeframe": "M1"
+        }"#;
+        let info = parse_manifest(raw).unwrap();
+        assert_eq!(info.symbols, vec!["RELIANCE", "TCS"]);
+        assert_eq!(info.timeframe, Timeframe::M1);
+        assert_eq!(info.range.from, Some(1735669800));
+        assert_eq!(info.range.to, Some(1736101799));
+    }
+
+    #[test]
+    fn test_resolve_symbol_defaults_to_first_and_rejects_unknown() {
+        let syms = vec!["RELIANCE".to_string(), "TCS".to_string()];
+        assert_eq!(resolve_symbol(&syms, None).unwrap(), "RELIANCE");
+        assert_eq!(resolve_symbol(&syms, Some("tcs")).unwrap(), "TCS");
+        assert!(resolve_symbol(&syms, Some("INFY")).is_err());
+    }
+
+    #[test]
+    fn test_export_trade_markers_filters_by_symbol() {
+        let dir = std::env::temp_dir().join("algomln_chart_test_trades");
+        fs::create_dir_all(&dir).unwrap();
+        let trades_csv = dir.join("trades.csv");
+        let out_csv = dir.join("markers.csv");
+
+        fs::write(
+            &trades_csv,
+            concat!(
+                "symbol,entry_ts,exit_ts,qty,avg_entry,avg_entry_paise,avg_exit,avg_exit_paise,fees,fees_paise,net_pnl,net_pnl_paise,exit_reason\n",
+                "RELIANCE,1735703340,1735703460,1,1215.6,121560,1215.9,121590,0.0,0,0.3,30,\"Rule(\"\"rule_2\"\")\"\n",
+                "TCS,1735704720,1735704780,1,4101.0,410100,4095.7,409570,0.0,0,-5.3,-530,\"Rule(\"\"rule_2\"\")\"\n"
+            ),
+        )
+        .unwrap();
+
+        let count = export_trade_markers_csv(&trades_csv, &out_csv, "TCS").unwrap();
+        assert_eq!(count, 1);
+        let written = fs::read_to_string(&out_csv).unwrap();
+        assert_eq!(
+            written.lines().collect::<Vec<_>>(),
+            vec![
+                "entry_time,exit_time,entry_price,exit_price,side,id",
+                "1735704720,1735704780,4101.0,4095.7,buy,q1 -5.30",
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_export_fill_markers_filters_by_symbol() {
+        let dir = std::env::temp_dir().join("algomln_chart_test_fills");
+        fs::create_dir_all(&dir).unwrap();
+        let fills_csv = dir.join("fills.csv");
+        let out_csv = dir.join("markers.csv");
+
+        fs::write(
+            &fills_csv,
+            concat!(
+                "ts,symbol,order_id,side,qty,price,price_paise,fees,fees_paise,reason\n",
+                "1735703340,RELIANCE,trader-1,Buy,1,1215.6,121560,0.0,0,\"Rule(\"\"rule_1\"\")\"\n",
+                "1735704780,TCS,trader-12,Sell,2,4095.7,409570,0.0,0,\"Rule(\"\"rule_2\"\")\"\n"
+            ),
+        )
+        .unwrap();
+
+        let count = export_fill_markers_csv(&fills_csv, &out_csv, "RELIANCE").unwrap();
+        assert_eq!(count, 1);
+        let written = fs::read_to_string(&out_csv).unwrap();
+        assert_eq!(
+            written.lines().collect::<Vec<_>>(),
+            vec![
+                "time,kind,price,id",
+                "1735703340,buy,1215.6,trader-1 q1",
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
