@@ -704,7 +704,7 @@ fn parse_backtest(raw: Option<JsonValue>, errors: &mut Vec<Diagnostic>) -> Optio
     }
 }
 
-fn emit_combination_warnings(caps: &Capabilities, warnings: &mut Vec<Diagnostic>) {
+pub fn emit_combination_warnings(caps: &Capabilities, warnings: &mut Vec<Diagnostic>) {
     if caps.api_access.is_some() && caps.portfolio_read.is_some() {
         warnings.push(
             Diagnostic::warning(

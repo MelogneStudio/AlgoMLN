@@ -13,6 +13,7 @@ pub mod key_store;
 pub mod loader;
 pub mod manifest;
 pub mod market_data;
+pub mod observability;
 pub mod portfolio;
 pub mod runtime;
 pub mod sandbox;
@@ -64,6 +65,12 @@ pub use manifest::{
     MAX_MODULE_BYTES, SUPPORTED_SCHEMA,
 };
 pub use market_data::{MarketCandle, MarketDataService, MarketGap, MarketTick, MAX_HISTORY_BARS};
+pub use observability::{
+    apply_slow_choice, check_update_consent, format_install_prompt, plan_backtest_plugins,
+    BacktestPlan, ConsentDecision, PluginRunMode, PluginStats, QuarantineTracker, RunPluginRecord,
+    SkipDefaultValue, SlowMeterConfig, SlowPluginAlert, SlowPluginChoice, SlowPluginMeter,
+    StrategyPluginRef,
+};
 pub use portfolio::{PortfolioService, PortfolioSnapshot, PositionRecord};
 pub use runtime::{read_guest_bytes, write_guest_bytes, CallKind, PluginHost, PluginState};
 pub use sandbox::{
