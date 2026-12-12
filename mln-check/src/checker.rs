@@ -1848,10 +1848,26 @@ impl<'a> Checker<'a> {
             .iter()
             .map(|p| (p.name, p.default.is_some()))
             .collect();
-        let Some(bound) =
-            self.bind_call_args(op.name, &params, args, span, ambient, self_assign_target)
-        else {
-            return self.err_expr(span);
+        // Support legacy 4-positional-arg `atr(high, low, close, n)` alongside `atr(n, ...)`.
+        let bound = if op.name == "atr"
+            && args.len() == 4
+            && args.iter().all(|a| a.name.is_none())
+            && matches!(args[3].value, Expr::Num { .. })
+            && !matches!(args[0].value, Expr::Num { .. })
+        {
+            vec![
+                Some(&args[3].value),
+                Some(&args[0].value),
+                Some(&args[1].value),
+                Some(&args[2].value),
+            ]
+        } else {
+            let Some(b) =
+                self.bind_call_args(op.name, &params, args, span, ambient, self_assign_target)
+            else {
+                return self.err_expr(span);
+            };
+            b
         };
 
         if op.name == "weighted_score" {

@@ -354,7 +354,7 @@ fn t3_10_first_non_nan_index_equals_declared_warmup_for_every_op() {
             "ema" => op.warmup.compute(&[None, Some(12)]),
             "rma" | "rsi" => op.warmup.compute(&[None, Some(14)]),
             "wma" => op.warmup.compute(&[None, Some(10)]),
-            "atr" => op.warmup.compute(&[None, None, None, Some(14)]),
+            "atr" => op.warmup.compute(&[Some(14), None, None, None]),
             "macd" => op.warmup.compute(&[None, Some(12), Some(26), Some(9)]),
             "crossover" | "crossunder" => 26, // ema(26) warmup 25 + crossover warmup 1
             _ => op.warmup.compute(&[]),
@@ -884,4 +884,32 @@ fn empty_bars_and_length_mismatch_errors() {
     let err = eval_source_oracle("entry = close > open\nexit = false", &mismatch)
         .expect_err("unequal series lengths must return LengthMismatch");
     assert_eq!(err, ExecError::LengthMismatch);
+}
+
+#[test]
+fn atr_ergonomics_matches_explicit_series_and_legacy_order() {
+    let bars = load_bars();
+    let src = "\
+a_def = atr()
+a_n = atr(14)
+a_kw = atr(14, high=high, low=low, close=close)
+a_leg = atr(high, low, close, 14)
+entry = a_n > 0
+exit = false
+";
+    let (graph, out) = eval_source_oracle(src, &bars).expect("eval atr forms");
+    let get = |name: &str| -> &[f64] {
+        let id = graph.bindings.iter().find(|(k, _)| k == name).unwrap().1;
+        out.node_num(id).unwrap()
+    };
+    let a_def = get("a_def");
+    let a_n = get("a_n");
+    let a_kw = get("a_kw");
+    let a_leg = get("a_leg");
+    assert_eq!(a_def.len(), 5000);
+    for i in 0..a_def.len() {
+        assert_eq!(a_def[i].to_bits(), a_n[i].to_bits(), "atr() vs atr(14) at {i}");
+        assert_eq!(a_kw[i].to_bits(), a_n[i].to_bits(), "kw vs atr(14) at {i}");
+        assert_eq!(a_leg[i].to_bits(), a_n[i].to_bits(), "legacy vs atr(14) at {i}");
+    }
 }

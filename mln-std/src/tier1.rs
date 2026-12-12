@@ -187,24 +187,24 @@ const P_TR: &[ParamSpec] = &[
 
 const P_ATR: &[ParamSpec] = &[
     ParamSpec {
+        name: "n",
+        ty: ParamTy::ConstPosInt,
+        default: Some(ParamDefault::Int(14)),
+    },
+    ParamSpec {
         name: "high",
         ty: ParamTy::Num,
-        default: None,
+        default: Some(ParamDefault::Series(SeriesDefault::High)),
     },
     ParamSpec {
         name: "low",
         ty: ParamTy::Num,
-        default: None,
+        default: Some(ParamDefault::Series(SeriesDefault::Low)),
     },
     ParamSpec {
         name: "close",
         ty: ParamTy::Num,
-        default: None,
-    },
-    ParamSpec {
-        name: "n",
-        ty: ParamTy::ConstPosInt,
-        default: Some(ParamDefault::Int(14)),
+        default: Some(ParamDefault::Series(SeriesDefault::Close)),
     },
 ];
 
@@ -603,11 +603,11 @@ pub const TIER1_OPS: &[OpSpec] = &[
         "atr",
         P_ATR,
         ReturnTy::Num,
-        WarmupRule::TrPlusParamMinusOne(3),
+        WarmupRule::TrPlusParamMinusOne(0),
         48,
         CostClass::Constant,
         NanRule::Stateful,
-        "atr(high, low, close, 14)",
+        "atr(14)",
         "tests/fixtures/ref/atr.csv"
     ),
     op!(

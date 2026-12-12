@@ -753,7 +753,21 @@ impl<'a> Lowerer<'a> {
         ambient: Tf,
     ) -> Result<IrValue, IrError> {
         let param_names: Vec<&str> = op.params.iter().map(|p| p.name).collect();
-        let bound = bind_call_args(&param_names, args)?;
+        let bound = if op.name == "atr"
+            && args.len() == 4
+            && args.iter().all(|a| a.name.is_none())
+            && matches!(args[3].value, Expr::Num { .. })
+            && !matches!(args[0].value, Expr::Num { .. })
+        {
+            vec![
+                Some(&args[3].value),
+                Some(&args[0].value),
+                Some(&args[1].value),
+                Some(&args[2].value),
+            ]
+        } else {
+            bind_call_args(&param_names, args)?
+        };
 
         if op.name == "weighted_score" {
             if self.in_score_block {
