@@ -1261,14 +1261,14 @@ fn scheduler_loop(
                             *ct += 1;
                             if *ct >= 3 {
                                 *slot.state.lock().unwrap() = PluginState::Faulted;
-                            }
-                            if quarantine
-                                .lock()
-                                .unwrap()
-                                .record_fault(&plugin_id, clock.now_ms())
-                                .is_some()
-                            {
-                                *slot.state.lock().unwrap() = PluginState::Quarantined;
+                                if quarantine
+                                    .lock()
+                                    .unwrap()
+                                    .record_fault(&plugin_id, clock.now_ms())
+                                    .is_some()
+                                {
+                                    *slot.state.lock().unwrap() = PluginState::Quarantined;
+                                }
                             }
                         }
                         Err(_) => {
