@@ -770,8 +770,13 @@ impl<'a> Lowerer<'a> {
         for (idx, param) in op.params.iter().enumerate() {
             match param.ty {
                 ParamTy::Num | ParamTy::Bool => {
-                    let arg_expr = bound[idx].ok_or(IrError::Unsupported("missing arg"))?;
-                    let val = self.lower_expr(arg_expr, ambient)?;
+                    let val = if let Some(arg_expr) = bound[idx] {
+                        self.lower_expr(arg_expr, ambient)?
+                    } else if let Some(mln_std::ParamDefault::Series(sf)) = param.default {
+                        self.lower_series_default(sf, ambient)
+                    } else {
+                        return Err(IrError::Unsupported("missing arg"));
+                    };
                     inputs.push(val.node);
                     input_clocks.push(val.clock);
                 }
@@ -855,6 +860,62 @@ impl<'a> Lowerer<'a> {
             clock,
             const_val: None,
         })
+    }
+
+    fn lower_series_default(&mut self, sf: mln_std::SeriesDefault, ambient: Tf) -> IrValue {
+        let clock = self.clock_from_tf(ambient);
+        let mk_series = |this: &mut Self, field: SeriesField| -> NodeId {
+            this.intern_node(IrOp::Series(field), Vec::new(), Vec::new(), clock, IrTy::Num)
+        };
+        let node = match sf {
+            mln_std::SeriesDefault::Open => mk_series(self, SeriesField::Open),
+            mln_std::SeriesDefault::High => mk_series(self, SeriesField::High),
+            mln_std::SeriesDefault::Low => mk_series(self, SeriesField::Low),
+            mln_std::SeriesDefault::Close => mk_series(self, SeriesField::Close),
+            mln_std::SeriesDefault::Volume => mk_series(self, SeriesField::Volume),
+            mln_std::SeriesDefault::Typical => {
+                let h = mk_series(self, SeriesField::High);
+                let l = mk_series(self, SeriesField::Low);
+                let c = mk_series(self, SeriesField::Close);
+                let hl = self.intern_node(
+                    IrOp::Binary(mln_lang::BinOp::Add),
+                    vec![h, l],
+                    Vec::new(),
+                    clock,
+                    IrTy::Num,
+                );
+                let hlc = self.intern_node(
+                    IrOp::Binary(mln_lang::BinOp::Add),
+                    vec![hl, c],
+                    Vec::new(),
+                    clock,
+                    IrTy::Num,
+                );
+                let three = self.intern_node(
+                    IrOp::Const(IrConst::Dec {
+                        value: rust_decimal::Decimal::from(3),
+                        pct: false,
+                    }),
+                    Vec::new(),
+                    Vec::new(),
+                    IrClock::Constant,
+                    IrTy::Num,
+                );
+                self.intern_node(
+                    IrOp::Binary(mln_lang::BinOp::Div),
+                    vec![hlc, three],
+                    Vec::new(),
+                    clock,
+                    IrTy::Num,
+                )
+            }
+        };
+        IrValue {
+            node,
+            ty: IrTy::Num,
+            clock,
+            const_val: None,
+        }
     }
 
     fn lower_attr(&mut self, base: &'a Expr, attr: &str, ambient: Tf) -> Result<IrValue, IrError> {

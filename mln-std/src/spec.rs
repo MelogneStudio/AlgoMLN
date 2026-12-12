@@ -21,6 +21,17 @@ pub enum ParamTy {
     ConstStr,
 }
 
+/// Default candle series for an omitted `ParamTy::Num` parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeriesDefault {
+    Open,
+    High,
+    Low,
+    Close,
+    Volume,
+    Typical,
+}
+
 /// Default value for an optional operator parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamDefault {
@@ -28,6 +39,7 @@ pub enum ParamDefault {
     Dec(i64, u32), // mantissa, scale (e.g. 2.0 => (20, 1))
     Bool(bool),
     Str(&'static str),
+    Series(SeriesDefault),
 }
 
 impl ParamDefault {
@@ -36,7 +48,7 @@ impl ParamDefault {
         match self {
             ParamDefault::Int(v) => Some(Decimal::from(v)),
             ParamDefault::Dec(m, s) => Some(Decimal::new(m, s)),
-            ParamDefault::Bool(_) | ParamDefault::Str(_) => None,
+            ParamDefault::Bool(_) | ParamDefault::Str(_) | ParamDefault::Series(_) => None,
         }
     }
 }

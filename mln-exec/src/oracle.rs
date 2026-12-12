@@ -7,10 +7,10 @@ use mln_ir::{
 use mln_lang::{parse, BinOp, CmpOp, UnOp};
 use mln_std::eval::{
     clean, op_abs, op_atr, op_base_detect, op_bollinger, op_clamp, op_corr, op_cov, op_crossover,
-    op_crossunder, op_cumsum, op_diff, op_ema, op_exp, op_highest, op_last, op_linreg_intercept,
-    op_linreg_slope, op_log, op_lowest, op_macd, op_max, op_mean, op_min, op_mod, op_nr,
-    op_pct_change, op_percentile_rank, op_rma, op_rsi, op_since, op_sma, op_sqrt, op_std, op_sum,
-    op_tr, op_var, op_where, op_wma, op_zigzag, safe_div,
+    op_crossunder, op_cumsum, op_cumsum_since, op_diff, op_ema, op_exp, op_highest, op_last,
+    op_linreg_intercept, op_linreg_slope, op_log, op_lowest, op_macd, op_max, op_mean, op_min,
+    op_mod, op_nr, op_pct_change, op_percentile_rank, op_rma, op_rsi, op_since, op_sma, op_sqrt,
+    op_std, op_sum, op_tr, op_var, op_vwap, op_where, op_wma, op_zigzag, safe_div,
 };
 use mln_std::TriBool;
 use rust_decimal::prelude::ToPrimitive;
@@ -607,6 +607,19 @@ fn eval_builtin(
             values,
             input(node, 0)?,
         )?))),
+        "cumsum_since" => Ok(ValueSeries::Num(op_cumsum_since(
+            get_bool(values, input(node, 0)?)?,
+            get_num(values, input(node, 1)?)?,
+        ))),
+        "vwap" => {
+            let price = get_num(values, input(node, 0)?)?;
+            let vol = get_num(values, input(node, 1)?)?;
+            let mut session_start = vec![false; price.len()];
+            if !session_start.is_empty() {
+                session_start[0] = true;
+            }
+            Ok(ValueSeries::Num(op_vwap(price, vol, &session_start)))
+        }
         "sum" => Ok(ValueSeries::Num(op_sum(
             get_num(values, input(node, 0)?)?,
             const_usize(node, 0)?,

@@ -219,6 +219,45 @@ pub fn op_cumsum(x: &[f64]) -> Vec<f64> {
     out
 }
 
+pub fn op_cumsum_since(reset: &[TriBool], x: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(x.len());
+    let mut acc = 0.0_f64;
+    for (r, &v) in reset.iter().zip(x.iter()) {
+        if *r == TriBool::True {
+            acc = 0.0;
+        }
+        if v.is_finite() {
+            acc += v;
+            out.push(clean(acc));
+        } else {
+            out.push(f64::NAN);
+        }
+    }
+    out
+}
+
+pub fn op_vwap(price: &[f64], vol: &[f64], session_start: &[bool]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(price.len());
+    let mut pv = 0.0_f64;
+    let mut v_sum = 0.0_f64;
+    for i in 0..price.len() {
+        if session_start.get(i).copied().unwrap_or(false) {
+            pv = 0.0;
+            v_sum = 0.0;
+        }
+        let p = price[i];
+        let v = vol[i];
+        if p.is_finite() && v.is_finite() {
+            pv += p * v;
+            v_sum += v;
+            out.push(if v_sum > 0.0 { clean(pv / v_sum) } else { f64::NAN });
+        } else {
+            out.push(f64::NAN);
+        }
+    }
+    out
+}
+
 fn rolling_window<F>(x: &[f64], n: usize, mut f: F) -> Vec<f64>
 where
     F: FnMut(&[f64]) -> f64,

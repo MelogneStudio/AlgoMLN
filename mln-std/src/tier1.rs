@@ -1,6 +1,6 @@
 use crate::spec::{
     BacktestSupport, CostClass, NanRule, OpRegistry, OpSpec, ParamDefault, ParamSpec, ParamTy,
-    ReturnTy, WarmupRule,
+    ReturnTy, SeriesDefault, WarmupRule,
 };
 
 const P_X: &[ParamSpec] = &[ParamSpec {
@@ -8,6 +8,32 @@ const P_X: &[ParamSpec] = &[ParamSpec {
     ty: ParamTy::Num,
     default: None,
 }];
+
+const P_RESET_X: &[ParamSpec] = &[
+    ParamSpec {
+        name: "reset",
+        ty: ParamTy::Bool,
+        default: None,
+    },
+    ParamSpec {
+        name: "x",
+        ty: ParamTy::Num,
+        default: None,
+    },
+];
+
+const P_VWAP: &[ParamSpec] = &[
+    ParamSpec {
+        name: "price",
+        ty: ParamTy::Num,
+        default: Some(ParamDefault::Series(SeriesDefault::Typical)),
+    },
+    ParamSpec {
+        name: "vol",
+        ty: ParamTy::Num,
+        default: Some(ParamDefault::Series(SeriesDefault::Volume)),
+    },
+];
 
 const P_AB: &[ParamSpec] = &[
     ParamSpec {
@@ -702,6 +728,28 @@ pub const TIER1_OPS: &[OpSpec] = &[
 
 /// Phase 6 scoring and VCP operators (`zigzag`, `nr`, `base_detect`, `last`, `weighted_score`).
 pub const PHASE6_OPS: &[OpSpec] = &[
+    op!(
+        "cumsum_since",
+        P_RESET_X,
+        ReturnTy::Num,
+        WarmupRule::Fixed(0),
+        16,
+        CostClass::Constant,
+        NanRule::Stateful,
+        "cumsum_since(close > open, volume)",
+        ""
+    ),
+    op!(
+        "vwap",
+        P_VWAP,
+        ReturnTy::Num,
+        WarmupRule::Fixed(0),
+        32,
+        CostClass::Constant,
+        NanRule::Stateful,
+        "vwap()",
+        ""
+    ),
     op!(
         "zigzag",
         P_ZIGZAG,

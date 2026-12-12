@@ -658,6 +658,61 @@ impl CumsumState {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CumsumSinceState {
+    acc: f64,
+}
+
+impl CumsumSinceState {
+    pub fn new() -> Self {
+        Self { acc: 0.0 }
+    }
+
+    pub fn step(&mut self, reset: TriBool, x: f64) -> f64 {
+        if reset == TriBool::True {
+            self.acc = 0.0;
+        }
+        if x.is_finite() {
+            self.acc += x;
+            clean(self.acc)
+        } else {
+            f64::NAN
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VwapState {
+    prev_day: Option<i64>,
+    pv: f64,
+    v: f64,
+}
+
+impl VwapState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn step(&mut self, day_bucket: i64, price: f64, vol: f64) -> f64 {
+        if self.prev_day != Some(day_bucket) {
+            self.prev_day = Some(day_bucket);
+            self.pv = 0.0;
+            self.v = 0.0;
+        }
+        if price.is_finite() && vol.is_finite() {
+            self.pv += price * vol;
+            self.v += vol;
+            if self.v > 0.0 {
+                clean(self.pv / self.v)
+            } else {
+                f64::NAN
+            }
+        } else {
+            f64::NAN
+        }
+    }
+}
+
 /// Crossover / crossunder state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrossState {
@@ -749,6 +804,8 @@ pub(crate) enum NodeState {
     Diff(LagRing<f64>),
     PctChange(LagRing<f64>),
     Cumsum(CumsumState),
+    CumsumSince(CumsumSinceState),
+    Vwap(VwapState),
     Sum(TwoStackWindow<SumSummary>),
     Stats(TwoStackWindow<StatsSummary>),
     Ewm(EwmState),

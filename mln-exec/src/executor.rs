@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 use mln_check::Tf;
-use mln_lang::{BinOp, CmpOp, UnOp};
+use mln_lang::{BinOp, CmpOp, TfUnit, UnOp};
 use mln_std::eval::{clean, safe_div};
 use mln_std::TriBool;
 use rust_decimal::prelude::ToPrimitive;
@@ -14,9 +14,10 @@ use crate::rolling::{
 };
 use crate::scoring::{ScoreEvaluator, ScoreRecord};
 use crate::state::{
-    validate_bar, validate_bar_allowing_nans, AtrState, Bar, BarOutput, CrossState, CumsumState,
-    EwmState, ExecutorSnapshot, MacdState, NodeState, NodeVal, PositionSide, PositionView,
-    RsiState, SessionCalendar, SinceState, SymbolState, TfTracker, TrState,
+    validate_bar, validate_bar_allowing_nans, AtrState, Bar, BarOutput, CrossState,
+    CumsumSinceState, CumsumState, EwmState, ExecutorSnapshot, MacdState, NodeState, NodeVal,
+    PositionSide, PositionView, RsiState, SessionCalendar, SinceState, SymbolState, TfTracker,
+    TrState, VwapState,
 };
 use mln_ir::{
     IrClock, IrConst, IrExecStep, IrGraph, IrNode, IrOp, IrPortfolio, IrReset, IrScoreClauseKind,
@@ -51,6 +52,8 @@ enum CompiledOp {
     Diff(usize),
     PctChange(usize),
     Cumsum(usize),
+    CumsumSince { reset: usize, x: usize },
+    Vwap { price: usize, vol: usize },
     Sum(usize),
     Mean(usize),
     Std(usize),
@@ -781,6 +784,7 @@ impl Executor {
             pos: &pos,
             symbol_states: &[],
             state_slots: &[],
+            calendar: self.calendar,
         };
         for i in 0..self.ops.len() {
             self.vals[i] = eval_compiled(
@@ -824,6 +828,7 @@ impl Executor {
                                 pos: &tracker.last_pos,
                                 symbol_states: &tracker.completed_symbols,
                                 state_slots,
+                                calendar: self.calendar,
                             };
                             for &nidx in &tracker.node_indices {
                                 let val = eval_compiled(
@@ -869,6 +874,7 @@ impl Executor {
                                 pos: &pos,
                                 symbol_states: &self.symbol_states,
                                 state_slots: &self.state_slots,
+                                calendar: self.calendar,
                             };
                             eval_compiled(
                                 self.ops[i],
@@ -931,6 +937,7 @@ impl Executor {
                                         pos: &pos,
                                         symbol_states: &self.symbol_states,
                                         state_slots: &self.state_slots,
+                                        calendar: self.calendar,
                                     };
                                     eval_compiled(
                                         self.ops[nidx],
@@ -1005,6 +1012,7 @@ struct EvalInput<'a> {
     pos: &'a PositionView,
     symbol_states: &'a [SymbolState],
     state_slots: &'a [NodeVal],
+    calendar: SessionCalendar,
 }
 
 fn eval_compiled(
@@ -1262,6 +1270,25 @@ fn eval_compiled(
                 return NodeVal::Num(f64::NAN);
             };
             NodeVal::Num(st.step(cur))
+        }
+        CompiledOp::CumsumSince { reset, x } => {
+            let r = bool_at(vals, reset);
+            let cur = num_at(vals, x);
+            let NodeState::CumsumSince(st) = state else {
+                return NodeVal::Num(f64::NAN);
+            };
+            NodeVal::Num(st.step(r, cur))
+        }
+        CompiledOp::Vwap { price, vol } => {
+            let p = num_at(vals, price);
+            let v = num_at(vals, vol);
+            let NodeState::Vwap(st) = state else {
+                return NodeVal::Num(f64::NAN);
+            };
+            let day_bucket = input
+                .calendar
+                .bucket(input.bar.timestamp, Tf::new(1, TfUnit::Day));
+            NodeVal::Num(st.step(day_bucket, p, v))
         }
         CompiledOp::Sum(x) => {
             let cur = num_at(vals, x);
@@ -1893,6 +1920,26 @@ fn compile_builtin(
             Ok((
                 CompiledOp::Cumsum(num(0)?),
                 NodeState::Cumsum(CumsumState::new()),
+                init,
+            ))
+        }
+        "cumsum_since" => {
+            expect_ty(node, IrTy::Num)?;
+            let reset = bool_in(0)?;
+            let x = num(1)?;
+            Ok((
+                CompiledOp::CumsumSince { reset, x },
+                NodeState::CumsumSince(CumsumSinceState::new()),
+                init,
+            ))
+        }
+        "vwap" => {
+            expect_ty(node, IrTy::Num)?;
+            let price = num(0)?;
+            let vol = num(1)?;
+            Ok((
+                CompiledOp::Vwap { price, vol },
+                NodeState::Vwap(VwapState::new()),
                 init,
             ))
         }
