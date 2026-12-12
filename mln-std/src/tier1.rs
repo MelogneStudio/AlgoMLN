@@ -740,6 +740,17 @@ pub const PHASE6_OPS: &[OpSpec] = &[
         ""
     ),
     op!(
+        "highest_since",
+        P_RESET_X,
+        ReturnTy::Num,
+        WarmupRule::Fixed(0),
+        16,
+        CostClass::Constant,
+        NanRule::Stateful,
+        "highest_since(crossover(ema(close, 9), ema(close, 21)), high)",
+        ""
+    ),
+    op!(
         "vwap",
         P_VWAP,
         ReturnTy::Num,

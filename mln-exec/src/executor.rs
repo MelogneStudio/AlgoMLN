@@ -15,9 +15,9 @@ use crate::rolling::{
 use crate::scoring::{ScoreEvaluator, ScoreRecord};
 use crate::state::{
     validate_bar, validate_bar_allowing_nans, AtrState, Bar, BarOutput, CrossState,
-    CumsumSinceState, CumsumState, EwmState, ExecutorSnapshot, MacdState, NodeState, NodeVal,
-    PositionSide, PositionView, RsiState, SessionCalendar, SinceState, SymbolState, TfTracker,
-    TrState, VwapState,
+    CumsumSinceState, CumsumState, EwmState, ExecutorSnapshot, HighestSinceState, MacdState,
+    NodeState, NodeVal, PositionSide, PositionView, RsiState, SessionCalendar, SinceState,
+    SymbolState, TfTracker, TrState, VwapState,
 };
 use mln_ir::{
     IrClock, IrConst, IrExecStep, IrGraph, IrNode, IrOp, IrPortfolio, IrReset, IrScoreClauseKind,
@@ -53,6 +53,7 @@ enum CompiledOp {
     PctChange(usize),
     Cumsum(usize),
     CumsumSince { reset: usize, x: usize },
+    HighestSince { reset: usize, x: usize },
     Vwap { price: usize, vol: usize },
     Sum(usize),
     Mean(usize),
@@ -1279,6 +1280,14 @@ fn eval_compiled(
             };
             NodeVal::Num(st.step(r, cur))
         }
+        CompiledOp::HighestSince { reset, x } => {
+            let r = bool_at(vals, reset);
+            let cur = num_at(vals, x);
+            let NodeState::HighestSince(st) = state else {
+                return NodeVal::Num(f64::NAN);
+            };
+            NodeVal::Num(st.step(r, cur))
+        }
         CompiledOp::Vwap { price, vol } => {
             let p = num_at(vals, price);
             let v = num_at(vals, vol);
@@ -1930,6 +1939,16 @@ fn compile_builtin(
             Ok((
                 CompiledOp::CumsumSince { reset, x },
                 NodeState::CumsumSince(CumsumSinceState::new()),
+                init,
+            ))
+        }
+        "highest_since" => {
+            expect_ty(node, IrTy::Num)?;
+            let reset = bool_in(0)?;
+            let x = num(1)?;
+            Ok((
+                CompiledOp::HighestSince { reset, x },
+                NodeState::HighestSince(HighestSinceState::new()),
                 init,
             ))
         }

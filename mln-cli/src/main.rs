@@ -3,7 +3,10 @@ use std::fs;
 use std::process;
 
 use mln_check::CheckConfig;
-use mln_cli::{check_source, dump_ir_source, format_source_cmd, run_source_on_bars};
+use mln_cli::{
+    check_source, dump_ir_source, format_source_cmd, hash_outputs, run_source_on_bars,
+    run_source_timed,
+};
 use mln_exec::Bar;
 use mln_lang::{render, Severity};
 
@@ -65,30 +68,148 @@ fn main() {
         }
         "run" => {
             let no_opt = args.iter().any(|a| a == "--no-opt");
-            let Some(path) = args.iter().skip(1).find(|a| !a.starts_with("--")) else {
+            let timings = args.iter().any(|a| a == "--timings");
+            let mut csv_path: Option<String> = None;
+            let mut out_path: Option<String> = None;
+            let mut strategy_path: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--no-opt" | "--timings" => {}
+                    "--csv" => {
+                        i += 1;
+                        csv_path = args.get(i).cloned();
+                    }
+                    "--out" => {
+                        i += 1;
+                        out_path = args.get(i).cloned();
+                    }
+                    s if !s.starts_with("--") && strategy_path.is_none() => {
+                        strategy_path = Some(s.to_string());
+                    }
+                    other => {
+                        eprintln!("unknown option: {other}");
+                        process::exit(2);
+                    }
+                }
+                i += 1;
+            }
+            let Some(path) = strategy_path else {
                 print_usage();
                 process::exit(2);
             };
-            let src = read_file(path);
-            let sample_bars: Vec<Bar> = (0..10)
-                .map(|i| Bar {
-                    open: 100.0 + i as f64,
-                    high: 102.0 + i as f64,
-                    low: 99.0 + i as f64,
-                    close: 101.0 + i as f64,
-                    volume: 1000.0,
-                    timestamp: (i + 1) * 60,
-                })
-                .collect();
-            match run_source_on_bars(&src, &sample_bars, !no_opt, &cfg) {
-                Ok(out) => {
-                    for (i, b) in out.iter().enumerate() {
-                        println!("bar {i}: entry={:?} exit={:?}", b.entry, b.exit);
+            let src = read_file(&path);
+            let t_load = std::time::Instant::now();
+            let bars: Vec<Bar> = if let Some(ref cp) = csv_path {
+                let raw = read_file(cp);
+                let mut out_bars = Vec::new();
+                for (ln, line) in raw.lines().enumerate() {
+                    if ln == 0 && (line.starts_with("ts,") || line.starts_with("timestamp,")) {
+                        continue;
+                    }
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let cols: Vec<&str> = line.split(',').collect();
+                    if cols.len() < 6 {
+                        continue;
+                    }
+                    let ts: i64 = cols[0].trim().parse().unwrap_or(0);
+                    let open: f64 = cols[1].trim().parse().unwrap_or(f64::NAN);
+                    let high: f64 = cols[2].trim().parse().unwrap_or(f64::NAN);
+                    let low: f64 = cols[3].trim().parse().unwrap_or(f64::NAN);
+                    let close: f64 = cols[4].trim().parse().unwrap_or(f64::NAN);
+                    let volume: f64 = cols[5].trim().parse().unwrap_or(0.0);
+                    out_bars.push(Bar::new(ts, open, high, low, close, volume));
+                }
+                out_bars
+            } else {
+                (0..10)
+                    .map(|idx| Bar {
+                        open: 100.0 + idx as f64,
+                        high: 102.0 + idx as f64,
+                        low: 99.0 + idx as f64,
+                        close: 101.0 + idx as f64,
+                        volume: 1000.0,
+                        timestamp: (idx + 1) * 60,
+                    })
+                    .collect()
+            };
+            let load_ns = t_load.elapsed().as_nanos();
+
+            if timings || csv_path.is_some() || out_path.is_some() {
+                match run_source_timed(&src, &bars, !no_opt, &cfg) {
+                    Ok((out, compile_ns, exec_ns)) => {
+                        let hash = hash_outputs(&out);
+                        let t_write = std::time::Instant::now();
+                        if let Some(ref op) = out_path {
+                            use std::io::Write;
+                            let mut f = fs::File::create(op).expect("create out");
+                            writeln!(f, "ts,entry,exit").unwrap();
+                            for (b, o) in bars.iter().zip(out.iter()) {
+                                writeln!(f, "{},{},{}", b.timestamp, o.entry_signal, o.exit_signal)
+                                    .unwrap();
+                            }
+                        }
+                        let write_ns = t_write.elapsed().as_nanos();
+                        let entry_signals = out.iter().filter(|o| o.entry_signal == 1).count();
+                        let exits = out.iter().filter(|o| o.exit_signal == 1).count();
+                        let mut in_pos = false;
+                        let mut filled_entries = 0usize;
+                        let mut blocked_entries = 0usize;
+                        let mut open_bars = 0usize;
+                        for o in &out {
+                            if in_pos {
+                                open_bars += 1;
+                                if o.entry_signal == 1 {
+                                    blocked_entries += 1;
+                                }
+                                if o.exit_signal == 1 {
+                                    in_pos = false;
+                                }
+                            } else if o.entry_signal == 1 {
+                                in_pos = true;
+                                filled_entries += 1;
+                            }
+                        }
+                        println!(
+                            "bars={} entry_signals={} filled_entries={} blocked_entries={} exits={} output_hash={:016x}",
+                            bars.len(),
+                            entry_signals,
+                            filled_entries,
+                            blocked_entries,
+                            exits,
+                            hash
+                        );
+                        if open_bars > 0 && exits == 0 {
+                            eprintln!(
+                                "warning: exit never true while a position was open for {open_bars} bars"
+                            );
+                        }
+                        if timings {
+                            println!("timings:");
+                            println!("  load_csv:   {:.3}ms", load_ns as f64 / 1e6);
+                            println!("  compile:    {:.3}ms", compile_ns as f64 / 1e6);
+                            println!("  execute:    {:.3}ms", exec_ns as f64 / 1e6);
+                            println!("  write_out:  {:.3}ms", write_ns as f64 / 1e6);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        process::exit(1);
                     }
                 }
-                Err(err) => {
-                    eprintln!("{err}");
-                    process::exit(1);
+            } else {
+                match run_source_on_bars(&src, &bars, !no_opt, &cfg) {
+                    Ok(out) => {
+                        for (idx, b) in out.iter().enumerate() {
+                            println!("bar {idx}: entry={} exit={}", b.entry_signal, b.exit_signal);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        process::exit(1);
+                    }
                 }
             }
         }

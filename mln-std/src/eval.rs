@@ -236,6 +236,27 @@ pub fn op_cumsum_since(reset: &[TriBool], x: &[f64]) -> Vec<f64> {
     out
 }
 
+pub fn op_highest_since(reset: &[TriBool], x: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(x.len());
+    let mut best: Option<f64> = None;
+    for (r, &v) in reset.iter().zip(x.iter()) {
+        if *r == TriBool::True {
+            best = None;
+        }
+        if v.is_finite() {
+            let next = match best {
+                Some(b) => b.max(v),
+                None => v,
+            };
+            best = Some(next);
+            out.push(clean(next));
+        } else {
+            out.push(f64::NAN);
+        }
+    }
+    out
+}
+
 pub fn op_vwap(price: &[f64], vol: &[f64], session_start: &[bool]) -> Vec<f64> {
     let mut out = Vec::with_capacity(price.len());
     let mut pv = 0.0_f64;

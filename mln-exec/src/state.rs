@@ -682,6 +682,33 @@ impl CumsumSinceState {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+pub struct HighestSinceState {
+    best: Option<f64>,
+}
+
+impl HighestSinceState {
+    pub fn new() -> Self {
+        Self { best: None }
+    }
+
+    pub fn step(&mut self, reset: TriBool, x: f64) -> f64 {
+        if reset == TriBool::True {
+            self.best = None;
+        }
+        if x.is_finite() {
+            let next = match self.best {
+                Some(b) => b.max(x),
+                None => x,
+            };
+            self.best = Some(next);
+            clean(next)
+        } else {
+            f64::NAN
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct VwapState {
     prev_day: Option<i64>,
     pv: f64,
@@ -805,6 +832,7 @@ pub(crate) enum NodeState {
     PctChange(LagRing<f64>),
     Cumsum(CumsumState),
     CumsumSince(CumsumSinceState),
+    HighestSince(HighestSinceState),
     Vwap(VwapState),
     Sum(TwoStackWindow<SumSummary>),
     Stats(TwoStackWindow<StatsSummary>),
