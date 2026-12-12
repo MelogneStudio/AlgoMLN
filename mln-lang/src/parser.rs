@@ -670,20 +670,33 @@ impl<'a> Parser<'a> {
             self.bump().span
         } else {
             let err_span = self.current_span();
-            self.emit_stmt_error(Diagnostic::error(
-                "E0100",
-                "expected `:` after `state` variable name",
-                err_span,
-            ));
+            self.emit_stmt_error(
+                Diagnostic::error(
+                    "E0100",
+                    "expected `:` after `state` variable name",
+                    err_span,
+                )
+                .with_help("use block syntax: `state name:` with indented `init = ...`"),
+            );
             self.recover_to_stmt_end();
             self.skip_indented_block();
-            return Stmt::Error(kw_span.join(err_span));
+            return Stmt::State(StateDecl {
+                name,
+                init: Expr::Error(err_span),
+                reset: None,
+                span: kw_span.join(err_span),
+            });
         };
 
         self.consume_stmt_end();
         if self.stmt_has_error {
             self.skip_indented_block();
-            return Stmt::Error(kw_span.join(colon_span));
+            return Stmt::State(StateDecl {
+                name,
+                init: Expr::Error(colon_span),
+                reset: None,
+                span: kw_span.join(colon_span),
+            });
         }
 
         if !matches!(self.peek_kind(), TokenKind::Ind) {
@@ -693,7 +706,12 @@ impl<'a> Parser<'a> {
                 "expected indented body for `state` block",
                 err_span,
             ));
-            return Stmt::Error(kw_span.join(colon_span));
+            return Stmt::State(StateDecl {
+                name,
+                init: Expr::Error(err_span),
+                reset: None,
+                span: kw_span.join(err_span),
+            });
         }
         self.bump(); // `IND`
 

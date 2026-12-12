@@ -210,3 +210,32 @@ exit = false
 ";
     assert_has_code(&run_check(clock_err_src), "E0401");
 }
+
+#[test]
+fn bad_state_decl_gives_single_diagnostic_no_cascade() {
+    let src = "\
+state peak = 0.0 reset on enter
+on enter:
+    peak = close
+while long:
+    peak = max(peak, high)
+entry = close > open
+exit = close < peak
+";
+    let parsed = mln_lang::parse(src);
+    assert_eq!(parsed.diags.len(), 1, "parse diags: {:?}", parsed.diags);
+    let checked = mln_check::check(
+        &parsed.program,
+        &mln_std::std_registry(),
+        &mln_check::CheckConfig::default(),
+    );
+    let errs: Vec<_> = checked
+        .diags
+        .iter()
+        .filter(|d| d.severity == mln_lang::Severity::Error)
+        .collect();
+    assert!(
+        errs.is_empty(),
+        "expected no cascading checker E0200 errors, got: {errs:?}"
+    );
+}
