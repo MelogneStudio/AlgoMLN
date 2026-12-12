@@ -82,6 +82,7 @@ struct Checker<'a> {
     defs: HashMap<String, DefEntry<'a>>,
     declared_top: HashMap<String, Span>,
     globals: HashMap<String, Binding>,
+    multi_outputs: HashMap<String, &'static str>,
     state_vars: HashSet<String>,
     scopes: Vec<HashMap<String, Binding>>,
     local_declared: Vec<HashMap<String, Span>>,
@@ -107,6 +108,7 @@ impl<'a> Checker<'a> {
             defs: HashMap::new(),
             declared_top: HashMap::new(),
             globals: HashMap::new(),
+            multi_outputs: HashMap::new(),
             state_vars: HashSet::new(),
             scopes: Vec::new(),
             local_declared: Vec::new(),
@@ -332,6 +334,9 @@ impl<'a> Checker<'a> {
                                 used,
                             },
                         );
+                        if let Some(kind) = detect_multi_output_kind(value) {
+                            self.multi_outputs.insert(name.name.clone(), kind);
+                        }
                     }
                     checked_stmts.push(CheckedStmt::Assign {
                         name: name.name.clone(),
@@ -1549,6 +1554,38 @@ impl<'a> Checker<'a> {
                             span: *span,
                         }
                     }
+                    Ty::Num => {
+                        let kind = detect_multi_output_kind(base).or_else(|| {
+                            if let Expr::Name(v) = base.as_ref() {
+                                self.multi_outputs.get(&v.name).copied()
+                            } else {
+                                None
+                            }
+                        });
+                        let valid = match kind {
+                            Some("bollinger") => {
+                                matches!(name.name.as_str(), "upper" | "mid" | "lower")
+                            }
+                            Some("macd") => matches!(name.name.as_str(), "line" | "signal" | "hist"),
+                            _ => false,
+                        };
+                        if valid {
+                            CheckedExpr {
+                                ty: Ty::Num,
+                                clock: cb.clock,
+                                const_val: None,
+                                warmups: cb.warmups,
+                                span: *span,
+                            }
+                        } else {
+                            self.emit_error(
+                                "E0300",
+                                format!("attribute `.{}` is not supported on {}", name.name, cb.ty),
+                                *span,
+                            );
+                            self.err_expr(*span)
+                        }
+                    }
                     _ => {
                         self.emit_error(
                             "E0300",
@@ -2434,4 +2471,16 @@ fn merge_warmups(maps: &[&BTreeMap<Tf, u64>]) -> BTreeMap<Tf, u64> {
         }
     }
     out
+}
+
+fn detect_multi_output_kind(expr: &Expr) -> Option<&'static str> {
+    match expr {
+        Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Name(id) if id.name == "bollinger" => Some("bollinger"),
+            Expr::Name(id) if id.name == "macd" => Some("macd"),
+            _ => None,
+        },
+        Expr::At { base, .. } => detect_multi_output_kind(base),
+        _ => None,
+    }
 }

@@ -441,6 +441,22 @@ impl<'a> Parser<'a> {
                             self.bump();
                         }
                     }
+                    TokenKind::Comma => {
+                        let bad_span = self.current_span();
+                        if !self.saw_err_token_in_stmt {
+                            self.emit_stmt_error(
+                                Diagnostic::error(
+                                    "E0100",
+                                    "tuple assignment is not supported; use `bb = bollinger(...)` and `bb.upper`",
+                                    bad_span,
+                                )
+                                .with_help(
+                                    "assign the indicator to a variable and access `.upper`, `.mid`, `.lower` (or `.line`, `.signal`, `.hist`)",
+                                ),
+                            );
+                        }
+                        self.recover_to_stmt_end();
+                    }
                     _ => {
                         let bad_span = self.current_span();
                         if !self.saw_err_token_in_stmt {
