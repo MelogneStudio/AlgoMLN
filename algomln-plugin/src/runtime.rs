@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use wasmtime::{Caller, Engine, Instance, Linker, Module, Store, Trap, Val};
 
@@ -21,6 +22,7 @@ use crate::manifest::{
     ReadScope,
 };
 use crate::market_data::{MarketCandle, MarketDataService, MarketGap};
+use crate::observability::{PluginStats, QuarantineTracker};
 use crate::portfolio::PortfolioService;
 use crate::sandbox::{
     build_engine, EpochTicker, HostRuntimeConfig, PluginResourceLimiter, ABI_VERSION,
@@ -152,6 +154,11 @@ struct PluginSlot {
     killed: AtomicBool,
     dropped_events: Arc<AtomicU64>,
     executed_events: AtomicU64,
+    call_count: AtomicU64,
+    trap_count: AtomicU64,
+    timeout_count: AtomicU64,
+    total_time_ns: AtomicU64,
+    memory_high_water_bytes: AtomicUsize,
     queue_cap: usize,
     queue_lock: Arc<(Mutex<QueueState>, Condvar)>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -182,6 +189,7 @@ pub struct PluginHost {
     plugins: Mutex<HashMap<String, Arc<PluginSlot>>>,
     strategy_deps: Mutex<HashMap<String, Vec<String>>>,
     halted_strategies: Mutex<HashSet<String>>,
+    quarantine: Arc<Mutex<QuarantineTracker>>,
 }
 
 impl PluginHost {
@@ -232,6 +240,7 @@ impl PluginHost {
             plugins: Mutex::new(HashMap::new()),
             strategy_deps: Mutex::new(HashMap::new()),
             halted_strategies: Mutex::new(HashSet::new()),
+            quarantine: Arc::new(Mutex::new(QuarantineTracker::default())),
         })
     }
 
@@ -349,6 +358,12 @@ impl PluginHost {
         wasm_bytes: &[u8],
     ) -> Result<(), Vec<Diagnostic>> {
         let id = manifest.plugin.id.clone();
+        if self.quarantine.lock().unwrap().is_quarantined(&id) {
+            return Err(vec![Diagnostic::error(
+                "PL0906",
+                format!("plugin `{id}` is quarantined until re-enabled"),
+            )]);
+        }
         {
             let guard = self.plugins.lock().unwrap();
             let active = guard
@@ -542,6 +557,11 @@ impl PluginHost {
             killed: AtomicBool::new(false),
             dropped_events,
             executed_events: AtomicU64::new(0),
+            call_count: AtomicU64::new(0),
+            trap_count: AtomicU64::new(0),
+            timeout_count: AtomicU64::new(0),
+            total_time_ns: AtomicU64::new(0),
+            memory_high_water_bytes: AtomicUsize::new(0),
             queue_cap: self.cfg.queue_capacity,
             queue_lock: Arc::clone(&queue_lock),
             thread: Mutex::new(None),
@@ -556,10 +576,21 @@ impl PluginHost {
         });
 
         let slot_bg = Arc::clone(&slot);
+        let quarantine_bg = Arc::clone(&self.quarantine);
+        let clock_bg = self.clock.clone();
+        let pid_bg = id.clone();
         let handle = thread::Builder::new()
             .name(format!("algomln-plugin-{id}"))
             .spawn(move || {
-                scheduler_loop(store, instance, budgets, slot_bg);
+                scheduler_loop(
+                    store,
+                    instance,
+                    budgets,
+                    slot_bg,
+                    pid_bg,
+                    quarantine_bg,
+                    clock_bg,
+                );
             })
             .map_err(|e| {
                 vec![Diagnostic::error(
@@ -927,6 +958,87 @@ impl PluginHost {
         Ok(())
     }
 
+    /// Full P8 uninstall (O15): unloads `id`, removes subscriptions/registrations, optionally deletes
+    /// state & keychain entries after user confirmation, and returns `PL0907` diagnostics for any
+    /// dependent strategies without crashing.
+    pub fn uninstall_full(
+        &self,
+        id: &str,
+        remove_state_and_keys: bool,
+    ) -> Result<Vec<(String, Diagnostic)>, Diagnostic> {
+        let deps = self.dependent_strategies(id);
+        let diags: Vec<(String, Diagnostic)> = deps
+            .iter()
+            .map(|strat| {
+                (
+                    strat.clone(),
+                    Diagnostic::error(
+                        "PL0907",
+                        format!("required plugin '{id}' is not installed (strategy '{strat}')"),
+                    ),
+                )
+            })
+            .collect();
+
+        if remove_state_and_keys {
+            if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
+                slot.state_store.clear();
+            }
+            self.key_store
+                .uninstall_cleanup(id)
+                .map_err(|e| Diagnostic::error(e.code, e.message))?;
+        }
+        self.force_unload_plugin(id);
+        Ok(diags)
+    }
+
+    /// Returns live observability statistics for `id` (O16).
+    pub fn plugin_stats(&self, id: &str) -> Option<PluginStats> {
+        let slot = self.plugins.lock().unwrap().get(id).cloned()?;
+        let queue_depth = slot
+            .queue_lock
+            .0
+            .lock()
+            .map(|qs| qs.queue.len())
+            .unwrap_or(0);
+        Some(PluginStats {
+            call_count: slot.call_count.load(Ordering::Relaxed),
+            trap_count: slot.trap_count.load(Ordering::Relaxed),
+            timeout_count: slot.timeout_count.load(Ordering::Relaxed),
+            dropped_logs: slot.log.dropped_total(),
+            queue_depth,
+            memory_high_water_bytes: slot.memory_high_water_bytes.load(Ordering::Relaxed),
+            total_time_ns: slot.total_time_ns.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Explicitly clears quarantine for `id` and re-enables it if loaded (O14).
+    pub fn re_enable_plugin(&self, id: &str) {
+        self.quarantine.lock().unwrap().re_enable(id);
+        if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
+            let mut st = slot.state.lock().unwrap();
+            if matches!(
+                *st,
+                PluginState::Quarantined | PluginState::Faulted | PluginState::Disabled
+            ) {
+                *st = PluginState::Enabled;
+            }
+            *slot.consecutive_timeouts.lock().unwrap() = 0;
+        }
+    }
+
+    pub fn is_quarantined(&self, id: &str) -> bool {
+        self.quarantine.lock().unwrap().is_quarantined(id)
+    }
+
+    pub fn export_quarantine(&self) -> Vec<String> {
+        self.quarantine.lock().unwrap().export_quarantined()
+    }
+
+    pub fn import_quarantine(&self, ids: &[String]) {
+        self.quarantine.lock().unwrap().import_quarantined(ids);
+    }
+
     /// Halts all strategies depending on `id`, clears their dependencies, unloads `id`,
     /// and returns the halted strategy IDs (X14).
     pub fn force_unload_plugin(&self, id: &str) -> Vec<String> {
@@ -1069,6 +1181,9 @@ fn scheduler_loop(
     instance: Instance,
     budgets: Budgets,
     slot: Arc<PluginSlot>,
+    plugin_id: String,
+    quarantine: Arc<Mutex<QuarantineTracker>>,
+    clock: HostClock,
 ) {
     loop {
         let task = {
@@ -1122,7 +1237,17 @@ fn scheduler_loop(
                         CallKind::Lifecycle => budgets.lifecycle_ticks,
                     };
                     store.set_epoch_deadline(ticks);
+                    let started = Instant::now();
                     let call_res = invoke_guest(&mut store, &instance, &export, &args);
+                    let elapsed_ns =
+                        u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    slot.call_count.fetch_add(1, Ordering::Relaxed);
+                    slot.total_time_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+                    if let Some(mem) = instance.get_memory(&mut store, "memory") {
+                        let bytes = mem.data_size(&store);
+                        slot.memory_high_water_bytes
+                            .fetch_max(bytes, Ordering::Relaxed);
+                    }
                     if kind == CallKind::Event {
                         slot.executed_events.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1131,14 +1256,32 @@ fn scheduler_loop(
                             *slot.consecutive_timeouts.lock().unwrap() = 0;
                         }
                         Err(d) if d.code == "PL0301" => {
+                            slot.timeout_count.fetch_add(1, Ordering::Relaxed);
                             let mut ct = slot.consecutive_timeouts.lock().unwrap();
                             *ct += 1;
                             if *ct >= 3 {
                                 *slot.state.lock().unwrap() = PluginState::Faulted;
                             }
+                            if quarantine
+                                .lock()
+                                .unwrap()
+                                .record_fault(&plugin_id, clock.now_ms())
+                                .is_some()
+                            {
+                                *slot.state.lock().unwrap() = PluginState::Quarantined;
+                            }
                         }
                         Err(_) => {
+                            slot.trap_count.fetch_add(1, Ordering::Relaxed);
                             *slot.state.lock().unwrap() = PluginState::Faulted;
+                            if quarantine
+                                .lock()
+                                .unwrap()
+                                .record_fault(&plugin_id, clock.now_ms())
+                                .is_some()
+                            {
+                                *slot.state.lock().unwrap() = PluginState::Quarantined;
+                            }
                         }
                     }
                     call_res

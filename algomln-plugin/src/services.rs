@@ -191,6 +191,10 @@ impl LogService {
     pub fn lines(&self) -> Vec<String> {
         self.inner.lock().unwrap().lines.clone()
     }
+
+    pub fn dropped_total(&self) -> u64 {
+        self.inner.lock().unwrap().drops_in_minute
+    }
 }
 
 fn roll_minute_if_needed(g: &mut LogInner, now: i64) {

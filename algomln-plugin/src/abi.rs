@@ -40,15 +40,32 @@ pub struct AuditEntry {
     pub detail: String,
 }
 
-/// Thread-safe host audit log.
-#[derive(Debug, Clone, Default)]
+/// Default maximum audit log entries retained before rotation.
+pub const DEFAULT_AUDIT_MAX_ENTRIES: usize = 10_000;
+
+/// Thread-safe append-only, bounded/rotating host audit log.
+#[derive(Debug, Clone)]
 pub struct AuditLog {
     entries: Arc<Mutex<Vec<AuditEntry>>>,
+    max_entries: usize,
+}
+
+impl Default for AuditLog {
+    fn default() -> Self {
+        Self::with_max_entries(DEFAULT_AUDIT_MAX_ENTRIES)
+    }
 }
 
 impl AuditLog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(Vec::new())),
+            max_entries: max_entries.max(1),
+        }
     }
 
     pub fn record(
@@ -59,6 +76,10 @@ impl AuditLog {
         detail: impl Into<String>,
     ) {
         if let Ok(mut guard) = self.entries.lock() {
+            if guard.len() >= self.max_entries {
+                let drop_count = guard.len() - self.max_entries + 1;
+                guard.drain(0..drop_count);
+            }
             guard.push(AuditEntry {
                 plugin_id: plugin_id.into(),
                 op: op.into(),
@@ -70,6 +91,19 @@ impl AuditLog {
 
     pub fn entries(&self) -> Vec<AuditEntry> {
         self.entries.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Returns all audit entries belonging to `plugin_id`.
+    pub fn filter_by_plugin(&self, plugin_id: &str) -> Vec<AuditEntry> {
+        self.entries
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .filter(|e| e.plugin_id == plugin_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 

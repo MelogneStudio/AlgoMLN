@@ -155,6 +155,19 @@ impl StateStore {
         ABI_OK
     }
 
+    /// Removes all stored keys and persisted files for this plugin (O15).
+    pub fn clear(&self) {
+        let mut g = self.inner.lock().unwrap();
+        let keys: Vec<String> = g.entries.keys().cloned().collect();
+        g.entries.clear();
+        g.total_bytes = 0;
+        if let Some(dir) = g.dir.clone() {
+            for k in keys {
+                let _ = fs::remove_file(dir.join(format!("{k}.bin")));
+            }
+        }
+    }
+
     /// Lists keys strictly after `cursor` (or from start if `None`), up to `limit` (A14).
     pub fn list(&self, cursor: Option<&str>, limit: usize) -> Result<StateListPage, i32> {
         if let Some(c) = cursor {
