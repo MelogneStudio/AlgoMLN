@@ -8,7 +8,6 @@ use algomln::{
     indicators::Candle,
     sim::{CandleSource, CandleStream, DateRange, Fingerprint, SourceError, Timeframe},
 };
-use arrow_array::{Array, Float64Array, Int64Array};
 use chrono::{Datelike, NaiveDate};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rusqlite::params;
@@ -52,46 +51,8 @@ pub fn read_partition_verified(
     let mut bars = Vec::new();
     for batch in reader {
         let b = batch.map_err(|e| SourceError::Other(format!("{}: {e}", path.display())))?;
-        let ts = b
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .ok_or_else(|| SourceError::Other("missing or invalid ts column".into()))?;
-        let open = b
-            .column(1)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .ok_or_else(|| SourceError::Other("invalid open column".into()))?;
-        let high = b
-            .column(2)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .ok_or_else(|| SourceError::Other("invalid high column".into()))?;
-        let low = b
-            .column(3)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .ok_or_else(|| SourceError::Other("invalid low column".into()))?;
-        let close = b
-            .column(4)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .ok_or_else(|| SourceError::Other("invalid close column".into()))?;
-        let volume = b
-            .column(5)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .ok_or_else(|| SourceError::Other("invalid volume column".into()))?;
-        for i in 0..b.num_rows() {
-            bars.push(Bar {
-                ts: ts.value(i),
-                open: open.value(i),
-                high: high.value(i),
-                low: low.value(i),
-                close: close.value(i),
-                volume: volume.value(i),
-            });
-        }
+        crate::store::decode_bars_into(&b, &mut bars)
+            .map_err(|e| SourceError::Other(format!("{}: {e}", path.display())))?;
     }
     Ok(bars)
 }

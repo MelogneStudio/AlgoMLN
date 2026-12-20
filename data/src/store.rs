@@ -322,6 +322,62 @@ fn walk(root: &Path) -> Result<Vec<PathBuf>, DataError> {
     Ok(v)
 }
 
+pub(crate) fn decode_bars_into(b: &RecordBatch, out: &mut Vec<Bar>) -> Result<(), DataError> {
+    const EXPECTED: [&str; 6] = ["ts", "open", "high", "low", "close", "volume"];
+    if b.num_columns() < EXPECTED.len() {
+        return Err(DataError::Invalid(format!(
+            "expected {} parquet columns, got {}",
+            EXPECTED.len(),
+            b.num_columns()
+        )));
+    }
+    let schema = b.schema();
+    for (i, name) in EXPECTED.iter().enumerate() {
+        let actual = schema.field(i).name();
+        if actual != name {
+            return Err(DataError::Invalid(format!(
+                "parquet column {i} expected '{name}', got '{actual}'"
+            )));
+        }
+    }
+    let ts = b
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| DataError::Invalid("ts schema".into()))?;
+    if ts.null_count() > 0 {
+        return Err(DataError::Invalid("parquet ts column contains nulls".into()));
+    }
+    let cols: Vec<_> = (1..6)
+        .map(|i| {
+            let arr = b
+                .column(i)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| DataError::Invalid("OHLCV schema".into()))?;
+            if arr.null_count() > 0 {
+                return Err(DataError::Invalid(format!(
+                    "parquet column '{}' contains nulls",
+                    EXPECTED[i]
+                )));
+            }
+            Ok(arr)
+        })
+        .collect::<Result<_, DataError>>()?;
+    out.reserve(b.num_rows());
+    for i in 0..b.num_rows() {
+        out.push(Bar {
+            ts: ts.value(i),
+            open: cols[0].value(i),
+            high: cols[1].value(i),
+            low: cols[2].value(i),
+            close: cols[3].value(i),
+            volume: cols[4].value(i),
+        });
+    }
+    Ok(())
+}
+
 pub fn read_bars(path: &Path) -> Result<Vec<Bar>, DataError> {
     let f = File::open(path)?;
     let r = ParquetRecordBatchReaderBuilder::try_new(f)
@@ -331,33 +387,102 @@ pub fn read_bars(path: &Path) -> Result<Vec<Bar>, DataError> {
     let mut v = Vec::new();
     for batch in r {
         let b = batch.map_err(|e| DataError::Invalid(e.to_string()))?;
-        let ts = b
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .ok_or_else(|| DataError::Invalid("ts schema".into()))?;
-        let cols: Vec<_> = (1..6)
-            .map(|i| {
-                b.column(i)
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .ok_or_else(|| DataError::Invalid("OHLCV schema".into()))
-            })
-            .collect::<Result<_, _>>()?;
-        for i in 0..b.num_rows() {
-            v.push(Bar {
-                ts: ts.value(i),
-                open: cols[0].value(i),
-                high: cols[1].value(i),
-                low: cols[2].value(i),
-                close: cols[3].value(i),
-                volume: cols[4].value(i),
-            });
-        }
+        decode_bars_into(&b, &mut v)?;
     }
     Ok(v)
 }
 
 pub fn read_partition(path: &Path) -> Result<Vec<Bar>, DataError> {
     read_bars(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_custom_parquet(path: &Path, batch: &RecordBatch) {
+        let f = File::create(path).unwrap();
+        let mut w = ArrowWriter::try_new(f, batch.schema(), None).unwrap();
+        w.write(batch).unwrap();
+        w.close().unwrap();
+    }
+
+    #[test]
+    fn read_bars_and_verified_reject_bad_schema_and_nulls() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_parquet_schema_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Fewer than 6 columns (previously panicked).
+        let p_short = dir.join("short.parquet");
+        let s_short = Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, false)]));
+        let b_short = RecordBatch::try_new(s_short, vec![Arc::new(Int64Array::from(vec![60i64]))])
+            .unwrap();
+        write_custom_parquet(&p_short, &b_short);
+        assert!(read_bars(&p_short).is_err());
+        let sum_short = checksum(&p_short).unwrap();
+        assert!(crate::source::read_partition_verified(&p_short, &sum_short).is_err());
+
+        // 2. Wrong column name.
+        let p_name = dir.join("badname.parquet");
+        let s_name = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("bad_open", DataType::Float64, false),
+            Field::new("high", DataType::Float64, false),
+            Field::new("low", DataType::Float64, false),
+            Field::new("close", DataType::Float64, false),
+            Field::new("volume", DataType::Float64, false),
+        ]));
+        let b_name = RecordBatch::try_new(
+            s_name,
+            vec![
+                Arc::new(Int64Array::from(vec![60i64])),
+                Arc::new(Float64Array::from(vec![1.0])),
+                Arc::new(Float64Array::from(vec![1.0])),
+                Arc::new(Float64Array::from(vec![1.0])),
+                Arc::new(Float64Array::from(vec![1.0])),
+                Arc::new(Float64Array::from(vec![1.0])),
+            ],
+        )
+        .unwrap();
+        write_custom_parquet(&p_name, &b_name);
+        assert!(read_bars(&p_name).is_err());
+        let sum_name = checksum(&p_name).unwrap();
+        assert!(crate::source::read_partition_verified(&p_name, &sum_name).is_err());
+
+        // 3. NULL value in nullable column.
+        let p_null = dir.join("nulls.parquet");
+        let s_null = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("open", DataType::Float64, true),
+            Field::new("high", DataType::Float64, false),
+            Field::new("low", DataType::Float64, false),
+            Field::new("close", DataType::Float64, false),
+            Field::new("volume", DataType::Float64, false),
+        ]));
+        let b_null = RecordBatch::try_new(
+            s_null,
+            vec![
+                Arc::new(Int64Array::from(vec![60i64])),
+                Arc::new(Float64Array::from(vec![None])),
+                Arc::new(Float64Array::from(vec![1.0])),
+                Arc::new(Float64Array::from(vec![1.0])),
+                Arc::new(Float64Array::from(vec![1.0])),
+                Arc::new(Float64Array::from(vec![1.0])),
+            ],
+        )
+        .unwrap();
+        write_custom_parquet(&p_null, &b_null);
+        assert!(read_bars(&p_null).is_err());
+        let sum_null = checksum(&p_null).unwrap();
+        assert!(crate::source::read_partition_verified(&p_null, &sum_null).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
