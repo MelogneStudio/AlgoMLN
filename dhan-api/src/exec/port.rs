@@ -81,6 +81,8 @@ pub struct DhanExecutionPort {
     local_positions: BTreeMap<String, i64>,
     tick_sizes_paise: BTreeMap<String, i64>,
     outgoing_events: VecDeque<ExecEvent>,
+    pending_safety_events: VecDeque<ExecEvent>,
+    acked_orders: std::collections::BTreeSet<LocalOrderId>,
     emitted_fill_qtys: BTreeMap<LocalOrderId, u64>,
     exit_replace_config: ExitReplaceConfig,
     active_exit_loops: BTreeMap<String, ActiveExitLoop>,
@@ -126,6 +128,8 @@ impl DhanExecutionPort {
             local_positions: BTreeMap::new(),
             tick_sizes_paise: config.tick_sizes_paise,
             outgoing_events: VecDeque::new(),
+            pending_safety_events: VecDeque::new(),
+            acked_orders: std::collections::BTreeSet::new(),
             emitted_fill_qtys: BTreeMap::new(),
             exit_replace_config: config.exit_replace_config,
             active_exit_loops: BTreeMap::new(),
@@ -742,6 +746,12 @@ impl DhanExecutionPort {
         self.check_exit_timeouts();
         self.outgoing_events.drain(..).collect()
     }
+
+    /// Drain safety/risk events (`Unknown`, `ExternalChange`, `Halt`) that cannot
+    /// be losslessly represented in `algomln::trader::OrderEvent`.
+    pub fn drain_safety_events(&mut self) -> Vec<ExecEvent> {
+        self.pending_safety_events.drain(..).collect()
+    }
 }
 
 /// Adapt DhanExecutionPort to the existing 3c ExecutionPort trait (Section 3).
@@ -781,7 +791,6 @@ impl ExecutionPort for DhanExecutionPort {
     }
 
     fn drain_events(&mut self) -> Vec<OrderEvent> {
-        self.check_exit_timeouts();
         self.process_queue_step();
         let exec_evs = self.drain_exec_events();
         let mut order_events = Vec::new();
@@ -789,7 +798,9 @@ impl ExecutionPort for DhanExecutionPort {
         for ev in exec_evs {
             match ev {
                 ExecEvent::Submitted { local_id, .. } | ExecEvent::Open { local_id, .. } => {
-                    order_events.push(OrderEvent::Acked { id: local_id });
+                    if self.acked_orders.insert(local_id.clone()) {
+                        order_events.push(OrderEvent::Acked { id: local_id });
+                    }
                 }
                 ExecEvent::Fill {
                     local_id,
@@ -797,6 +808,16 @@ impl ExecutionPort for DhanExecutionPort {
                     price_paise,
                     ..
                 } => {
+                    if price_paise <= 0 {
+                        eprintln!(
+                            "ERROR: ignoring fill with non-positive price for order {local_id} (qty={qty}, price_paise={price_paise})"
+                        );
+                        self.pending_safety_events.push_back(ExecEvent::Unknown {
+                            local_id,
+                            reason: format!("missing fill price for qty {qty}"),
+                        });
+                        continue;
+                    }
                     let price = algomln::trader::paise_to_rupees(price_paise);
                     *self.emitted_fill_qtys.entry(local_id.clone()).or_default() += qty;
                     order_events.push(OrderEvent::PartialFill {
@@ -808,18 +829,34 @@ impl ExecutionPort for DhanExecutionPort {
                 }
                 ExecEvent::Filled { local_id } => {
                     if let Some(tracker) = self.local_orders.get(&local_id) {
-                        let already_emitted = self.emitted_fill_qtys.get(&local_id).copied().unwrap_or(0);
+                        let already_emitted =
+                            self.emitted_fill_qtys.get(&local_id).copied().unwrap_or(0);
                         let remaining_unemitted = tracker.order_qty.saturating_sub(already_emitted);
-                        let price_paise = tracker.last_avg_price_paise.unwrap_or(0);
-                        let price = algomln::trader::paise_to_rupees(price_paise);
                         if remaining_unemitted > 0 {
-                            *self.emitted_fill_qtys.entry(local_id.clone()).or_default() += remaining_unemitted;
-                            order_events.push(OrderEvent::Filled {
-                                id: local_id,
-                                qty: remaining_unemitted,
-                                price,
-                                fees: 0.0,
-                            });
+                            match tracker.last_avg_price_paise.filter(|&p| p > 0) {
+                                Some(price_paise) => {
+                                    let price = algomln::trader::paise_to_rupees(price_paise);
+                                    *self.emitted_fill_qtys.entry(local_id.clone()).or_default() +=
+                                        remaining_unemitted;
+                                    order_events.push(OrderEvent::Filled {
+                                        id: local_id,
+                                        qty: remaining_unemitted,
+                                        price,
+                                        fees: 0.0,
+                                    });
+                                }
+                                None => {
+                                    eprintln!(
+                                        "ERROR: filled order {local_id} has {remaining_unemitted} unemitted shares with missing fill price"
+                                    );
+                                    self.pending_safety_events.push_back(ExecEvent::Unknown {
+                                        local_id,
+                                        reason: format!(
+                                            "filled order missing fill price for {remaining_unemitted} shares"
+                                        ),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -836,17 +873,101 @@ impl ExecutionPort for DhanExecutionPort {
                     order_events.push(OrderEvent::Expired { id: local_id });
                 }
                 ExecEvent::Unknown { local_id, reason } => {
-                    order_events.push(OrderEvent::Rejected {
-                        id: local_id,
-                        reason: format!("unknown state: {reason}"),
+                    eprintln!("SAFETY: order {local_id} in UNKNOWN state: {reason}");
+                    self.risk
+                        .lock_entries(&format!("order {local_id} unknown outcome: {reason}"));
+                    self.pending_safety_events
+                        .push_back(ExecEvent::Unknown { local_id, reason });
+                }
+                ExecEvent::ExternalChange {
+                    security_id,
+                    net_qty,
+                } => {
+                    eprintln!(
+                        "SAFETY: external position change for {security_id}: net_qty={net_qty}"
+                    );
+                    self.pending_safety_events.push_back(ExecEvent::ExternalChange {
+                        security_id,
+                        net_qty,
                     });
                 }
-                ExecEvent::ExternalChange { .. } | ExecEvent::Halt { .. } => {
-                    // Internal safety / risk events; logged and tracked internally
+                ExecEvent::Halt { reason } => {
+                    eprintln!("SAFETY: HALT received: {reason}");
+                    self.risk.lock_entries(&format!("halt: {reason}"));
+                    self.pending_safety_events
+                        .push_back(ExecEvent::Halt { reason });
                 }
             }
         }
 
         order_events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::types::ExecutionMode;
+
+    fn make_dry_port() -> DhanExecutionPort {
+        let cfg = DhanExecutionPortConfig {
+            client_id: "1000000000".into(),
+            mode_config: ModeConfig::resolve(ExecutionMode::Dry, None).unwrap(),
+            risk_config: RiskRailsConfig::default(),
+            wal_path: None,
+            tick_sizes_paise: BTreeMap::new(),
+            run_tag: "PORTTEST".into(),
+            exit_replace_config: ExitReplaceConfig::default(),
+        };
+        DhanExecutionPort::new(cfg).expect("dry port")
+    }
+
+    #[test]
+    fn test_drain_events_dedups_ack_preserves_safety_events_and_no_zero_fill() {
+        let mut port = make_dry_port();
+        let req = OrderRequest {
+            local_id: "L-1".into(),
+            security_id: "1333".into(),
+            side: Side::Buy,
+            quantity: 10,
+            kind: OrderKind::Market,
+            intent: OrderIntent::Entry,
+            local_seq: 1,
+        };
+        port.local_orders
+            .insert("L-1".into(), OrderTracker::new(req, "AMLN-T-1".into()));
+
+        port.outgoing_events.push_back(ExecEvent::Submitted {
+            local_id: "L-1".into(),
+            dhan_order_id: Some("D-1".into()),
+        });
+        port.outgoing_events.push_back(ExecEvent::Open {
+            local_id: "L-1".into(),
+            dhan_order_id: "D-1".into(),
+        });
+        port.outgoing_events.push_back(ExecEvent::Unknown {
+            local_id: "L-2".into(),
+            reason: "timeout".into(),
+        });
+        port.outgoing_events.push_back(ExecEvent::ExternalChange {
+            security_id: "1333".into(),
+            net_qty: 0,
+        });
+        port.outgoing_events.push_back(ExecEvent::Halt {
+            reason: "test halt".into(),
+        });
+        port.outgoing_events.push_back(ExecEvent::Filled {
+            local_id: "L-1".into(),
+        });
+
+        let evs = ExecutionPort::drain_events(&mut port);
+        // Only one Acked (not two), no Rejected for Unknown, no fake 0.0 Filled.
+        assert_eq!(evs, vec![OrderEvent::Acked { id: "L-1".into() }]);
+        assert!(port.risk().is_entries_locked());
+        let safety = port.drain_safety_events();
+        assert!(safety.iter().any(|e| matches!(e, ExecEvent::Unknown { local_id, .. } if local_id == "L-2")));
+        assert!(safety.iter().any(|e| matches!(e, ExecEvent::ExternalChange { security_id, .. } if security_id == "1333")));
+        assert!(safety.iter().any(|e| matches!(e, ExecEvent::Halt { reason } if reason == "test halt")));
+        assert!(safety.iter().any(|e| matches!(e, ExecEvent::Unknown { local_id, reason } if local_id == "L-1" && reason.contains("missing fill price"))));
     }
 }
