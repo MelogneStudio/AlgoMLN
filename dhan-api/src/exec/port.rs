@@ -404,6 +404,17 @@ impl DhanExecutionPort {
                                     reason: other.to_string(),
                                 });
                             }
+                            if req.intent == OrderIntent::Exit {
+                                if let Some(exit_loop) =
+                                    self.active_exit_loops.get_mut(&req.security_id)
+                                {
+                                    if exit_loop.current_local_id == req.local_id
+                                        && exit_loop.phase == ExitLoopPhase::AwaitingPending
+                                    {
+                                        exit_loop.phase = ExitLoopPhase::Reconciling;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1107,5 +1118,96 @@ mod tests {
         assert!(err.contains("duplicate local_id"));
         assert_eq!(port.local_orders()["DUP-1"].correlation_id, orig_cid);
         assert_eq!(port.local_orders()["DUP-1"].request.quantity, 10);
+    }
+
+    #[test]
+    fn test_unknown_exit_moves_loop_to_reconciling() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let body = r#"{"errorMessage":"timeout"}"#;
+                let resp = format!(
+                    "HTTP/1.1 500 ERR\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+        let cfg = DhanExecutionPortConfig {
+            client_id: "1000000000".into(),
+            mode_config: ModeConfig {
+                mode: ExecutionMode::Sandbox,
+                base_url: format!("http://{addr}/v2"),
+                token: Some("tok".into()),
+                live_trading_acknowledged: false,
+            },
+            risk_config: RiskRailsConfig::default(),
+            wal_path: None,
+            tick_sizes_paise: BTreeMap::new(),
+            run_tag: "UNKEXIT".into(),
+            exit_replace_config: ExitReplaceConfig::default(),
+        };
+        // Startup check gets 500 from mock, so construct port in Dry then test via client?
+        // Instead spawn a server that returns 200 [] on GET /orders and 500 on POST /orders.
+        drop(cfg);
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener2.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.starts_with("POST /v2/orders") {
+                    (500, r#"{"errorMessage":"timeout"}"#)
+                } else {
+                    (200, "[]")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+        let cfg2 = DhanExecutionPortConfig {
+            client_id: "1000000000".into(),
+            mode_config: ModeConfig {
+                mode: ExecutionMode::Sandbox,
+                base_url: format!("http://{addr2}/v2"),
+                token: Some("tok".into()),
+                live_trading_acknowledged: false,
+            },
+            risk_config: RiskRailsConfig::default(),
+            wal_path: None,
+            tick_sizes_paise: BTreeMap::new(),
+            run_tag: "UNKEXIT".into(),
+            exit_replace_config: ExitReplaceConfig::default(),
+        };
+        let mut port = DhanExecutionPort::new(cfg2).unwrap();
+        let req = OrderRequest {
+            local_id: "EX-1".into(),
+            security_id: "1333".into(),
+            side: Side::Sell,
+            quantity: 10,
+            kind: OrderKind::Market,
+            intent: OrderIntent::Exit,
+            local_seq: 1,
+        };
+        port.submit_order(req).unwrap();
+        port.process_queue_step();
+        assert_eq!(port.local_orders()["EX-1"].state, OrderState::Unknown);
+        assert_eq!(
+            port.active_exit_loops()["1333"].phase,
+            ExitLoopPhase::Reconciling
+        );
     }
 }
