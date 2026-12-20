@@ -798,3 +798,34 @@ use crate::{
         assert_eq!(r.fills[0].ts, 5);
         assert_eq!(r.fills[0].price, 11.0);
     }
+
+    #[test]
+    fn gap_up_buy_exceeding_cash_reconciles_fills_and_trader() {
+        let p = crate::compile("TRADE_IN ABC\nWHEN close > 0\nBUY 10\n").unwrap();
+        let src = MemorySource(vec![
+            ("ABC".into(), candle(1, 10.0, 10.0)),
+            ("ABC".into(), candle(2, 25.0, 25.0)), // gap up: 10 shares would cost 250 > 100 cash
+        ]);
+        // Without fees: 100.0 cash at 25.0 -> 4 shares booked in both fills and trader.
+        let mut cfg = config();
+        cfg.initial_cash = 100.0;
+        let r = run(&p, &src, cfg, None).unwrap();
+        assert_eq!(r.fills.len(), 1);
+        assert_eq!(r.fills[0].qty, 4);
+        assert_eq!(r.fills[0].price_paise, 2500);
+        assert_eq!(r.fills[0].fees_paise, 0);
+        assert_eq!(r.equity.last().unwrap().cash_paise, 0);
+
+        // With flat fee 10.0 on the 10-share order:
+        // max_affordable = (10000 - 1000) / 2500 = 3 shares;
+        // prorated fee = 1000 * 3 / 10 = 300 paise (3.00 rupees).
+        let mut cfg_fee = config();
+        cfg_fee.initial_cash = 100.0;
+        cfg_fee.fee_model.flat_per_order = 10.0;
+        let r_fee = run(&p, &src, cfg_fee, None).unwrap();
+        assert_eq!(r_fee.fills.len(), 1);
+        assert_eq!(r_fee.fills[0].qty, 3);
+        assert_eq!(r_fee.fills[0].price_paise, 2500);
+        assert_eq!(r_fee.fills[0].fees_paise, 300);
+        assert_eq!(r_fee.equity.last().unwrap().cash_paise, 2200);
+    }

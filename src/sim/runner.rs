@@ -281,10 +281,13 @@ fn run_internal(
                     }
                 }
             }
-            if let Some(fill) = to_fill(ts, &ev, reqs) {
-                fills.push(fill)
+            let trader_events = trader.on_order_event(ev);
+            for tev in &trader_events {
+                if let Some(fill) = to_fill(ts, tev, reqs) {
+                    fills.push(fill);
+                }
             }
-            events.extend(trader.on_order_event(ev));
+            events.extend(trader_events);
         }
         *trader_time += t_trader_frame.elapsed();
 
@@ -618,35 +621,29 @@ fn run_internal(
     })
 }
 
-fn to_fill(ts: i64, e: &OrderEvent, reqs: &HashMap<OrderId, OrderRequest>) -> Option<Fill> {
-    let (id, qty, price, fees) = match e {
-        OrderEvent::Filled {
-            id,
-            qty,
-            price,
-            fees,
-        }
-        | OrderEvent::PartialFill {
-            id,
-            qty,
-            price,
-            fees,
-        } => (id, *qty, *price, *fees),
-        _ => return None,
+fn to_fill(ts: i64, e: &TraderEvent, reqs: &HashMap<OrderId, OrderRequest>) -> Option<Fill> {
+    let TraderEvent::Fill {
+        id,
+        qty,
+        price,
+        fees,
+    } = e
+    else {
+        return None;
     };
     let r = reqs.get(id)?;
-    let price = crate::trader::paise_to_rupees(crate::trader::rupees_to_paise(price));
-    let fees = crate::trader::paise_to_rupees(crate::trader::rupees_to_paise(fees));
+    let price_paise = crate::trader::rupees_to_paise(*price);
+    let fees_paise = crate::trader::rupees_to_paise(*fees);
     Some(Fill {
         ts,
         symbol: r.symbol.clone(),
         order_id: id.clone(),
         side: r.side,
-        qty,
-        price,
-        price_paise: crate::trader::rupees_to_paise(price),
-        fees,
-        fees_paise: crate::trader::rupees_to_paise(fees),
+        qty: *qty,
+        price: crate::trader::paise_to_rupees(price_paise),
+        price_paise,
+        fees: crate::trader::paise_to_rupees(fees_paise),
+        fees_paise,
         reason: r.reason.clone(),
     })
 }

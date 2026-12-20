@@ -163,10 +163,8 @@ impl Trader {
                     if !price.is_finite() || price <= 0.0 || !fees.is_finite() || fees < 0.0 {
                         return events;
                     }
-                    let booked_price = paise_to_rupees(rupees_to_paise(price));
-                    let booked_fees = paise_to_rupees(rupees_to_paise(fees));
                     let booked_price_paise = rupees_to_paise(price);
-                    let booked_fees_paise = rupees_to_paise(fees);
+                    let mut booked_fees_paise = rupees_to_paise(fees);
                     let remaining_before = o.remaining();
                     let mut q = qty.min(remaining_before);
                     if o.req.side == Side::Buy && booked_price_paise > 0 {
@@ -174,6 +172,15 @@ impl Trader {
                             / booked_price_paise) as u64;
                         q = q.min(max_affordable);
                     }
+                    if q > 0 && q < qty {
+                        booked_fees_paise = round_half_even_ratio(
+                            booked_fees_paise as i128 * q as i128,
+                            qty as i128,
+                        )
+                        .clamp(0, i64::MAX as i128) as i64;
+                    }
+                    let booked_price = paise_to_rupees(booked_price_paise);
+                    let booked_fees = paise_to_rupees(booked_fees_paise);
                     if q > 0 {
                         o.filled += q;
                         fill = Some((
