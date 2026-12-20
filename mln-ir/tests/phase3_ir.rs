@@ -448,3 +448,35 @@ exit = false
     let upper = &g.nodes[g.nodes[g.entry.0 as usize].inputs[0].0 as usize];
     assert_eq!(upper.clock, IrClock::Tf(Tf::new(1, TfUnit::Hour)));
 }
+
+#[test]
+fn rejects_runtime_ifelse_and_lag_on_tf_and_str() {
+    let reg = tier1_registry();
+    let cfg = CheckConfig::default();
+
+    for src in [
+        "entry = (\"a\" if close > open else \"b\") == \"a\"\nexit = false\n",
+        "entry = (5m if close > open else 15m) == 5m\nexit = false\n",
+        "entry = position.side[1] == \"flat\"\nexit = false\n",
+    ] {
+        let p = parse(src);
+        let c = mln_check::check(&p.program, &reg, &cfg);
+        let err = lower(&p.program, &c.program, &reg)
+            .expect_err(&format!("expected lower error for:\n{src}"));
+        assert!(
+            matches!(err, IrError::Unsupported(_)),
+            "expected Unsupported for `{src}`, got {err:?}"
+        );
+    }
+
+    // Constant-folded IfElse and lag[0] on Str/Tf remain allowed.
+    let ok_src = "\
+s = \"a\" if true else \"b\"
+t = 5m if false else 15m
+entry = (s == \"a\") and (t == 15m) and (position.side[0] == \"flat\")
+exit = false
+";
+    let p = parse(ok_src);
+    let c = mln_check::check(&p.program, &reg, &cfg);
+    assert!(lower(&p.program, &c.program, &reg).is_ok());
+}

@@ -659,8 +659,11 @@ impl<'a> Lowerer<'a> {
                 let ty = match (vt.ty, vo.ty) {
                     (IrTy::Bool, IrTy::Bool) => IrTy::Bool,
                     (IrTy::Dec, IrTy::Dec) if vc.const_val.is_some() => IrTy::Dec,
-                    (IrTy::Tf, IrTy::Tf) => IrTy::Tf,
-                    (IrTy::Str, IrTy::Str) => IrTy::Str,
+                    (IrTy::Tf, IrTy::Tf) | (IrTy::Str, IrTy::Str) => {
+                        return Err(IrError::Unsupported(
+                            "if_else is not supported on Tf or Str series",
+                        ));
+                    }
                     _ => IrTy::Num,
                 };
                 let clock = combine_ir_clocks(&[vc.clock, vt.clock, vo.clock], self.base_clock);
@@ -683,6 +686,11 @@ impl<'a> Lowerer<'a> {
                 let k = u64::try_from(k_i64).map_err(|_| IrError::Unsupported("negative index"))?;
                 if k == 0 || vb.clock == IrClock::Constant {
                     return Ok(vb);
+                }
+                if matches!(vb.ty, IrTy::Tf | IrTy::Str) {
+                    return Err(IrError::Unsupported(
+                        "lag is not supported on Tf or Str series",
+                    ));
                 }
                 let node =
                     self.intern_node(IrOp::Lag(k), vec![vb.node], Vec::new(), vb.clock, vb.ty);
