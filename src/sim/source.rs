@@ -47,6 +47,19 @@ pub trait CandleSource: Send + Sync {
         tf: Timeframe,
         range: DateRange,
     ) -> Result<CandleStream, SourceError>;
+    /// Open a stream that retains up to `warmup_bars` candles per symbol strictly
+    /// before `range.from` so indicators warm up before the active window begins.
+    /// Sources that already filter strictly to `[range.from, range.to]` in `open`
+    /// should override this to expose the pre-`from` warmup tail.
+    fn open_with_warmup(
+        &self,
+        symbols: &[Symbol],
+        tf: Timeframe,
+        range: DateRange,
+        _warmup_bars: usize,
+    ) -> Result<CandleStream, SourceError> {
+        self.open(symbols, tf, range)
+    }
     fn fingerprint(&self, symbols: &[Symbol], tf: Timeframe, range: DateRange) -> Fingerprint;
     fn stats(&self) -> SourceStats {
         SourceStats::default()
@@ -676,9 +689,12 @@ impl CandleSource for FileSource {
         }
         let iter = std::iter::from_fn(move || loop {
             let Reverse((ts, s, i)) = heap.pop()?;
+            if range.to.is_some_and(|x| ts > x) {
+                return None;
+            }
             let c = heads[i].take().expect("heap head");
             let mut out = None;
-            if range.from.map_or(true, |x| ts >= x) && range.to.map_or(true, |x| ts <= x) {
+            if range.from.map_or(true, |x| ts >= x) {
                 out = Some(Ok((s, c)));
             }
             match cursors[i].next() {
@@ -694,6 +710,27 @@ impl CandleSource for FileSource {
             }
         });
         Ok(Box::new(iter))
+    }
+
+    fn open_with_warmup(
+        &self,
+        symbols: &[Symbol],
+        tf: Timeframe,
+        range: DateRange,
+        warmup_bars: usize,
+    ) -> Result<CandleStream, SourceError> {
+        if warmup_bars == 0 || range.from.is_none() {
+            return self.open(symbols, tf, range);
+        }
+        let stream = self.open(
+            symbols,
+            tf,
+            DateRange {
+                from: None,
+                to: range.to,
+            },
+        )?;
+        Ok(limit_to_warmup_window(stream, range.from, warmup_bars))
     }
 
     fn fingerprint(&self, symbols: &[Symbol], tf: Timeframe, range: DateRange) -> Fingerprint {

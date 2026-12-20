@@ -762,3 +762,39 @@ use crate::{
         assert!(res_write.is_ok());
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn file_source_run_preserves_pre_from_warmup_bars_and_stops_past_to() {
+        let base = std::env::temp_dir().join(format!("algomln-warmup-to-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // Bars 1..=3 warm up sma(3); bars 4..=6 are in [from, to]; bar 7 is the first
+        // row past `to` (heap lookahead), and row 8 is malformed so reading past `to`
+        // would fail when skip_bad is false.
+        let csv = concat!(
+            "ts,open,high,low,close,volume\n",
+            "1,10,10,10,10,100\n",
+            "2,10,10,10,10,100\n",
+            "3,10,10,10,10,100\n",
+            "4,10,10,10,10,100\n",
+            "5,11,11,11,11,100\n",
+            "6,12,12,12,12,100\n",
+            "7,13,13,13,13,100\n",
+            "bad,1,1,1,1,1\n",
+        );
+        std::fs::write(base.join("ABC.csv"), csv).unwrap();
+        let src = FileSource::new(&base);
+        let p = crate::compile("TRADE_IN ABC\nWHEN sma(3) >= 10\nBUY 1\n").unwrap();
+        let mut cfg = config();
+        cfg.range = DateRange {
+            from: Some(4),
+            to: Some(6),
+        };
+        cfg.warmup_bars = 2; // bars 2,3 observed pre-from; bar 4 completes sma(3)
+        let r = run(&p, &src, cfg, None).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        // With warmup bars 2 and 3 observed, sma(3) is warm on bar 4 -> buys at bar 5 open.
+        assert_eq!(r.fills.len(), 1);
+        assert_eq!(r.fills[0].ts, 5);
+        assert_eq!(r.fills[0].price, 11.0);
+    }

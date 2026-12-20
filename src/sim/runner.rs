@@ -93,10 +93,11 @@ pub fn run_precomputed(
         .unwrap_or_else(|| program.symbols().into_iter().map(str::to_owned).collect());
     symbols.sort();
     symbols.dedup();
-    let stream = source.open(
+    let stream = source.open_with_warmup(
         &symbols,
         config.timeframe,
         config.range,
+        config.warmup_bars,
     )?;
     let stream = limit_to_warmup_window(stream, config.range.from, config.warmup_bars);
     let mut series = BTreeMap::<Symbol, Vec<Candle>>::new();
@@ -188,10 +189,11 @@ fn run_internal(
     let mut trader_time = std::time::Duration::ZERO;
 
     let t_load_start = std::time::Instant::now();
-    let stream = source.open(
+    let stream = source.open_with_warmup(
         &symbols,
         config.timeframe,
         config.range,
+        config.warmup_bars,
     )?;
     let mut stream = limit_to_warmup_window(stream, config.range.from, config.warmup_bars);
     load_time += t_load_start.elapsed();
