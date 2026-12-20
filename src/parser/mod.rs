@@ -338,7 +338,7 @@ impl<'a> Parser<'a> {
             return Ok(Action::SellAll);
         }
         let n = self.number()?;
-        let number_end = self.span().start;
+        let number_end = self.t[self.i.saturating_sub(1)].span.end;
         let amount = if self.take_word("WORTH") {
             if n.starts_with(['-', '+']) {
                 return self.fail("WORTH requires an unsigned decimal amount");
@@ -653,6 +653,8 @@ mod tests {
             "TRADE_IN ABC\nTRADE_IN XYZ\n",
             "TRADE_IN ABC\nSTRATEGY late\n",
             "TRADE_IN ABC\nSTOP_LOSS 2 %\n",
+            "TRADE_IN ABC\nWHEN close > 1\nBUY 10 %\n",
+            "TRADE_IN ABC\nWHEN close > 1\nSELL 10 %\n",
             "TRADE_IN ABC\nWHEN close > 1\nBUY 1%WORTH\n",
             "TRADE_IN ABC\nWHEN close > 1\nSELL ALL 1\n",
             "TRADE_IN ABC\nWHEN 1 < close < 10\nBUY 1\n",
