@@ -239,3 +239,40 @@ exit = close < peak
         "expected no cascading checker E0200 errors, got: {errs:?}"
     );
 }
+
+#[test]
+fn warmup_report_includes_state_mutators_declared_after_read() {
+    let direct_src = "\
+state peak:
+    init = 0.0
+entry = close > peak
+while long:
+    peak = sma(close, 200)
+exit = false
+";
+    let direct_out = run_check(direct_src);
+    assert!(direct_out.is_ok(), "unexpected errors: {:?}", direct_out.diags);
+    assert_eq!(direct_out.program.warmup.max_base_bars_estimate, 199);
+
+    let indirect_src = "\
+state s1:
+    init = 0.0
+state s2:
+    init = 0.0
+def read_s2() = s2
+a = read_s2() + 1.0
+entry = close > a
+on enter:
+    s2 = s1
+while long:
+    s1 = sma(close, 50)
+exit = false
+";
+    let indirect_out = run_check(indirect_src);
+    assert!(
+        indirect_out.is_ok(),
+        "unexpected errors: {:?}",
+        indirect_out.diags
+    );
+    assert_eq!(indirect_out.program.warmup.max_base_bars_estimate, 49);
+}

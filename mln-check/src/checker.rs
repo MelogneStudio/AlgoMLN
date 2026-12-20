@@ -84,6 +84,8 @@ struct Checker<'a> {
     declared_top: HashMap<String, Span>,
     globals: HashMap<String, Binding>,
     state_vars: HashSet<String>,
+    state_deps: HashMap<String, HashSet<String>>,
+    active_state_deps: Vec<HashSet<String>>,
     scopes: Vec<HashMap<String, Binding>>,
     local_declared: Vec<HashMap<String, Span>>,
     seen_score_names: HashSet<String>,
@@ -109,6 +111,8 @@ impl<'a> Checker<'a> {
             declared_top: HashMap::new(),
             globals: HashMap::new(),
             state_vars: HashSet::new(),
+            state_deps: HashMap::new(),
+            active_state_deps: Vec::new(),
             scopes: Vec::new(),
             local_declared: Vec::new(),
             seen_score_names: HashSet::new(),
@@ -294,7 +298,9 @@ impl<'a> Checker<'a> {
         for stmt in &self.program.stmts {
             match stmt {
                 Stmt::Assign { name, value, span } => {
+                    self.active_state_deps.push(HashSet::new());
                     let mut expr = self.check_expr(value, ambient, Some(&name.name));
+                    let deps = self.active_state_deps.pop().unwrap_or_default();
                     if matches!(expr.ty, Ty::Position | Ty::Symbol) {
                         self.emit_error(
                             "E0300",
@@ -322,6 +328,9 @@ impl<'a> Checker<'a> {
                             name.span,
                         );
                     } else {
+                        if !deps.is_empty() {
+                            self.state_deps.insert(name.name.clone(), deps);
+                        }
                         self.globals.insert(
                             name.name.clone(),
                             Binding {
@@ -935,13 +944,37 @@ impl<'a> Checker<'a> {
             Clock::Constant => self.config.base_clock,
             Clock::Tf(tf) => tf,
         };
-        let own_clock_bars = b.warmups.get(&expr_clock).copied().unwrap_or(0);
+        let mut by_clock = b.warmups.clone();
+        let mut visited: HashSet<&str> = HashSet::new();
+        visited.insert(name);
+        let mut stack: Vec<&str> = self
+            .state_deps
+            .get(name)
+            .into_iter()
+            .flat_map(|s| s.iter().map(String::as_str))
+            .collect();
+        while let Some(dep) = stack.pop() {
+            if !visited.insert(dep) {
+                continue;
+            }
+            if let Some(db) = self.globals.get(dep) {
+                by_clock = merge_warmups(&[&by_clock, &db.warmups]);
+            }
+            if let Some(next) = self.state_deps.get(dep) {
+                for n in next {
+                    if !visited.contains(n.as_str()) {
+                        stack.push(n.as_str());
+                    }
+                }
+            }
+        }
+        let own_clock_bars = by_clock.get(&expr_clock).copied().unwrap_or(0);
 
         let mut primary_clock = expr_clock;
         let mut primary_clock_bars = own_clock_bars;
         let mut max_est = 0u64;
 
-        for (&tf, &bars) in &b.warmups {
+        for (&tf, &bars) in &by_clock {
             let ratio = tf.minutes().div_ceil(base_min).max(1);
             let est = bars.saturating_mul(ratio);
             if est > max_est {
@@ -957,7 +990,7 @@ impl<'a> Checker<'a> {
             own_clock_bars,
             primary_clock,
             primary_clock_bars,
-            by_clock: b.warmups.clone(),
+            by_clock,
             base_bars_estimate: max_est,
         }
     }
@@ -972,8 +1005,16 @@ impl<'a> Checker<'a> {
         for stmt in body {
             match stmt {
                 Stmt::Assign { name, value, span } => {
+                    self.active_state_deps.push(HashSet::new());
                     let mut expr = self.check_expr(value, ambient, None);
+                    let deps = self.active_state_deps.pop().unwrap_or_default();
                     if self.state_vars.contains(&name.name) {
+                        if !deps.is_empty() {
+                            self.state_deps
+                                .entry(name.name.clone())
+                                .or_default()
+                                .extend(deps);
+                        }
                         if let Some((target_ty, target_clock)) =
                             self.globals.get(&name.name).map(|b| (b.ty, b.clock))
                         {
@@ -1081,6 +1122,13 @@ impl<'a> Checker<'a> {
     fn lookup_global(&mut self, name: &str) -> Option<Binding> {
         let b = self.globals.get_mut(name)?;
         b.used = true;
+        if let Some(top) = self.active_state_deps.last_mut() {
+            if self.state_vars.contains(name) {
+                top.insert(name.to_string());
+            } else if let Some(sub) = self.state_deps.get(name) {
+                top.extend(sub.iter().cloned());
+            }
+        }
         Some(b.clone())
     }
 
