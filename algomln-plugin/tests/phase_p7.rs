@@ -1001,3 +1001,123 @@ fn e22_every_submit_cancel_and_modify_writes_audit_entry() {
     assert!(entries[2].detail.contains("cancelled"));
     let _ = (thread::current().id(), Arc::new(0), HostCeilings::default());
 }
+
+#[test]
+fn disable_then_enable_restores_orders_and_timers_while_kill_switch_stays_latched() {
+    let clock = HostClock::deterministic(RunMode::Paper, 1_000);
+    let host = PluginHost::with_services(
+        HostRuntimeConfig::default(),
+        clock.clone(),
+        algomln_plugin::TradesService::new(),
+        AuditLog::new(),
+        None,
+    )
+    .unwrap();
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (memory (export "memory") 1)
+          (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+          (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 0))
+          (func (export "_algomln_free") (param i32 i32))
+        )
+        "#,
+    )
+    .unwrap();
+    let cap = exec_cap(10, 10_000_000, 10, 10, vec!["INFY"], FaultAction::AlertOnly);
+    let manifest = Manifest {
+        schema: 1,
+        plugin: PluginMeta {
+            id: "toggle".into(),
+            name: "Toggle".into(),
+            version: "1.0.0".into(),
+            description: None,
+            entrypoint: "p.wasm".into(),
+            sha256: None,
+            min_host: None,
+        },
+        capabilities: Capabilities {
+            execute: Some(cap.clone()),
+            timers: Some(algomln_plugin::TimersCap {
+                max_timers: 2,
+                min_interval_ms: 1000,
+            }),
+            ..Capabilities::default()
+        },
+        config: Vec::new(),
+        limits: Limits::default(),
+        backtest: None,
+        dsl: Default::default(),
+        visual: Default::default(),
+    };
+    host.execution().trader().set_last_price("INFY", 100_000);
+    host.load_plugin(&manifest, &wasm).unwrap();
+    host.enable_plugin("toggle").unwrap();
+
+    let order = raw_intent(
+        "INFY",
+        "BUY",
+        serde_json::json!(1),
+        "LIMIT",
+        Some(serde_json::json!(100_000)),
+        false,
+        None,
+    );
+    let id1 = host
+        .execution()
+        .order_submit("toggle", &cap, BacktestSupport::Full, &order, RunMode::Paper)
+        .unwrap();
+    assert_eq!(
+        host.execution()
+            .trader()
+            .open_order_count_for_plugin("toggle"),
+        1
+    );
+
+    // Disable cancels open orders and blocks new non-reduce-only orders.
+    host.disable_plugin("toggle").unwrap();
+    assert_eq!(
+        host.execution()
+            .trader()
+            .open_order_count_for_plugin("toggle"),
+        0
+    );
+    assert_eq!(
+        host.execution()
+            .order_submit("toggle", &cap, BacktestSupport::Full, &order, RunMode::Paper)
+            .unwrap_err()
+            .code,
+        "PL0611"
+    );
+    let _ = id1;
+
+    // Re-enabling via enable_plugin must allow new orders again.
+    host.enable_plugin("toggle").unwrap();
+    host.execution()
+        .order_submit("toggle", &cap, BacktestSupport::Full, &order, RunMode::Paper)
+        .expect("orders must succeed after disable -> enable");
+
+    // Disable + re_enable_plugin must also restore timers and order submission.
+    host.disable_plugin("toggle").unwrap();
+    host.re_enable_plugin("toggle");
+    assert_eq!(
+        host.plugin_timers("toggle")
+            .unwrap()
+            .timer_set(1, 1000, 0, RunMode::Paper, clock.now_ms()),
+        algomln_plugin::ABI_OK
+    );
+    host.execution()
+        .order_submit("toggle", &cap, BacktestSupport::Full, &order, RunMode::Paper)
+        .expect("orders must succeed after disable -> re_enable_plugin");
+
+    // Explicit trigger_kill_switch stays latched across enable_plugin.
+    host.execution().trigger_kill_switch(Some("toggle"));
+    host.enable_plugin("toggle").unwrap();
+    assert_eq!(
+        host.execution()
+            .order_submit("toggle", &cap, BacktestSupport::Full, &order, RunMode::Paper)
+            .unwrap_err()
+            .code,
+        "PL0611"
+    );
+}

@@ -826,6 +826,7 @@ struct PluginExecState {
     idempotency: HashMap<String, IdempotencyRecord>,
     daily_loss_limit_paise: Option<i64>,
     disabled: bool,
+    paused: bool,
     kill_switch_active: bool,
     flattened: bool,
 }
@@ -860,6 +861,26 @@ impl ExecutionService {
 
     pub fn trader(&self) -> &TraderStateHandle {
         &self.trader
+    }
+
+    /// Pauses non-reduce-only order submission for `plugin_id` and cancels its open orders.
+    /// Unlike [`Self::trigger_kill_switch`], this can be lifted by [`Self::resume_plugin`].
+    pub fn pause_plugin(&self, plugin_id: &str) {
+        self.plugins
+            .lock()
+            .unwrap()
+            .entry(plugin_id.to_string())
+            .or_default()
+            .paused = true;
+        self.trader.cancel_all_for_plugin(plugin_id);
+    }
+
+    /// Resumes order submission for a plugin paused by [`Self::pause_plugin`].
+    /// Does not clear an explicit kill switch or daily-loss disable.
+    pub fn resume_plugin(&self, plugin_id: &str) {
+        if let Some(pst) = self.plugins.lock().unwrap().get_mut(plugin_id) {
+            pst.paused = false;
+        }
     }
 
     pub fn trigger_kill_switch(&self, plugin_id: Option<&str>) {
@@ -1132,11 +1153,15 @@ impl ExecutionService {
         {
             let mut pmap = self.plugins.lock().unwrap();
             let pst = pmap.entry(plugin_id.to_string()).or_default();
-            if pst.kill_switch_active && !raw.reduce_only {
+            if (pst.kill_switch_active || pst.paused) && !raw.reduce_only {
                 return Err(ExecutionError::new(
                     "PL0611",
                     ABI_ERR_PERMISSION_DENIED,
-                    "kill switch active",
+                    if pst.kill_switch_active {
+                        "kill switch active"
+                    } else {
+                        "plugin execution is paused"
+                    },
                 ));
             }
             if pst.disabled {

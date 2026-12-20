@@ -619,6 +619,7 @@ impl PluginHost {
     /// Transitions a `Loaded` or `Disabled` plugin to `Enabled` and invokes `_algomln_on_enable` if exported.
     pub fn enable_plugin(&self, id: &str) -> Result<(), Diagnostic> {
         self.call_if_exported(id, "_algomln_on_enable", CallKind::Lifecycle)?;
+        let mut resumed = false;
         if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
             let mut st = slot.state.lock().unwrap();
             if *st == PluginState::Loaded || *st == PluginState::Disabled {
@@ -626,7 +627,11 @@ impl PluginHost {
                 if slot.timers_granted {
                     slot.timers.set_active(true);
                 }
+                resumed = true;
             }
+        }
+        if resumed {
+            self.execution.resume_plugin(id);
         }
         Ok(())
     }
@@ -636,7 +641,7 @@ impl PluginHost {
         if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
             slot.timers.set_active(false);
         }
-        self.execution.trigger_kill_switch(Some(id));
+        self.execution.pause_plugin(id);
         let _ = self.call_if_exported(id, "_algomln_on_disable", CallKind::Lifecycle);
         if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
             let mut st = slot.state.lock().unwrap();
@@ -1015,6 +1020,7 @@ impl PluginHost {
     /// Explicitly clears quarantine for `id` and re-enables it if loaded (O14).
     pub fn re_enable_plugin(&self, id: &str) {
         self.quarantine.lock().unwrap().re_enable(id);
+        let mut resumed = false;
         if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
             let mut st = slot.state.lock().unwrap();
             if matches!(
@@ -1022,8 +1028,15 @@ impl PluginHost {
                 PluginState::Quarantined | PluginState::Faulted | PluginState::Disabled
             ) {
                 *st = PluginState::Enabled;
+                if slot.timers_granted {
+                    slot.timers.set_active(true);
+                }
+                resumed = true;
             }
             *slot.consecutive_timeouts.lock().unwrap() = 0;
+        }
+        if resumed {
+            self.execution.resume_plugin(id);
         }
     }
 
