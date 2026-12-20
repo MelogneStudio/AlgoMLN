@@ -1720,9 +1720,12 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                             return ABI_ERR_INVALID_ARG;
                         };
                         let d = caller.data();
-                        let bars = match d.market_data.history(
+                        let bars = match d.market_data.history_scoped(
+                            &d.plugin_id,
                             sym,
                             tf,
+                            &d.market_timeframes,
+                            d.market_max_symbols,
                             count as usize,
                             to_ms,
                             &d.clock,

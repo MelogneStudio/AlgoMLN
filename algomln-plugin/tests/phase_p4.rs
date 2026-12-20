@@ -573,3 +573,63 @@ fn b16_market_data_in_backtest_with_support_none_returns_neg7() {
         i64::from(ABI_ERR_UNSUPPORTED_MODE)
     );
 }
+
+#[test]
+fn market_history_enforces_allowed_tfs_and_max_symbols() {
+    let clock = HostClock::deterministic(RunMode::Live, 120_000);
+    let host = PluginHost::with_services(
+        HostRuntimeConfig::default(),
+        clock,
+        TradesService::new(),
+        AuditLog::new(),
+        None,
+    )
+    .unwrap();
+    host.market_data().register_symbol("INFY");
+    host.market_data().register_symbol("TCS");
+    host.market_data()
+        .record_candle(candle("INFY", "5m", 60_000, 100, true));
+    host.market_data()
+        .record_candle(candle("INFY", "1d", 60_000, 100, true));
+    host.market_data()
+        .record_candle(candle("TCS", "5m", 60_000, 200, true));
+
+    // Layout:
+    // 0..4: "INFY", 4..7: "TCS", 7..9: "5m", 9..11: "1d", 1024..: output buffer
+    let wasm = wat::parse_str(
+        r#"(module
+            (import "algomln" "market_history" (func $hist (param i32 i32 i32 i32 i32 i64 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "INFYTCS5m1d")
+            (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+            (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 0))
+            (func (export "_algomln_free") (param i32 i32))
+            (func (export "hist_infy_5m") (param i64) (result i64)
+              (i64.extend_i32_s (call $hist (i32.const 0) (i32.const 4) (i32.const 7) (i32.const 2) (i32.const 10) (i64.const 999999) (i32.const 1024) (i32.const 4096))))
+            (func (export "hist_infy_1d") (param i64) (result i64)
+              (i64.extend_i32_s (call $hist (i32.const 0) (i32.const 4) (i32.const 9) (i32.const 2) (i32.const 10) (i64.const 999999) (i32.const 1024) (i32.const 4096))))
+            (func (export "hist_tcs_5m") (param i64) (result i64)
+              (i64.extend_i32_s (call $hist (i32.const 4) (i32.const 3) (i32.const 7) (i32.const 2) (i32.const 10) (i64.const 999999) (i32.const 1024) (i32.const 4096))))
+        )"#,
+    )
+    .unwrap();
+    let mut m = base_manifest("hist-caps");
+    m.capabilities.market_data = Some(MarketDataCap {
+        timeframes: vec!["5m".into()],
+        max_symbols: 1,
+    });
+    host.load_plugin(&m, &wasm).unwrap();
+
+    // Allowed symbol & timeframe succeeds.
+    assert!(host.call_operator_i64("hist-caps", "hist_infy_5m", 0).unwrap() > 0);
+    // Disallowed timeframe rejected with ABI_ERR_PERMISSION_DENIED (-1).
+    assert_eq!(
+        host.call_operator_i64("hist-caps", "hist_infy_1d", 0).unwrap(),
+        i64::from(ABI_ERR_PERMISSION_DENIED)
+    );
+    // Second symbol beyond max_symbols=1 rejected with ABI_ERR_TOO_LARGE (-4).
+    assert_eq!(
+        host.call_operator_i64("hist-caps", "hist_tcs_5m", 0).unwrap(),
+        i64::from(ABI_ERR_TOO_LARGE)
+    );
+}

@@ -60,6 +60,8 @@ struct MarketDataInner {
     feed_refs: BTreeMap<(String, String), usize>,
     /// Per-plugin active symbol set to enforce `max_symbols` (B02).
     plugin_symbols: HashMap<String, HashSet<String>>,
+    /// Per-plugin symbols accessed via `market_history` so `max_symbols` covers history too.
+    plugin_history_symbols: HashMap<String, HashSet<String>>,
     /// Historical completed candles keyed by `(symbol, timeframe)`.
     history: HashMap<(String, String), Vec<MarketCandle>>,
     /// Deduplication set of last delivered timestamp per `(plugin_id, symbol, timeframe)`.
@@ -121,7 +123,11 @@ impl MarketDataService {
         for sym in symbols {
             new_syms.insert(sym.clone());
         }
-        if new_syms.len() > max_symbols {
+        let mut combined_count = new_syms.len();
+        if let Some(hist) = g.plugin_history_symbols.get(plugin_id) {
+            combined_count += hist.iter().filter(|s| !new_syms.contains(*s)).count();
+        }
+        if combined_count > max_symbols {
             return Err(ABI_ERR_TOO_LARGE);
         }
 
@@ -170,6 +176,7 @@ impl MarketDataService {
             }
         }
         g.plugin_symbols.remove(plugin_id);
+        g.plugin_history_symbols.remove(plugin_id);
         g.last_delivered.retain(|(pid, _, _), _| pid != plugin_id);
     }
 
@@ -214,6 +221,81 @@ impl MarketDataService {
         }
         let pos = list.partition_point(|existing| existing.timestamp_ms <= candle.timestamp_ms);
         list.insert(pos, candle);
+    }
+
+    /// Queries up to `count` completed bars <= `to_ms` (clamped to `clock.now_ms()` in backtest, B07/B08),
+    /// enforcing the plugin's declared `allowed_tfs` and `max_symbols` capability caps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn history_scoped(
+        &self,
+        plugin_id: &str,
+        symbol: &str,
+        timeframe: &str,
+        allowed_tfs: &[String],
+        max_symbols: usize,
+        count: usize,
+        to_ms: i64,
+        clock: &HostClock,
+        backtest_support: BacktestSupport,
+    ) -> Result<Vec<MarketCandle>, i32> {
+        if clock.mode() == RunMode::Backtest && backtest_support == BacktestSupport::None {
+            return Err(ABI_ERR_UNSUPPORTED_MODE);
+        }
+        if count == 0 {
+            return Err(ABI_ERR_INVALID_ARG);
+        }
+        if count > MAX_HISTORY_BARS {
+            return Err(ABI_ERR_TOO_LARGE);
+        }
+        if !allowed_tfs.iter().any(|tf| tf == timeframe) {
+            return Err(ABI_ERR_PERMISSION_DENIED);
+        }
+        let mut g = self.inner.lock().unwrap();
+        if !g.catalog.contains(symbol) {
+            return Err(ABI_ERR_NOT_FOUND);
+        }
+        let already_known = g
+            .plugin_symbols
+            .get(plugin_id)
+            .is_some_and(|s| s.contains(symbol))
+            || g.plugin_history_symbols
+                .get(plugin_id)
+                .is_some_and(|s| s.contains(symbol));
+        if !already_known {
+            let sub_syms = g.plugin_symbols.get(plugin_id);
+            let hist_syms = g.plugin_history_symbols.get(plugin_id);
+            let mut total = sub_syms.map_or(0, HashSet::len);
+            if let Some(h) = hist_syms {
+                total += h
+                    .iter()
+                    .filter(|s| !sub_syms.is_some_and(|ss| ss.contains(*s)))
+                    .count();
+            }
+            if total >= max_symbols {
+                return Err(ABI_ERR_TOO_LARGE);
+            }
+            g.plugin_history_symbols
+                .entry(plugin_id.to_string())
+                .or_default()
+                .insert(symbol.to_string());
+        }
+        let effective_to = if clock.mode() == RunMode::Backtest {
+            to_ms.min(clock.now_ms())
+        } else {
+            to_ms
+        };
+        let Some(bars) = g.history.get(&(symbol.to_string(), timeframe.to_string())) else {
+            return Ok(Vec::new());
+        };
+        let mut eligible: Vec<MarketCandle> = bars
+            .iter()
+            .filter(|b| b.completed && b.timestamp_ms <= effective_to)
+            .cloned()
+            .collect();
+        if eligible.len() > count {
+            eligible = eligible.split_off(eligible.len() - count);
+        }
+        Ok(eligible)
     }
 
     /// Queries up to `count` completed bars <= `to_ms` (clamped to `clock.now_ms()` in backtest, B07/B08).
