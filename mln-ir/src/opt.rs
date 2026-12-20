@@ -43,6 +43,7 @@ pub fn optimize_ir(graph: &IrGraph) -> IrGraph {
     // Pass 1: Constant folding + Global CSE in topological order.
     let mut remap: Vec<NodeId> = Vec::with_capacity(graph.nodes.len());
     let mut folded_nodes: Vec<IrNode> = Vec::with_capacity(graph.nodes.len());
+    let mut folded_is_local: Vec<bool> = Vec::with_capacity(graph.nodes.len());
     let mut cse: HashMap<OptCseKey, NodeId> = HashMap::new();
 
     for node in &graph.nodes {
@@ -101,6 +102,7 @@ pub fn optimize_ir(graph: &IrGraph) -> IrGraph {
                 clock,
                 ty,
             });
+            folded_is_local.push(false);
             remap.push(new_id);
         } else {
             let new_id = NodeId(folded_nodes.len() as u32);
@@ -112,6 +114,7 @@ pub fn optimize_ir(graph: &IrGraph) -> IrGraph {
                 clock,
                 ty,
             });
+            folded_is_local.push(true);
             remap.push(new_id);
         }
     }
@@ -235,6 +238,9 @@ pub fn optimize_ir(graph: &IrGraph) -> IrGraph {
                 .iter()
                 .filter_map(|&id| {
                     let mid = map_id(id);
+                    if !folded_is_local[mid.0 as usize] {
+                        return None;
+                    }
                     let fid = compact[mid.0 as usize]?;
                     seen_blk.insert(fid).then_some(fid)
                 })
@@ -528,5 +534,48 @@ exit = false
             .filter(|n| matches!(n.op, IrOp::StateRead(_)))
             .count();
         assert_eq!(state_reads, 2, "must not merge StateRead across ExecBlock");
+    }
+
+    #[test]
+    fn does_not_hoist_global_nodes_into_state_blocks() {
+        let src = "\
+state x:
+    init = 0
+state y:
+    init = 0
+
+c = cumsum(1)
+a = x
+on close > 0:
+    x = 10
+on close > 0:
+    x = a if true else 0
+    y = c if true else 0
+entry = (x == 0) and (y > 0)
+exit = false
+";
+        let parsed = parse(src);
+        assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+        let unopt = lower_default(&parsed.program).expect("lower");
+        let opt = optimize_ir(&unopt);
+
+        let global_scheduled: HashSet<NodeId> = opt
+            .schedule
+            .iter()
+            .filter_map(|step| match *step {
+                IrExecStep::EvalNode(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+
+        for (bidx, blk) in opt.state_blocks.iter().enumerate() {
+            for &nid in &blk.nodes {
+                assert!(
+                    !global_scheduled.contains(&nid),
+                    "state_block[{bidx}] contains globally scheduled node {nid:?} ({:?})",
+                    opt.nodes[nid.0 as usize].op
+                );
+            }
+        }
     }
 }
