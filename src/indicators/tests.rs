@@ -322,3 +322,50 @@ fn rel_vol_period_zero_does_not_panic_and_long_series_updates_consistently() {
         }
     }
 }
+
+#[test]
+fn sliding_indicators_and_ema_recover_from_extreme_outliers() {
+    let mut provider = IncrementalProvider::new();
+    let sma = provider
+        .register(IndicatorSpec::new(IndicatorType::Sma, 2, None).unwrap())
+        .unwrap();
+    let bb = provider
+        .register(IndicatorSpec::new(IndicatorType::BbUpper, 2, Some(2.0)).unwrap())
+        .unwrap();
+    let rv = provider
+        .register(IndicatorSpec::new(IndicatorType::RelVol, 2, None).unwrap())
+        .unwrap();
+
+    // Post-outlier cancellation: [1e16, 1.0, 1.0, 1.0]
+    provider.advance(&sample(1, 1e16, 1e16)).unwrap();
+    provider.advance(&sample(2, 1.0, 1.0)).unwrap();
+    provider.advance(&sample(3, 1.0, 1.0)).unwrap();
+    assert!((provider.get(sma).unwrap() - 1.0).abs() < 1e-9);
+    assert!((provider.get(bb).unwrap() - 1.0).abs() < 1e-9);
+    provider.advance(&sample(4, 1.0, 1.0)).unwrap();
+    assert!((provider.get(rv).unwrap() - 1.0).abs() < 1e-9);
+
+    // Non-finite intermediate sum recovery for Sma and Ema warmup.
+    let mut p2 = IncrementalProvider::new();
+    let sma2 = p2
+        .register(IndicatorSpec::new(IndicatorType::Sma, 2, None).unwrap())
+        .unwrap();
+    let ema2 = p2
+        .register(IndicatorSpec::new(IndicatorType::Ema, 2, None).unwrap())
+        .unwrap();
+    let big = Candle {
+        timestamp: 1,
+        open: 1e308,
+        high: 1e308,
+        low: 1e308,
+        close: 1e308,
+        volume: 1.0,
+    };
+    let big2 = Candle { timestamp: 2, ..big };
+    p2.advance(&big).unwrap();
+    p2.advance(&big2).unwrap();
+    assert!(p2.get(ema2).is_some(), "EMA(2) must not stick at None on finite 1e308 warmup");
+    p2.advance(&sample(3, 1.0, 1.0)).unwrap();
+    p2.advance(&sample(4, 1.0, 1.0)).unwrap();
+    assert_eq!(p2.get(sma2), Some(1.0), "SMA(2) must recover after inf leaves window");
+}

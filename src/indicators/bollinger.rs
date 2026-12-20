@@ -33,7 +33,8 @@ impl Indicator for Bollinger {
     fn update(&mut self, c: &Candle) -> Option<f64> {
         self.ticks += 1;
         let full = self.n == self.p;
-        if full {
+        let prev_m2 = self.m2;
+        let evicted = if full {
             let old = self.buf[self.pos] - self.anchor.unwrap_or(0.0);
             self.sum -= old;
             if self.p > 1 {
@@ -44,11 +45,13 @@ impl Indicator for Bollinger {
                 self.mean_offset = 0.0;
                 self.m2 = 0.0;
             }
+            old
         } else {
-            self.n += 1
-        }
+            self.n += 1;
+            0.0
+        };
         let x = c.close;
-        let anchor = *self.anchor.get_or_insert(x);
+        let mut anchor = *self.anchor.get_or_insert(x);
         let centered = x - anchor;
         self.buf[self.pos] = x;
         self.sum += centered;
@@ -60,12 +63,21 @@ impl Indicator for Bollinger {
         if self.pos == self.p {
             self.pos = 0;
         }
-        if (self.ticks & 4095) == 0 {
-            self.sum = self.buf.iter().take(self.n).map(|x| x - anchor).sum();
+        if (self.ticks & 4095) == 0
+            || !self.sum.is_finite()
+            || !self.mean_offset.is_finite()
+            || !self.m2.is_finite()
+            || (full && evicted != 0.0 && self.sum.abs() <= evicted.abs() * 1e-4)
+            || (full && prev_m2 > 0.0 && self.m2 <= prev_m2 * 1e-4)
+        {
+            anchor = x;
+            self.anchor = Some(anchor);
+            self.sum = 0.0;
             self.mean_offset = 0.0;
             self.m2 = 0.0;
             for (i, value) in self.buf.iter().take(self.n).enumerate() {
                 let value = *value - anchor;
+                self.sum += value;
                 let delta = value - self.mean_offset;
                 let n = (i + 1) as f64;
                 self.mean_offset += delta / n;

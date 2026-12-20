@@ -31,15 +31,21 @@ impl Indicator for RelVol {
         } else {
             None
         };
-        if self.count == self.p {
-            self.sum -= self.values[self.pos];
+        let evicted = if self.count == self.p {
+            let old = self.values[self.pos];
+            self.sum -= old;
+            old
         } else {
             self.count += 1;
-        }
+            0.0
+        };
         self.values[self.pos] = c.volume;
         self.sum += c.volume;
         self.pos = (self.pos + 1) % self.p;
-        if (self.ticks & 4095) == 0 {
+        if (self.ticks & 4095) == 0
+            || !self.sum.is_finite()
+            || (evicted != 0.0 && self.sum.abs() <= evicted.abs() * 1e-4)
+        {
             self.sum = self.values.iter().take(self.count).sum();
         }
         out
