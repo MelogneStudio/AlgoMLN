@@ -250,18 +250,27 @@ impl DhanTradingClient {
             == Some("failure");
 
         if status.is_success() && !is_failure {
-            let json = json_err.unwrap_or(serde_json::Value::Null);
+            let Some(json) = json_err else {
+                return Err(ExecRestError::UnknownOutcome {
+                    class: ErrorClass::UnknownOutcome,
+                    message: "place_order returned 2xx with non-JSON body".into(),
+                    raw_body: Some(body_text),
+                });
+            };
             let order_id = json
                 .get("orderId")
-                .and_then(|v| v.as_str().or_else(|| v.as_i64().map(|_| "")))
-                .map(|s| {
-                    if s.is_empty() {
-                        json.get("orderId").unwrap().to_string()
-                    } else {
-                        s.to_string()
-                    }
+                .and_then(|v| {
+                    v.as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
                 })
-                .unwrap_or_else(|| "UNKNOWN".into());
+                .ok_or_else(|| ExecRestError::UnknownOutcome {
+                    class: ErrorClass::UnknownOutcome,
+                    message: "place_order returned 2xx without orderId".into(),
+                    raw_body: Some(body_text.clone()),
+                })?;
             let order_status = json
                 .get("orderStatus")
                 .and_then(|v| v.as_str())
@@ -461,32 +470,31 @@ impl DhanTradingClient {
             };
         }
 
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body_text) {
-            // Check if Dhan returns an error indicating not found or failure
-            if json.get("status").and_then(|s| s.as_str()) == Some("failure") {
-                let msg = json
-                    .get("errorMessage")
-                    .or_else(|| json.get("message"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if msg.contains("not found") || msg.contains("no order") {
-                    return Ok(None);
-                }
-                return Err(ExecRestError::Rejected {
-                    class: ErrorClass::BusinessRejection,
-                    message: msg,
-                    raw_body: Some(body_text),
-                });
-            }
-            if json.get("orderId").is_none() {
+        let json: serde_json::Value = serde_json::from_str(&body_text)
+            .map_err(|e| ExecRestError::Malformed(format!("invalid JSON from get_order_by_correlation: {e}")))?;
+        // Check if Dhan returns an error indicating not found or failure
+        if json.get("status").and_then(|s| s.as_str()) == Some("failure") {
+            let msg = json
+                .get("errorMessage")
+                .or_else(|| json.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if msg.contains("not found") || msg.contains("no order") {
                 return Ok(None);
             }
-            if let Ok(norm) = parse_rest_order(&json) {
-                return Ok(Some(norm));
-            }
+            return Err(ExecRestError::Rejected {
+                class: ErrorClass::BusinessRejection,
+                message: msg,
+                raw_body: Some(body_text),
+            });
         }
-        Ok(None)
+        if json.get("orderId").is_none() {
+            return Ok(None);
+        }
+        let norm = parse_rest_order(&json)
+            .map_err(|e| ExecRestError::Malformed(format!("failed parsing order by correlation: {e}")))?;
+        Ok(Some(norm))
     }
 
     /// Read fill details for order: GET /trades/{orderId}
@@ -654,14 +662,25 @@ impl DhanTradingClient {
             .await
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
 
+        let status_code = resp.status();
         let body_text = resp.text().await.unwrap_or_default();
+        if !status_code.is_success() {
+            let class = classify_error(Some(status_code.as_u16()), None, None, Some(&body_text));
+            return match class {
+                ErrorClass::FatalAuth => Err(ExecRestError::Auth(body_text)),
+                ErrorClass::Throttle => Err(ExecRestError::Throttle(body_text)),
+                _ => Err(ExecRestError::Transport(format!(
+                    "HTTP {status_code}: {body_text}"
+                ))),
+            };
+        }
         let json: serde_json::Value = serde_json::from_str(&body_text)
             .map_err(|e| ExecRestError::Malformed(e.to_string()))?;
 
         let status = json
             .get("killSwitchStatus")
             .and_then(|v| v.as_str())
-            .unwrap_or("UNKNOWN")
+            .ok_or_else(|| ExecRestError::Malformed("missing killSwitchStatus field".into()))?
             .to_string();
         Ok(status)
     }
@@ -757,28 +776,38 @@ impl DhanTradingClient {
             return Ok(None);
         }
 
+        let status_code = resp.status();
         let body_text = resp.text().await.unwrap_or_default();
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body_text) {
-            let profit = json.get("profit").and_then(|v| v.as_f64());
-            let loss = json.get("loss").and_then(|v| v.as_f64());
-            let product_type = json
-                .get("productType")
-                .and_then(|v| v.as_str())
-                .unwrap_or("INTRADAY")
-                .to_string();
-            let kill_switch_active = json
-                .get("enableKillSwitch")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-
-            return Ok(Some(PnlExitRecord {
-                profit,
-                loss,
-                product_type,
-                kill_switch_active,
-            }));
+        if !status_code.is_success() {
+            let class = classify_error(Some(status_code.as_u16()), None, None, Some(&body_text));
+            return match class {
+                ErrorClass::FatalAuth => Err(ExecRestError::Auth(body_text)),
+                ErrorClass::Throttle => Err(ExecRestError::Throttle(body_text)),
+                _ => Err(ExecRestError::Transport(format!(
+                    "HTTP {status_code}: {body_text}"
+                ))),
+            };
         }
-        Ok(None)
+        let json: serde_json::Value = serde_json::from_str(&body_text)
+            .map_err(|e| ExecRestError::Malformed(e.to_string()))?;
+        let profit = json.get("profit").and_then(|v| v.as_f64());
+        let loss = json.get("loss").and_then(|v| v.as_f64());
+        let product_type = json
+            .get("productType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("INTRADAY")
+            .to_string();
+        let kill_switch_active = json
+            .get("enableKillSwitch")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        Ok(Some(PnlExitRecord {
+            profit,
+            loss,
+            product_type,
+            kill_switch_active,
+        }))
     }
 
     /// Emergency exit all positions: DELETE /positions
@@ -827,5 +856,70 @@ mod tests {
         assert_eq!(round_to_nearest_tick(25053, 5), 25055); // 25053 rounds up to 25055
         assert_eq!(round_to_nearest_tick(25054, 5), 25055);
         assert_eq!(round_to_nearest_tick(25055, 5), 25055);
+    }
+
+    fn spawn_one_shot(status: u16, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status} TEST\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+        format!("http://{addr}/v2")
+    }
+
+    #[tokio::test]
+    async fn test_rest_error_and_malformed_responses_not_swallowed() {
+        let make_client = |base: String| {
+            DhanTradingClient::new(
+                ModeConfig {
+                    mode: ExecutionMode::Sandbox,
+                    base_url: base,
+                    token: Some("tok".into()),
+                    live_trading_acknowledged: false,
+                },
+                "1000".into(),
+            )
+        };
+        let req = OrderRequest {
+            local_id: "L1".into(),
+            security_id: "1333".into(),
+            side: Side::Buy,
+            quantity: 1,
+            kind: OrderKind::Market,
+            intent: crate::exec::types::OrderIntent::Entry,
+            local_seq: 1,
+        };
+
+        let c_html = make_client(spawn_one_shot(200, "<html>proxy error</html>"));
+        assert!(matches!(
+            c_html.place_order(&req, "AMLN-1", None).await,
+            Err(ExecRestError::UnknownOutcome { .. })
+        ));
+        assert!(matches!(
+            c_html.get_order_by_correlation("AMLN-1").await,
+            Err(ExecRestError::Malformed(_))
+        ));
+
+        let c_no_id = make_client(spawn_one_shot(200, r#"{"orderStatus":"TRANSIT"}"#));
+        assert!(matches!(
+            c_no_id.place_order(&req, "AMLN-1", None).await,
+            Err(ExecRestError::UnknownOutcome { .. })
+        ));
+
+        let c_500 = make_client(spawn_one_shot(500, r#"{"errorMessage":"down"}"#));
+        assert!(c_500.get_kill_switch_status().await.is_err());
+        assert!(c_500.get_pnl_exit().await.is_err());
     }
 }
