@@ -19,13 +19,10 @@ pub struct Catalog {
 impl Catalog {
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, DataError> {
         let p = path.as_ref();
-        let conn = match Connection::open_with_flags(
+        let conn = Connection::open_with_flags(
             p,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(c) => c,
-            Err(_) => Connection::open(p)?,
-        };
+        )?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         let _ = conn.execute_batch("PRAGMA foreign_keys=ON;");
         Ok(Self { conn })
@@ -881,5 +878,14 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn open_read_only_fails_on_missing_file_without_creating_it() {
+        let dir = temp_dir("open_ro_missing");
+        let missing = dir.join("does_not_exist.sqlite");
+        assert!(Catalog::open_read_only(&missing).is_err());
+        assert!(!missing.exists(), "open_read_only must not create missing DB");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
