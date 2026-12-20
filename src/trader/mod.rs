@@ -31,6 +31,9 @@ pub struct Trader {
     cfg: TraderConfig,
     prev_levels: BTreeMap<(Symbol, RuleId), bool>,
     positions: BTreeMap<Symbol, Position>,
+    // Exact (ex-fee cost_paise, entry_fees_paise) per open symbol, matching
+    // `sim::runner::derive_trades` so realized/unrealized PnL avoids per-share rounding drift.
+    position_lots: BTreeMap<Symbol, (i128, i128)>,
     orders: BTreeMap<OrderId, Pending>,
     completed_orders: BTreeMap<OrderId, OrderState>,
     last_prices: BTreeMap<Symbol, (f64, i64)>,
@@ -56,6 +59,7 @@ impl Trader {
             cfg,
             prev_levels: BTreeMap::new(),
             positions: BTreeMap::new(),
+            position_lots: BTreeMap::new(),
             orders: BTreeMap::new(),
             completed_orders: BTreeMap::new(),
             last_prices: BTreeMap::new(),
@@ -118,6 +122,16 @@ impl Trader {
 
     pub fn position(&self, s: &str) -> Option<&Position> {
         self.positions.get(s)
+    }
+
+    pub(crate) fn unrealized_pnl_paise(&self, s: &str, mark_paise: i64) -> Option<i64> {
+        let pos = self.positions.get(s)?;
+        if pos.filled_qty <= 0 {
+            return None;
+        }
+        let (cost_paise, entry_fees_paise) = self.position_lots.get(s).copied().unwrap_or((0, 0));
+        let unrealized = (mark_paise as i128) * (pos.filled_qty as i128) - cost_paise - entry_fees_paise;
+        Some(unrealized.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
     }
 
     pub fn order_state(&self, id: &str) -> Option<OrderState> {
@@ -236,15 +250,16 @@ impl Trader {
 
     fn apply_fill(&mut self, s: &str, side: Side, q: u64, p: i64, fees: i64) {
         let pos = self.positions.entry(s.to_owned()).or_default();
+        let lot = self.position_lots.entry(s.to_owned()).or_default();
         let q_i = q.min(i64::MAX as u64) as i64;
         match side {
             Side::Buy => {
                 let old = pos.filled_qty.max(0);
                 let total = old.saturating_add(q_i);
-                let old_cost = (old as i128) * (pos.avg_entry_paise as i128);
-                let fill_cost = (q_i as i128) * (p as i128) + fees as i128;
+                lot.0 += (q_i as i128) * (p as i128);
+                lot.1 += fees as i128;
                 pos.avg_entry_paise =
-                    round_half_even_ratio(old_cost + fill_cost, total.max(1) as i128)
+                    round_half_even_ratio(lot.0 + lot.1, total.max(1) as i128)
                         .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 pos.filled_qty = total;
                 let total_cost = q_i.saturating_mul(p).saturating_add(fees);
@@ -254,22 +269,37 @@ impl Trader {
                     .max(0);
             }
             Side::Sell => {
-                let closed = q.min(pos.filled_qty.max(0) as u64);
+                let old = pos.filled_qty.max(0) as u64;
+                let closed = q.min(old);
                 let closed_i = closed.min(i64::MAX as u64) as i64;
-                let realized = (p.saturating_sub(pos.avg_entry_paise))
-                    .saturating_mul(closed_i)
-                    .saturating_sub(fees);
+                let (entry_cost, entry_fee) = if old > 0 && closed > 0 {
+                    (
+                        round_half_even_ratio(lot.0 * closed as i128, old as i128),
+                        round_half_even_ratio(lot.1 * closed as i128, old as i128),
+                    )
+                } else {
+                    (0, 0)
+                };
+                let realized = ((p as i128) * (closed_i as i128) - entry_cost - entry_fee - fees as i128)
+                    .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 self.realized_pnl_today_paise =
                     self.realized_pnl_today_paise.saturating_add(realized);
                 self.realized_loss_today_paise = self
                     .realized_loss_today_paise
                     .saturating_add(realized.saturating_neg().max(0));
+                lot.0 -= entry_cost;
+                lot.1 -= entry_fee;
                 pos.filled_qty = pos
                     .filled_qty
                     .saturating_sub(q.min(i64::MAX as u64) as i64)
                     .max(0);
                 if pos.filled_qty == 0 {
+                    *lot = (0, 0);
                     pos.avg_entry_paise = 0;
+                } else {
+                    pos.avg_entry_paise =
+                        round_half_even_ratio(lot.0 + lot.1, pos.filled_qty as i128)
+                            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 }
                 if closed_i > 0 {
                     self.cash_paise = self

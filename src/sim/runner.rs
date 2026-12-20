@@ -565,8 +565,9 @@ fn run_internal(
             }
             let c = last.get(s)?;
             let last_close_paise = crate::trader::rupees_to_paise(c.close);
-            let unrealized_paise =
-                (last_close_paise - p.avg_entry_paise).saturating_mul(p.filled_qty);
+            let unrealized_paise = trader
+                .unrealized_pnl_paise(s, last_close_paise)
+                .unwrap_or_else(|| (last_close_paise - p.avg_entry_paise).saturating_mul(p.filled_qty));
             Some(OpenPosition {
                 symbol: s.clone(),
                 qty: p.filled_qty,

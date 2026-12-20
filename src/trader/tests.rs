@@ -932,3 +932,50 @@ fn partial_pending_exit_does_not_suppress_stop_loss_on_remaining_shares() {
     );
     assert!(next.orders.is_empty());
 }
+
+#[test]
+fn realized_pnl_avoids_per_share_fee_rounding_drift() {
+    let mut t = trader(
+        "TRADE_IN ABC\nWHEN close > 1\nBUY 1000\nWHEN close < 101\nSELL ALL\n",
+        200_000.0,
+    );
+    let buy = t
+        .on_frame(
+            &frame(1, &[("rule_1", true)], &[("rule_2", false)]),
+            &candle(1, 100.0),
+            Mode::Act,
+        )
+        .orders
+        .remove(0);
+    // Buy 1000 @ 100.00 with 6.00 fee (0.6 paise/share; rounded avg_entry_paise would be 10001).
+    t.on_order_event(OrderEvent::Acked {
+        id: buy.client_order_id.clone(),
+    });
+    t.on_order_event(OrderEvent::Filled {
+        id: buy.client_order_id,
+        qty: 1000,
+        price: 100.0,
+        fees: 6.0,
+    });
+    let sell = t
+        .on_frame(
+            &frame(2, &[("rule_1", false)], &[("rule_2", true)]),
+            &candle(2, 100.0),
+            Mode::Act,
+        )
+        .orders
+        .remove(0);
+    t.on_order_event(OrderEvent::Acked {
+        id: sell.client_order_id.clone(),
+    });
+    t.on_order_event(OrderEvent::Filled {
+        id: sell.client_order_id,
+        qty: 1000,
+        price: 100.0,
+        fees: 0.0,
+    });
+    // Exact realized PnL must equal -600 paise (-6.00), matching exact cash delta.
+    assert_eq!(t.realized_pnl_today_paise(), -600);
+    assert_eq!(t.realized_loss_today_paise(), 600);
+    assert_eq!(t.cash_paise() - 20_000_000, -600);
+}
