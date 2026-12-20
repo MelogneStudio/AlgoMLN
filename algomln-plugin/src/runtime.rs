@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use wasmtime::{Caller, Engine, Instance, Linker, Module, Store, Trap, Val};
+use wasmtime::{Caller, Engine, Instance, Linker, Module, Store, Trap, UpdateDeadline, Val};
 
 use crate::abi::{
     AuditLog, HostClock, RunMode, ABI_ERR_INVALID_ARG, ABI_ERR_NOT_FOUND,
@@ -83,6 +83,8 @@ struct StoreData {
     queue_lock: Arc<(Mutex<QueueState>, Condvar)>,
     queue_cap: usize,
     dropped_events: Arc<AtomicU64>,
+    killed: Arc<AtomicBool>,
+    call_deadline: Option<Instant>,
 }
 
 /// Safely slices `len` bytes from guest memory at `ptr`, rejecting negative,
@@ -151,7 +153,7 @@ struct QueueState {
 struct PluginSlot {
     state: Mutex<PluginState>,
     consecutive_timeouts: Mutex<u32>,
-    killed: AtomicBool,
+    killed: Arc<AtomicBool>,
     dropped_events: Arc<AtomicU64>,
     executed_events: AtomicU64,
     call_count: AtomicU64,
@@ -479,6 +481,7 @@ impl PluginHost {
             Condvar::new(),
         ));
         let dropped_events = Arc::new(AtomicU64::new(0));
+        let killed = Arc::new(AtomicBool::new(false));
 
         let mut store = Store::new(
             &self.engine,
@@ -511,15 +514,30 @@ impl PluginHost {
                 queue_lock: Arc::clone(&queue_lock),
                 queue_cap: self.cfg.queue_capacity,
                 dropped_events: Arc::clone(&dropped_events),
+                killed: Arc::clone(&killed),
+                call_deadline: None,
             },
         );
         store.limiter(|d| &mut d.limiter);
+        store.epoch_deadline_callback(|ctx| {
+            if ctx.data().killed.load(Ordering::SeqCst) {
+                return Err(wasmtime::Error::from(Trap::Interrupt));
+            }
+            if ctx
+                .data()
+                .call_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(wasmtime::Error::from(Trap::Interrupt));
+            }
+            Ok(UpdateDeadline::Continue(1))
+        });
 
         let mut linker = Linker::new(&self.engine);
         link_capabilities(&mut linker, &declared_caps)
             .map_err(|e| vec![Diagnostic::error("PL0206", format!("linker error: {e}"))])?;
 
-        store.set_epoch_deadline(budgets.lifecycle_ticks);
+        set_call_deadline(&mut store, budgets.lifecycle_ticks);
         let instance = match linker.instantiate(&mut store, &module) {
             Ok(inst) => inst,
             Err(err) => {
@@ -532,7 +550,7 @@ impl PluginHost {
         };
 
         // Check ABI version export.
-        store.set_epoch_deadline(budgets.op_ticks);
+        set_call_deadline(&mut store, budgets.op_ticks);
         let abi_fn = instance
             .get_typed_func::<(), i32>(&mut store, "_algomln_abi_version")
             .map_err(|_| {
@@ -554,7 +572,7 @@ impl PluginHost {
         let slot = Arc::new(PluginSlot {
             state: Mutex::new(PluginState::Loaded),
             consecutive_timeouts: Mutex::new(0),
-            killed: AtomicBool::new(false),
+            killed,
             dropped_events,
             executed_events: AtomicU64::new(0),
             call_count: AtomicU64::new(0),
@@ -767,9 +785,7 @@ impl PluginHost {
             return;
         };
         slot.killed.store(true, Ordering::SeqCst);
-        for _ in 0..10_000 {
-            self.engine.increment_epoch();
-        }
+        self.engine.increment_epoch();
         self.execution.trigger_kill_switch(Some(id));
         self.market_data.unsubscribe_all(id);
         self.shutdown_slot(&slot, false);
@@ -1189,6 +1205,11 @@ fn resolve_budgets(limits: &Limits, ceilings: &HostCeilings) -> Budgets {
     }
 }
 
+fn set_call_deadline(store: &mut Store<StoreData>, ticks_ms: u64) {
+    store.data_mut().call_deadline = Some(Instant::now() + Duration::from_millis(ticks_ms.max(1)));
+    store.set_epoch_deadline(1);
+}
+
 fn scheduler_loop(
     mut store: Store<StoreData>,
     instance: Instance,
@@ -1214,9 +1235,9 @@ fn scheduler_loop(
         match task {
             Task::Shutdown { call_unload, reply } => {
                 if call_unload && !slot.killed.load(Ordering::Relaxed) {
-                    store.set_epoch_deadline(budgets.lifecycle_ticks);
+                    set_call_deadline(&mut store, budgets.lifecycle_ticks);
                     let _ = invoke_guest(&mut store, &instance, "_algomln_on_disable", &[]);
-                    store.set_epoch_deadline(budgets.lifecycle_ticks);
+                    set_call_deadline(&mut store, budgets.lifecycle_ticks);
                     let _ = invoke_guest(&mut store, &instance, "_algomln_on_unload", &[]);
                 }
                 drop(store);
@@ -1249,7 +1270,7 @@ fn scheduler_loop(
                         CallKind::Event => budgets.event_ticks,
                         CallKind::Lifecycle => budgets.lifecycle_ticks,
                     };
-                    store.set_epoch_deadline(ticks);
+                    set_call_deadline(&mut store, ticks);
                     let started = Instant::now();
                     let call_res = invoke_guest(&mut store, &instance, &export, &args);
                     let elapsed_ns =
@@ -1302,7 +1323,7 @@ fn scheduler_loop(
                 {
                     continue;
                 }
-                store.set_epoch_deadline(budgets.event_ticks);
+                set_call_deadline(&mut store, budgets.event_ticks);
                 let started = Instant::now();
                 let call_res = invoke_guest_with_payload(
                     &mut store,

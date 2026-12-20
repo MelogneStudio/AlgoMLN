@@ -532,6 +532,42 @@ fn r20_kill_switch_halts_infinite_loop_quickly() {
 }
 
 #[test]
+fn kill_switch_does_not_timeout_sibling_plugin() {
+    let mut cfg = HostRuntimeConfig::default();
+    cfg.ceilings.event_ms = 2_000;
+    let host = std::sync::Arc::new(PluginHost::new(cfg).unwrap());
+    let bad_wasm = wat::parse_str(minimal_wat(r#"(func (export "spin") (loop $l (br $l)))"#)).unwrap();
+    // Bounded busy work (~50-150 ms) well below the 2_000 ms budget.
+    let good_wasm = wat::parse_str(minimal_wat(
+        r#"(func (export "work") (result i32)
+             (local $i i32)
+             (loop $l
+               (local.set $i (i32.add (local.get $i) (i32.const 1)))
+               (br_if $l (i32.lt_u (local.get $i) (i32.const 50000000)))
+             )
+             (i32.const 42)
+           )"#,
+    ))
+    .unwrap();
+    host.load_plugin(&base_manifest("bad"), &bad_wasm).unwrap();
+    host.load_plugin(&base_manifest("good"), &good_wasm).unwrap();
+    host.enqueue_event("bad", "spin");
+
+    let h = std::sync::Arc::clone(&host);
+    let t = thread::spawn(move || h.call_if_exported("good", "work", CallKind::Event));
+    thread::sleep(Duration::from_millis(5));
+    host.kill_switch("bad");
+
+    let res = t.join().unwrap();
+    assert!(
+        res.is_ok(),
+        "killing `bad` must not trip timeout on sibling `good`, got: {res:?}"
+    );
+    assert_eq!(host.state("bad"), Some(PluginState::Unloaded));
+    assert_eq!(host.state("good"), Some(PluginState::Loaded));
+}
+
+#[test]
 fn r21_operator_event_and_lifecycle_budgets_enforced_independently() {
     let cfg = HostRuntimeConfig {
         ceilings: HostCeilings {
