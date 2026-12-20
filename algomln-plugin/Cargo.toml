@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Sandboxed WebAssembly plugin system host for AlgoMLN2 (manifest, loader, capabilities)"
-license = "MIT"
+license-file.workspace = true
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

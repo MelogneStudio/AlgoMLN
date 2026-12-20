@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 description = "LangMelogne (.mln) oracle reference interpreter and incremental executor"
-license = "MIT"
+license-file.workspace = true
 
 [dependencies]
 mln-lang = { path = "../mln-lang" }

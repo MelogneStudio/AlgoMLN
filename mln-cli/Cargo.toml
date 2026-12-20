@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 description = "LangMelogne (.mln) CLI: mln check, mln dump-ir, mln run, mln fmt"
-license = "MIT"
+license-file.workspace = true
 
 [[bin]]
 name = "mln"

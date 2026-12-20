@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Lightweight standalone parser and claim inspector for Dhan access tokens"
-license = "MIT"
+license-file.workspace = true
 
 [dependencies]
 base64 = "0.22"
