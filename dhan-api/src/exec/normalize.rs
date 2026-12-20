@@ -242,13 +242,11 @@ pub fn parse_ws_order(val: &serde_json::Value) -> Result<NormalizedOrderUpdate, 
         .get("OrderNo")
         .or_else(|| obj.get("orderNo"))
         .or_else(|| obj.get("orderId"))
-        .and_then(|v| v.as_str().or_else(|| v.as_i64().map(|_| "")))
-        .map(|s| {
-            if s.is_empty() {
-                val.to_string()
-            } else {
-                s.to_string()
-            }
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
         });
 
     let correlation_id = obj
@@ -357,5 +355,31 @@ mod tests {
             None
         );
         assert_eq!(parse_rupees_to_paise(&serde_json::json!(250.75)), Some(25075));
+    }
+
+    #[test]
+    fn test_parse_ws_order_numeric_order_no() {
+        let ws_json = serde_json::json!({
+            "Type": "order_alert",
+            "Data": {
+                "OrderNo": 11223344,
+                "CorrelationId": "AMLN-1-1",
+                "Status": "PENDING",
+                "Quantity": 10,
+                "TradedQty": 0,
+                "RemainingQuantity": 10
+            }
+        });
+        let norm = parse_ws_order(&ws_json).expect("parse ws order");
+        assert_eq!(norm.dhan_order_id.as_deref(), Some("11223344"));
+
+        let ws_u64 = serde_json::json!({
+            "orderId": 9876543210u64,
+            "status": "TRADED",
+            "quantity": 5,
+            "filledQty": 5
+        });
+        let norm2 = parse_ws_order(&ws_u64).expect("parse direct ws order");
+        assert_eq!(norm2.dhan_order_id.as_deref(), Some("9876543210"));
     }
 }
