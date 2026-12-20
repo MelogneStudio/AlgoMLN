@@ -524,15 +524,17 @@ impl ZigzagState {
             self.extreme = v;
             return f64::NAN;
         }
+        let up = |v: f64, r: f64| v > r && v - r >= r.abs() * self.thr;
+        let down = |v: f64, r: f64| v < r && r - v >= r.abs() * self.thr;
         match self.dir {
             0 => {
-                if v >= self.pivot * (1.0 + self.thr) {
+                if up(v, self.pivot) {
                     self.dir = 1;
                     self.extreme = v;
                     self.last_confirmed_pivot = self.pivot;
                     self.confirmed_count += 1;
                     self.pivot
-                } else if v <= self.pivot * (1.0 - self.thr) {
+                } else if down(v, self.pivot) {
                     self.dir = -1;
                     self.extreme = v;
                     self.last_confirmed_pivot = self.pivot;
@@ -546,7 +548,7 @@ impl ZigzagState {
                 if v > self.extreme {
                     self.extreme = v;
                     f64::NAN
-                } else if v <= self.extreme * (1.0 - self.thr) {
+                } else if down(v, self.extreme) {
                     let out = self.extreme;
                     self.pivot = self.extreme;
                     self.dir = -1;
@@ -562,7 +564,7 @@ impl ZigzagState {
                 if v < self.extreme {
                     self.extreme = v;
                     f64::NAN
-                } else if v >= self.extreme * (1.0 + self.thr) {
+                } else if up(v, self.extreme) {
                     let out = self.extreme;
                     self.pivot = self.extreme;
                     self.dir = 1;
@@ -881,5 +883,29 @@ mod tests {
             panic!();
         };
         assert_eq!(cov_iy, ((na + nb) as f64) * 0.5 * 2.0 * expected_weight);
+    }
+
+    #[test]
+    fn zigzag_handles_zero_and_negative_values() {
+        let mut z0 = ZigzagState::new(10.0);
+        assert!(z0.push(0.0).is_nan());
+        assert!(z0.push(0.0).is_nan());
+        assert!(z0.push(0.0).is_nan());
+
+        let mut zn = ZigzagState::new(10.0);
+        assert!(zn.push(-10.0).is_nan());
+        // Within 10% of -10.0 ([-11.0, -9.0] exclusive): no pivot confirmation.
+        assert!(zn.push(-10.5).is_nan());
+        assert!(zn.push(-9.5).is_nan());
+        // -9.0 is +10% above -10.0: confirms pivot -10.0 and switches to uptrend.
+        assert_eq!(zn.push(-9.0), -10.0);
+        // Moving down to -9.5 (<10% below -9.0) does not reverse.
+        assert!(zn.push(-9.5).is_nan());
+        // -9.9 is -10% below -9.0: confirms pivot -9.0 and switches to downtrend.
+        assert_eq!(zn.push(-9.9), -9.0);
+        // -9.0 is <10% above -9.9 (-8.91 needed): does not reverse.
+        assert!(zn.push(-9.0).is_nan());
+        // -8.9 is >= +10% above -9.9: confirms pivot -9.9.
+        assert_eq!(zn.push(-8.9), -9.9);
     }
 }

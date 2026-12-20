@@ -697,13 +697,15 @@ pub fn op_zigzag(x: &[f64], pct: f64) -> Vec<f64> {
             extreme = v;
             continue;
         }
+        let up = |v: f64, r: f64| v > r && v - r >= r.abs() * thr;
+        let down = |v: f64, r: f64| v < r && r - v >= r.abs() * thr;
         match dir {
             0 => {
-                if v >= pivot * (1.0 + thr) {
+                if up(v, pivot) {
                     out[t] = pivot;
                     dir = 1;
                     extreme = v;
-                } else if v <= pivot * (1.0 - thr) {
+                } else if down(v, pivot) {
                     out[t] = pivot;
                     dir = -1;
                     extreme = v;
@@ -712,7 +714,7 @@ pub fn op_zigzag(x: &[f64], pct: f64) -> Vec<f64> {
             1 => {
                 if v > extreme {
                     extreme = v;
-                } else if v <= extreme * (1.0 - thr) {
+                } else if down(v, extreme) {
                     out[t] = extreme;
                     pivot = extreme;
                     dir = -1;
@@ -722,7 +724,7 @@ pub fn op_zigzag(x: &[f64], pct: f64) -> Vec<f64> {
             _ => {
                 if v < extreme {
                     extreme = v;
-                } else if v >= extreme * (1.0 + thr) {
+                } else if up(v, extreme) {
                     out[t] = extreme;
                     pivot = extreme;
                     dir = 1;
@@ -970,5 +972,21 @@ mod tests {
         assert_eq!(last2[2], 10.0);
         assert!(last2[3].is_nan());
         assert_eq!(last2[4], 20.0);
+    }
+
+    #[test]
+    fn zigzag_handles_zero_and_negative_values() {
+        let z0 = op_zigzag(&[0.0, 0.0, 0.0], 10.0);
+        assert!(z0.iter().all(|v| v.is_nan()), "got {z0:?}");
+
+        let zn = op_zigzag(&[-10.0, -10.5, -9.5, -9.0, -9.5, -9.9, -9.0, -8.9], 10.0);
+        assert!(zn[0].is_nan());
+        assert!(zn[1].is_nan());
+        assert!(zn[2].is_nan());
+        assert_eq!(zn[3], -10.0);
+        assert!(zn[4].is_nan());
+        assert_eq!(zn[5], -9.0);
+        assert!(zn[6].is_nan());
+        assert_eq!(zn[7], -9.9);
     }
 }
