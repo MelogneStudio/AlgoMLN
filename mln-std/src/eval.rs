@@ -258,10 +258,11 @@ pub fn op_highest_since(reset: &[TriBool], x: &[f64]) -> Vec<f64> {
 }
 
 pub fn op_vwap(price: &[f64], vol: &[f64], session_start: &[bool]) -> Vec<f64> {
-    let mut out = Vec::with_capacity(price.len());
+    let len = price.len().min(vol.len());
+    let mut out = Vec::with_capacity(len);
     let mut pv = 0.0_f64;
     let mut v_sum = 0.0_f64;
-    for i in 0..price.len() {
+    for i in 0..len {
         if session_start.get(i).copied().unwrap_or(false) {
             pv = 0.0;
             v_sum = 0.0;
@@ -988,5 +989,13 @@ mod tests {
         assert_eq!(zn[5], -9.0);
         assert!(zn[6].is_nan());
         assert_eq!(zn[7], -9.9);
+    }
+
+    #[test]
+    fn op_vwap_handles_shorter_volume_slice() {
+        let out = op_vwap(&[10.0, 20.0, 30.0], &[1.0, 3.0], &[true, false, false]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], 10.0);
+        assert_eq!(out[1], 17.5);
     }
 }
