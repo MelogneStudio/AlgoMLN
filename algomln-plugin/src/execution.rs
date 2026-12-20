@@ -431,6 +431,27 @@ impl TraderStateHandle {
             }
         }
 
+        let fill_price = if intent.order_type == OrderType::Market {
+            match intent
+                .price_paise
+                .or_else(|| st.last_prices_paise.get(&intent.symbol).copied())
+            {
+                Some(p) => p,
+                None => {
+                    return Err(ExecutionError::new(
+                        "PL0601",
+                        ABI_ERR_INVALID_ARG,
+                        "missing last price for market order",
+                    ));
+                }
+            }
+        } else {
+            intent
+                .price_paise
+                .or_else(|| st.last_prices_paise.get(&intent.symbol).copied())
+                .unwrap_or(0)
+        };
+
         let global_rpm = st.global_rpm;
         if !st.global_bucket.try_take(now_ms, global_rpm) {
             return Err(ExecutionError::new(
@@ -459,11 +480,6 @@ impl TraderStateHandle {
                 status: initial_status,
             },
         );
-
-        let fill_price = intent
-            .price_paise
-            .or_else(|| st.last_prices_paise.get(&intent.symbol).copied())
-            .unwrap_or(0);
 
         if initial_status == OrderStatus::Filled {
             Self::apply_fill_locked(
@@ -517,6 +533,13 @@ impl TraderStateHandle {
                 "unknown order",
             ));
         };
+        if !matches!(order.status, OrderStatus::Pending | OrderStatus::Open) {
+            return Err(ExecutionError::new(
+                "PL0609",
+                ABI_ERR_NOT_FOUND,
+                "order is not fillable",
+            ));
+        }
         order.status = OrderStatus::Filled;
         let owner = order.owner.clone();
         let symbol = order.symbol.clone();
@@ -669,6 +692,26 @@ impl TraderStateHandle {
         if let Some(t) = changes.trigger_paise {
             order.trigger_paise = Some(t);
         }
+        let owner = order.owner.clone();
+        let symbol = order.symbol.clone();
+        let side = order.side;
+        let status = order.status;
+        if let OrderOrigin::Plugin(ref pid) = owner {
+            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+            st.updates_by_plugin
+                .entry(pid.clone())
+                .or_default()
+                .push(OrderUpdateEvent {
+                    seq,
+                    intent_id,
+                    correlation_id: format!("plg_{pid}_{intent_id}"),
+                    symbol,
+                    side,
+                    status,
+                    filled_qty: 0,
+                    avg_fill_paise: 0,
+                });
+        }
         Ok(())
     }
 
@@ -747,6 +790,40 @@ impl TraderStateHandle {
                 qty,
                 fill_price,
             );
+            let cancel_ids: Vec<(u64, OrderOrigin, OrderSide)> = st
+                .orders
+                .iter()
+                .filter_map(|(&id, o)| {
+                    if o.symbol == sym
+                        && matches!(o.status, OrderStatus::Pending | OrderStatus::Open)
+                    {
+                        Some((id, o.owner.clone(), o.side))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (id, owner, oside) in cancel_ids {
+                if let Some(o) = st.orders.get_mut(&id) {
+                    o.status = OrderStatus::Cancelled;
+                }
+                if let OrderOrigin::Plugin(ref pid) = owner {
+                    let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+                    st.updates_by_plugin
+                        .entry(pid.clone())
+                        .or_default()
+                        .push(OrderUpdateEvent {
+                            seq,
+                            intent_id: id,
+                            correlation_id: format!("plg_{pid}_{id}"),
+                            symbol: sym.clone(),
+                            side: oside,
+                            status: OrderStatus::Cancelled,
+                            filled_qty: 0,
+                            avg_fill_paise: 0,
+                        });
+                }
+            }
             syms.push(sym);
         }
         syms

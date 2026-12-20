@@ -1121,3 +1121,94 @@ fn disable_then_enable_restores_orders_and_timers_while_kill_switch_stays_latche
         "PL0611"
     );
 }
+
+#[test]
+fn trader_state_rejects_unpriced_market_double_fill_and_emits_modify_flatten_updates() {
+    let trader = TraderStateHandle::new(100);
+    let mkt = OrderIntent {
+        intent_id: 1,
+        correlation_id: "plg_p1_1".into(),
+        origin: OrderOrigin::Plugin("p1".into()),
+        strategy_id: None,
+        symbol: "NEW".into(),
+        side: OrderSide::Buy,
+        quantity: 5,
+        order_type: OrderType::Market,
+        price_paise: None,
+        trigger_paise: None,
+        product: ProductType::Cnc,
+        client_id: None,
+        reduce_only: false,
+    };
+    assert_eq!(trader.submit(&mkt, 1_000).unwrap_err().code, "PL0601");
+    assert_eq!(trader.total_broker_orders(), 0);
+
+    trader.set_last_price("INFY", 100_000);
+    let lim = OrderIntent {
+        intent_id: 2,
+        correlation_id: "plg_p1_2".into(),
+        origin: OrderOrigin::Plugin("p1".into()),
+        strategy_id: None,
+        symbol: "INFY".into(),
+        side: OrderSide::Buy,
+        quantity: 5,
+        order_type: OrderType::Limit,
+        price_paise: Some(100_000),
+        trigger_paise: None,
+        product: ProductType::Cnc,
+        client_id: None,
+        reduce_only: false,
+    };
+    trader.submit(&lim, 1_000).unwrap();
+    let _ = trader.drain_updates_for_plugin("p1");
+
+    // Modify must emit an OrderUpdateEvent.
+    trader
+        .modify(
+            2,
+            &algomln_plugin::OrderModify {
+                quantity: Some(4),
+                price_paise: Some(99_995),
+                trigger_paise: None,
+            },
+        )
+        .unwrap();
+    let mod_evts = trader.drain_updates_for_plugin("p1");
+    assert_eq!(mod_evts.len(), 1);
+    assert_eq!(mod_evts[0].status, OrderStatus::Open);
+
+    // Fill once succeeds; second fill must fail (no double-fill).
+    trader.simulate_fill(2, 99_995).unwrap();
+    assert_eq!(trader.position("INFY"), 4);
+    assert_eq!(trader.simulate_fill(2, 99_995).unwrap_err().code, "PL0609");
+    assert_eq!(trader.position("INFY"), 4);
+    let _ = trader.drain_updates_for_plugin("p1");
+
+    // Cancelled order cannot be filled.
+    let lim2 = OrderIntent {
+        intent_id: 3,
+        correlation_id: "plg_p1_3".into(),
+        ..lim.clone()
+    };
+    trader.submit(&lim2, 2_000).unwrap();
+    trader.cancel(3).unwrap();
+    assert_eq!(trader.simulate_fill(3, 100_000).unwrap_err().code, "PL0609");
+    assert_eq!(trader.position("INFY"), 4);
+    let _ = trader.drain_updates_for_plugin("p1");
+
+    // Open order on flattened symbol must be cancelled with an update event.
+    let lim3 = OrderIntent {
+        intent_id: 4,
+        correlation_id: "plg_p1_4".into(),
+        ..lim
+    };
+    trader.submit(&lim3, 3_000).unwrap();
+    let _ = trader.drain_updates_for_plugin("p1");
+    let flattened = trader.flatten_all();
+    assert_eq!(flattened, vec!["INFY".to_string()]);
+    assert_eq!(trader.open_order_count_for_plugin("p1"), 0);
+    let cancel_evts = trader.drain_updates_for_plugin("p1");
+    assert!(cancel_evts
+        .iter()
+        .any(|e| e.intent_id == 4 && e.status == OrderStatus::Cancelled));
+}
