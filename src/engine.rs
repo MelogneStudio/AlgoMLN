@@ -51,6 +51,7 @@ impl Program {
                         IndicatorKind::Rsi | IndicatorKind::RelVol | IndicatorKind::Atr => {
                             (i.period as usize).saturating_add(1)
                         }
+                        IndicatorKind::Vwap => 0,
                         _ => i.period as usize,
                     };
                     *max = (*max).max(needed);
@@ -591,6 +592,9 @@ mod tests {
 
         let p_prev = program("TRADE_IN ABC\nWHEN prev_close > 100\nBUY 1\n");
         assert_eq!(p_prev.warmup_bars(), 1);
+
+        let p_vwap = program("TRADE_IN ABC\nWHEN vwap(500) > 100\nBUY 1\n");
+        assert_eq!(p_vwap.warmup_bars(), 0);
     }
 
     #[test]
