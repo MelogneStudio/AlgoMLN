@@ -255,7 +255,7 @@ fn scrip_filter_and_tick_conversion() {
     let csv = format!(
         "{DETAILED_HEADER}\
          NSE,E,1,INE1,EQUITY,,abc,ABC LTD,Abc,ES,EQ,1.0,,,,5.0000,,,,,,,,,,,,,,,\n\
-         NSE,E,2,INE2,EQUITY,,NO,NO LTD,No,ES,BE,1.0,,,,5.0000,,,,,,,,,,,,,,,\n"
+         NSE,E,2,INE2,EQUITY,,NO,NO LTD,No,DBT,SG,1.0,,,,5.0000,,,,,,,,,,,,,,,\n"
     );
     let x = parse_scrip_master(csv.as_bytes()).unwrap();
     assert_eq!(x.len(), 1);
