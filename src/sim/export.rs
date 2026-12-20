@@ -269,17 +269,16 @@ fn build_metrics(
             let series_list: Vec<&[SymbolEquityPoint]> =
                 result.symbol_equity.values().map(Vec::as_slice).collect();
             let mut cursors = vec![0usize; series_list.len()];
+            let mut last_qty = vec![0i64; series_list.len()];
             for w in result.equity.windows(2) {
                 let ts = w[0].ts;
                 let mut any = false;
                 for (idx, series) in series_list.iter().enumerate() {
-                    while cursors[idx] < series.len() && series[cursors[idx]].ts < ts {
+                    while cursors[idx] < series.len() && series[cursors[idx]].ts <= ts {
+                        last_qty[idx] = series[cursors[idx]].position_qty;
                         cursors[idx] += 1;
                     }
-                    if cursors[idx] < series.len()
-                        && series[cursors[idx]].ts == ts
-                        && series[cursors[idx]].position_qty > 0
-                    {
+                    if last_qty[idx] > 0 {
                         any = true;
                     }
                 }

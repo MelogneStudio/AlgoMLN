@@ -864,3 +864,36 @@ use crate::{
         assert_eq!(got, vec![t_pre, ts(9, 15), ts(9, 16), t_in]);
         assert_eq!(src.stats().missing_candles["ABC"], 2);
     }
+
+    #[test]
+    fn portfolio_exposure_carries_forward_when_held_symbol_misses_bar() {
+        let p = crate::compile("TRADE_IN A,B\nWHEN close > 0\nBUY 1\n").unwrap();
+        let src = MemorySource(vec![
+            ("A".into(), candle(1, 10.0, 10.0)),
+            ("B".into(), candle(1, 10.0, 10.0)),
+            ("A".into(), candle(2, 10.0, 10.0)),
+            ("B".into(), candle(2, 10.0, 10.0)),
+            ("A".into(), candle(3, 10.0, 10.0)),
+            ("B".into(), candle(3, 10.0, 10.0)),
+            ("B".into(), candle(4, 10.0, 10.0)),
+        ]);
+        let mut r = run(&p, &src, config(), None).unwrap();
+        // Simulate a sparse symbol_equity series where held symbol A has no entry at ts=3
+        // while symbol B has position_qty=0 throughout (only A held from ts=2..4).
+        r.symbol_equity.get_mut("A").unwrap().retain(|pt| pt.ts != 3);
+        for pt in r.symbol_equity.get_mut("B").unwrap() {
+            pt.position_qty = 0;
+        }
+        let dir = std::env::temp_dir().join(format!("algomln-exposure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_results(&dir, &r).unwrap();
+        let metrics: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("metrics.json")).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let exposure = metrics["portfolio"]["exposure_pct"].as_f64().unwrap();
+        // Total window = ts 1..4 (3s). Held intervals: [2,3] and [3,4] = 2s -> 66.6667%.
+        assert!(
+            (exposure - (2.0 / 3.0 * 100.0)).abs() < 1e-6,
+            "expected ~66.6667% exposure, got {exposure}"
+        );
+    }
