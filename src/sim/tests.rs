@@ -829,3 +829,38 @@ use crate::{
         assert_eq!(r_fee.fills[0].fees_paise, 300);
         assert_eq!(r_fee.equity.last().unwrap().cash_paise, 2200);
     }
+
+    #[test]
+    fn file_source_fills_in_session_gaps_after_premarket_bar() {
+        let base = std::env::temp_dir().join(format!("algomln-premarket-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let tz = FixedOffset::east_opt(19800).unwrap();
+        let day = chrono::NaiveDate::from_ymd_opt(2024, 5, 6).unwrap();
+        let ts = |h, m| {
+            tz.from_local_datetime(&day.and_hms_opt(h, m, 0).unwrap())
+                .single()
+                .unwrap()
+                .timestamp()
+        };
+        // Pre-market bar at 09:13, next bar at 09:17 -> missed in-session bars 09:15 and 09:16.
+        // Step starts at 09:14 (out of session), which previously exited the loop early.
+        let t_pre = ts(9, 13);
+        let t_in = ts(9, 17);
+        std::fs::write(
+            base.join("ABC.csv"),
+            format!("ts,open,high,low,close,volume\n{t_pre},10,10,10,10,1\n{t_in},12,12,12,12,1\n"),
+        )
+        .unwrap();
+        let mut src = FileSource::new(&base);
+        src.gap_policy = GapPolicy::FillFlatInSession;
+        let got: Vec<_> = src
+            .open(&["ABC".into()], Timeframe::M1, DateRange::default())
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|(_, c)| c.timestamp)
+            .collect();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(got, vec![t_pre, ts(9, 15), ts(9, 16), t_in]);
+        assert_eq!(src.stats().missing_candles["ABC"], 2);
+    }

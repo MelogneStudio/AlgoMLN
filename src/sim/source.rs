@@ -311,19 +311,25 @@ impl GapCursor {
                     if intraday && same_session {
                         let mut ts = prev.timestamp.saturating_add(self.step);
                         let mut count = 0;
-                        while ts < c.timestamp && in_ist_session(ts) {
-                            count += 1;
-                            if self.policy == GapPolicy::FillFlatInSession {
-                                self.gaps.push_back(Candle {
-                                    timestamp: ts,
-                                    open: prev.close,
-                                    high: prev.close,
-                                    low: prev.close,
-                                    close: prev.close,
-                                    volume: 0.0,
-                                });
+                        while ts < c.timestamp {
+                            if in_ist_session(ts) {
+                                count += 1;
+                                if self.policy == GapPolicy::FillFlatInSession {
+                                    self.gaps.push_back(Candle {
+                                        timestamp: ts,
+                                        open: prev.close,
+                                        high: prev.close,
+                                        low: prev.close,
+                                        close: prev.close,
+                                        volume: 0.0,
+                                    });
+                                }
                             }
-                            ts = ts.saturating_add(self.step);
+                            let next_ts = ts.saturating_add(self.step);
+                            if next_ts == ts {
+                                break;
+                            }
+                            ts = next_ts;
                         }
                         if count > 0 {
                             if let Ok(mut stats) = self.stats.lock() {
