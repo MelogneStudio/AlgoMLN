@@ -564,3 +564,27 @@ fn variance_and_regression_ops_require_min_window_2() {
         assert!(out.is_ok(), "unexpected errors for {expr}: {:?}", out.diags);
     }
 }
+
+#[test]
+fn multi_output_shadowing_in_score_and_def_is_rejected() {
+    let score_src = "\
+bb = bollinger(close, 20, 2.0)
+score s weight 1:
+    bb = close
+    x = bb.upper
+    points x
+entry = bb.upper > 0
+exit = false
+";
+    let out_score = run_check(score_src);
+    assert_has_code(&out_score, "E0300");
+
+    let def_src = "\
+bb = bollinger(close, 20, 2.0)
+def f(bb) = bb.upper
+entry = (f(close) > 0) and (bb.upper > 0)
+exit = false
+";
+    let out_def = run_check(def_src);
+    assert_has_code(&out_def, "E0300");
+}

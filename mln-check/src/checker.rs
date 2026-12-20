@@ -55,6 +55,7 @@ struct Binding {
     clock: Clock,
     const_val: Option<ConstVal>,
     warmups: BTreeMap<Tf, u64>,
+    multi_output: Option<&'static str>,
     span: Span,
     used: bool,
 }
@@ -82,7 +83,6 @@ struct Checker<'a> {
     defs: HashMap<String, DefEntry<'a>>,
     declared_top: HashMap<String, Span>,
     globals: HashMap<String, Binding>,
-    multi_outputs: HashMap<String, &'static str>,
     state_vars: HashSet<String>,
     scopes: Vec<HashMap<String, Binding>>,
     local_declared: Vec<HashMap<String, Span>>,
@@ -108,7 +108,6 @@ impl<'a> Checker<'a> {
             defs: HashMap::new(),
             declared_top: HashMap::new(),
             globals: HashMap::new(),
-            multi_outputs: HashMap::new(),
             state_vars: HashSet::new(),
             scopes: Vec::new(),
             local_declared: Vec::new(),
@@ -330,13 +329,11 @@ impl<'a> Checker<'a> {
                                 clock: expr.clock,
                                 const_val: expr.const_val.clone(),
                                 warmups: expr.warmups.clone(),
+                                multi_output: detect_multi_output_kind(value),
                                 span: name.span,
                                 used,
                             },
                         );
-                        if let Some(kind) = detect_multi_output_kind(value) {
-                            self.multi_outputs.insert(name.name.clone(), kind);
-                        }
                     }
                     checked_stmts.push(CheckedStmt::Assign {
                         name: name.name.clone(),
@@ -392,6 +389,7 @@ impl<'a> Checker<'a> {
                                 clock,
                                 const_val: None,
                                 warmups: init.warmups.clone(),
+                                multi_output: None,
                                 span: st.name.span,
                                 used: false,
                             },
@@ -551,6 +549,7 @@ impl<'a> Checker<'a> {
                                             clock: expr.clock,
                                             const_val: expr.const_val.clone(),
                                             warmups: expr.warmups.clone(),
+                                            multi_output: detect_multi_output_kind(value),
                                             span: name.span,
                                             used: false,
                                         },
@@ -807,6 +806,7 @@ impl<'a> Checker<'a> {
                         clock: ce.clock,
                         const_val: ce.const_val,
                         warmups: ce.warmups,
+                        multi_output: None,
                         span: p.name.span,
                         used: true,
                     }
@@ -816,6 +816,7 @@ impl<'a> Checker<'a> {
                         clock: Clock::Constant,
                         const_val: None,
                         warmups: BTreeMap::new(),
+                        multi_output: None,
                         span: p.name.span,
                         used: true,
                     }
@@ -1557,7 +1558,11 @@ impl<'a> Checker<'a> {
                     Ty::Num => {
                         let kind = detect_multi_output_kind(base).or_else(|| {
                             if let Expr::Name(v) = base.as_ref() {
-                                self.multi_outputs.get(&v.name).copied()
+                                self.scopes
+                                    .last()
+                                    .and_then(|s| s.get(&v.name))
+                                    .or_else(|| self.globals.get(&v.name))
+                                    .and_then(|b| b.multi_output)
                             } else {
                                 None
                             }
@@ -2110,6 +2115,7 @@ impl<'a> Checker<'a> {
                     clock: ce.clock,
                     const_val: ce.const_val,
                     warmups: ce.warmups,
+                    multi_output: None,
                     span: param.name.span,
                     used: true,
                 },
@@ -2202,6 +2208,7 @@ impl<'a> Checker<'a> {
                                 clock: expr.clock,
                                 const_val: expr.const_val,
                                 warmups: expr.warmups,
+                                multi_output: detect_multi_output_kind(value),
                                 span: name.span,
                                 used: false,
                             },
