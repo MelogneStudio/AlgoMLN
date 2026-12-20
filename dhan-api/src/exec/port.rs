@@ -375,19 +375,38 @@ impl DhanExecutionPort {
                     local_id,
                     dhan_order_id,
                 } => {
+                    let is_dry =
+                        self.client.mode_config().mode == crate::exec::types::ExecutionMode::Dry;
                     let client = self.client.clone();
                     let res = Self::run_future(&self.rt, async {
                         client.cancel_order(&dhan_order_id).await
                     });
 
-                    if res.is_ok() {
-                        if let Some(tracker) = self.local_orders.get_mut(&local_id) {
-                            tracker.state = OrderState::Cancelled;
-                            let _ = self.wal.append(tracker);
-                            self.outgoing_events.push_back(ExecEvent::Cancelled {
-                                local_id: local_id.clone(),
-                                remaining_qty: tracker.remaining_qty,
-                            });
+                    match res {
+                        Ok(()) if is_dry => {
+                            if let Some(tracker) = self.local_orders.get_mut(&local_id) {
+                                tracker.state = OrderState::Cancelled;
+                                let _ = self.wal.append(tracker);
+                                self.outgoing_events.push_back(ExecEvent::Cancelled {
+                                    local_id: local_id.clone(),
+                                    remaining_qty: tracker.remaining_qty,
+                                });
+                            }
+                        }
+                        Ok(()) => {
+                            // Leave order non-terminal until broker confirms terminal status via WS/poll.
+                        }
+                        Err(e) => {
+                            if let Some(tracker) = self.local_orders.get_mut(&local_id) {
+                                if !tracker.state.is_terminal() {
+                                    tracker.state = OrderState::Unknown;
+                                    let _ = self.wal.append(tracker);
+                                    self.outgoing_events.push_back(ExecEvent::Unknown {
+                                        local_id: local_id.clone(),
+                                        reason: format!("cancel request failed: {e}"),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
