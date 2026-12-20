@@ -217,6 +217,12 @@ impl DhanExecutionPort {
         ref_price_paise: Option<i64>,
         require_market_ref_price: bool,
     ) -> Result<LocalOrderId, String> {
+        if self.local_orders.contains_key(&req.local_id) {
+            return Err(format!(
+                "rejected: duplicate local_id '{}' already exists",
+                req.local_id
+            ));
+        }
         if require_market_ref_price {
             self.risk
                 .validate_order_with_ref_price(&req, ref_price_paise)?;
@@ -1071,5 +1077,35 @@ mod tests {
         assert_eq!(recovered.last_avg_price_paise, Some(25_000));
         assert_eq!(recovered.cum_notional_paise, 1_000_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_duplicate_local_id_rejected_without_overwriting_live_order() {
+        let mut port = make_dry_port();
+        let req1 = OrderRequest {
+            local_id: "DUP-1".into(),
+            security_id: "1333".into(),
+            side: Side::Buy,
+            quantity: 10,
+            kind: OrderKind::Market,
+            intent: OrderIntent::Entry,
+            local_seq: 1,
+        };
+        assert!(port.submit_order(req1).is_ok());
+        let orig_cid = port.local_orders()["DUP-1"].correlation_id.clone();
+
+        let req2 = OrderRequest {
+            local_id: "DUP-1".into(),
+            security_id: "2885".into(),
+            side: Side::Sell,
+            quantity: 99,
+            kind: OrderKind::Market,
+            intent: OrderIntent::Entry,
+            local_seq: 2,
+        };
+        let err = port.submit_order(req2).unwrap_err();
+        assert!(err.contains("duplicate local_id"));
+        assert_eq!(port.local_orders()["DUP-1"].correlation_id, orig_cid);
+        assert_eq!(port.local_orders()["DUP-1"].request.quantity, 10);
     }
 }
