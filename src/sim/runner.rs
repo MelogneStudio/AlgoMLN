@@ -11,7 +11,7 @@ use crate::{
 };
 use super::{
     broker::SimBroker,
-    source::{ist_day, limit_to_warmup_window, CandleSource},
+    source::{ist_day, limit_to_warmup_window, CandleSource, CandleStream},
     types::{
         round_half_even_i128, EquityPoint, Fill, OpenPosition, RunConfig, RunResult, SimError,
         StageTimings, SymbolEquityPoint, Trade,
@@ -76,7 +76,8 @@ pub fn run(
     config: RunConfig,
     requested: Option<Vec<Symbol>>,
 ) -> Result<RunResult, SimError> {
-    run_internal(program, source, config, requested, None)
+    let symbols = validate_config_and_symbols(program, &config, requested)?;
+    run_internal(program, source, config, symbols, None, None)
 }
 
 /// Precompute each symbol's frames in parallel, then replay through the same
@@ -88,11 +89,7 @@ pub fn run_precomputed(
     config: RunConfig,
     requested: Option<Vec<Symbol>>,
 ) -> Result<RunResult, SimError> {
-    let mut symbols = requested
-        .clone()
-        .unwrap_or_else(|| program.symbols().into_iter().map(str::to_owned).collect());
-    symbols.sort();
-    symbols.dedup();
+    let symbols = validate_config_and_symbols(program, &config, requested)?;
     let stream = source.open_with_warmup(
         &symbols,
         config.timeframe,
@@ -100,10 +97,12 @@ pub fn run_precomputed(
         config.warmup_bars,
     )?;
     let stream = limit_to_warmup_window(stream, config.range.from, config.warmup_bars);
+    let mut merged = Vec::<(Symbol, Candle)>::new();
     let mut series = BTreeMap::<Symbol, Vec<Candle>>::new();
     for item in stream {
         let (s, c) = item?;
-        series.entry(s).or_default().push(c)
+        series.entry(s.clone()).or_default().push(c);
+        merged.push((s, c));
     }
     let computed: Vec<Result<(Symbol, Vec<LevelFrame>), crate::engine::EngineError>> = symbols
         .par_iter()
@@ -120,16 +119,15 @@ pub fn run_precomputed(
             frames.insert((s.clone(), frame.candle_ts), frame);
         }
     }
-    run_internal(program, source, config, Some(symbols), Some(frames))
+    let preloaded: CandleStream = Box::new(merged.into_iter().map(Ok));
+    run_internal(program, source, config, symbols, Some(preloaded), Some(frames))
 }
 
-fn run_internal(
+fn validate_config_and_symbols(
     program: &Program,
-    source: &dyn CandleSource,
-    config: RunConfig,
+    config: &RunConfig,
     requested: Option<Vec<Symbol>>,
-    mut precomputed: Option<HashMap<(Symbol, i64), LevelFrame>>,
-) -> Result<RunResult, SimError> {
+) -> Result<Vec<Symbol>, SimError> {
     if !config.initial_cash.is_finite() || config.initial_cash <= 0.0 {
         return Err(SimError::Other(
             "initial cash must be finite and positive".into(),
@@ -180,6 +178,17 @@ fn run_internal(
     if symbols.is_empty() {
         return Err(SimError::Other("at least one symbol is required".into()));
     }
+    Ok(symbols)
+}
+
+fn run_internal(
+    program: &Program,
+    source: &dyn CandleSource,
+    config: RunConfig,
+    symbols: Vec<Symbol>,
+    preloaded: Option<CandleStream>,
+    mut precomputed: Option<HashMap<(Symbol, i64), LevelFrame>>,
+) -> Result<RunResult, SimError> {
     let fp = source.fingerprint(&symbols, config.timeframe, config.range);
     if std::env::var_os("ALGOMLN_BENCHMARK").is_none() {
         eprintln!("source fingerprint: {}", fp.0);
@@ -189,13 +198,17 @@ fn run_internal(
     let mut trader_time = std::time::Duration::ZERO;
 
     let t_load_start = std::time::Instant::now();
-    let stream = source.open_with_warmup(
-        &symbols,
-        config.timeframe,
-        config.range,
-        config.warmup_bars,
-    )?;
-    let mut stream = limit_to_warmup_window(stream, config.range.from, config.warmup_bars);
+    let mut stream = if let Some(s) = preloaded {
+        s
+    } else {
+        let s = source.open_with_warmup(
+            &symbols,
+            config.timeframe,
+            config.range,
+            config.warmup_bars,
+        )?;
+        limit_to_warmup_window(s, config.range.from, config.warmup_bars)
+    };
     load_time += t_load_start.elapsed();
 
     let t_trader_init = std::time::Instant::now();

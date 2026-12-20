@@ -897,3 +897,61 @@ use crate::{
             "expected ~66.6667% exposure, got {exposure}"
         );
     }
+
+    #[test]
+    fn run_precomputed_validates_early_and_opens_source_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingSource {
+            rows: Vec<(Symbol, Candle)>,
+            opens: AtomicUsize,
+        }
+        impl CandleSource for CountingSource {
+            fn open(
+                &self,
+                symbols: &[Symbol],
+                _tf: Timeframe,
+                range: DateRange,
+            ) -> Result<CandleStream, SourceError> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                let values: Vec<_> = self
+                    .rows
+                    .iter()
+                    .filter(|(s, c)| {
+                        symbols.contains(s)
+                            && range.from.map_or(true, |x| c.timestamp >= x)
+                            && range.to.map_or(true, |x| c.timestamp <= x)
+                    })
+                    .cloned()
+                    .map(Ok)
+                    .collect();
+                Ok(Box::new(values.into_iter()))
+            }
+            fn fingerprint(&self, _: &[Symbol], _: Timeframe, _: DateRange) -> Fingerprint {
+                Fingerprint("counting-fixture".into())
+            }
+        }
+
+        let p = crate::compile("TRADE_IN ABC\nWHEN close > 10\nBUY 1\n").unwrap();
+        let src = CountingSource {
+            rows: vec![
+                ("ABC".into(), candle(1, 10.0, 11.0)),
+                ("ABC".into(), candle(2, 12.0, 12.0)),
+            ],
+            opens: AtomicUsize::new(0),
+        };
+
+        // Invalid config must fail before opening the source.
+        let mut bad_cfg = config();
+        bad_cfg.latency = 0;
+        assert!(run_precomputed(&p, &src, bad_cfg, None).is_err());
+        assert_eq!(src.opens.load(Ordering::SeqCst), 0);
+
+        // Empty requested symbols must fail before opening the source.
+        assert!(run_precomputed(&p, &src, config(), Some(vec![])).is_err());
+        assert_eq!(src.opens.load(Ordering::SeqCst), 0);
+
+        // Valid run must open the source exactly once.
+        let r = run_precomputed(&p, &src, config(), None).unwrap();
+        assert_eq!(src.opens.load(Ordering::SeqCst), 1);
+        assert_eq!(r.fills.len(), 1);
+    }
