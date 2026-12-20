@@ -26,12 +26,14 @@ pub fn optimize_ir(graph: &IrGraph) -> IrGraph {
     // Track state-mutation epochs from `graph.schedule` so `StateRead` nodes
     // separated by `ResetState` or `ExecBlock` are never merged by global CSE.
     let mut node_epoch = vec![0u32; graph.nodes.len()];
+    let mut in_schedule = vec![false; graph.nodes.len()];
     let mut epoch = 0u32;
     for &step in &graph.schedule {
         match step {
             IrExecStep::EvalNode(id) => {
                 if let Some(slot) = node_epoch.get_mut(id.0 as usize) {
                     *slot = epoch;
+                    in_schedule[id.0 as usize] = true;
                 }
             }
             IrExecStep::ResetState(_) | IrExecStep::ExecBlock(_) => {
@@ -74,7 +76,9 @@ pub fn optimize_ir(graph: &IrGraph) -> IrGraph {
                 )
             };
 
-        if !is_local {
+        let is_unscheduled_state_read =
+            matches!(op, IrOp::StateRead(_)) && !in_schedule[node.id.0 as usize];
+        if !is_local && !is_unscheduled_state_read {
             let cse_epoch = if matches!(op, IrOp::StateRead(_)) {
                 node_epoch[node.id.0 as usize]
             } else {
@@ -114,7 +118,7 @@ pub fn optimize_ir(graph: &IrGraph) -> IrGraph {
                 clock,
                 ty,
             });
-            folded_is_local.push(true);
+            folded_is_local.push(is_local);
             remap.push(new_id);
         }
     }
@@ -577,5 +581,30 @@ exit = false
                 );
             }
         }
+    }
+
+    #[test]
+    fn preserves_higher_tf_state_read_epochs_during_opt() {
+        let src = "\
+state dp:
+    init = close @ 1d
+before = dp
+on enter:
+    dp = high @ 1d
+after = dp
+entry = after > before
+exit = false
+";
+        let parsed = parse(src);
+        assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+        let unopt = lower_default(&parsed.program).expect("lower");
+        let opt = optimize_ir(&unopt);
+
+        let before_id = opt.bindings.iter().find(|(k, _)| k == "before").unwrap().1;
+        let after_id = opt.bindings.iter().find(|(k, _)| k == "after").unwrap().1;
+        assert_ne!(
+            before_id, after_id,
+            "higher-TF StateRead nodes separated by ExecBlock must not be merged by CSE"
+        );
     }
 }
