@@ -38,7 +38,7 @@ impl Catalog {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         let _ = conn.execute_batch("PRAGMA busy_timeout = 30000;");
-        let schema_sql = "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS instruments(security_id TEXT PRIMARY KEY,symbol TEXT NOT NULL UNIQUE,segment TEXT NOT NULL,lot_size INTEGER NOT NULL,tick_size_paise INTEGER NOT NULL,instrument TEXT NOT NULL DEFAULT 'EQUITY',is_fno INTEGER NOT NULL DEFAULT 0,refreshed_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS series(id INTEGER PRIMARY KEY,security_id TEXT NOT NULL,tf TEXT NOT NULL,first_ts INTEGER,last_ts INTEGER,rows INTEGER NOT NULL DEFAULT 0,needs_refresh INTEGER NOT NULL DEFAULT 0,UNIQUE(security_id,tf)); CREATE TABLE IF NOT EXISTS partitions(series_id INTEGER NOT NULL,path TEXT NOT NULL,first_ts INTEGER NOT NULL,last_ts INTEGER NOT NULL,rows INTEGER NOT NULL,checksum TEXT NOT NULL,PRIMARY KEY(series_id,path)); CREATE TABLE IF NOT EXISTS coverage(series_id INTEGER NOT NULL,start_ts INTEGER NOT NULL,end_ts INTEGER NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('data','confirmed_empty'))); CREATE TABLE IF NOT EXISTS sessions(series_id INTEGER NOT NULL,date TEXT NOT NULL,first_ts INTEGER NOT NULL,last_ts INTEGER NOT NULL,bars INTEGER NOT NULL,PRIMARY KEY(series_id,date)); CREATE TABLE IF NOT EXISTS quality(id INTEGER PRIMARY KEY,series_id INTEGER,kind TEXT NOT NULL,ts INTEGER,detail TEXT NOT NULL); CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY,started INTEGER NOT NULL,finished INTEGER,requests INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL); CREATE TABLE IF NOT EXISTS budget(day TEXT PRIMARY KEY,requests INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS trading_calendar(date TEXT PRIMARY KEY,is_trading INTEGER NOT NULL,source TEXT NOT NULL); CREATE TABLE IF NOT EXISTS failures(security_id INTEGER,tf TEXT,from_date TEXT,to_date TEXT,error_code TEXT,attempts INTEGER,next_retry TEXT,PRIMARY KEY(security_id,tf,from_date,to_date)); CREATE INDEX IF NOT EXISTS idx_partitions_range ON partitions(series_id, first_ts, last_ts); CREATE INDEX IF NOT EXISTS idx_coverage_range ON coverage(series_id, start_ts, end_ts); CREATE INDEX IF NOT EXISTS idx_quality_series ON quality(series_id, kind);";
+        let schema_sql = "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS instruments(security_id TEXT PRIMARY KEY,symbol TEXT NOT NULL UNIQUE,segment TEXT NOT NULL,lot_size INTEGER NOT NULL,tick_size_paise INTEGER NOT NULL,instrument TEXT NOT NULL DEFAULT 'EQUITY',is_fno INTEGER NOT NULL DEFAULT 0,refreshed_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS series(id INTEGER PRIMARY KEY,security_id TEXT NOT NULL,tf TEXT NOT NULL,first_ts INTEGER,last_ts INTEGER,rows INTEGER NOT NULL DEFAULT 0,needs_refresh INTEGER NOT NULL DEFAULT 0,UNIQUE(security_id,tf)); CREATE TABLE IF NOT EXISTS partitions(series_id INTEGER NOT NULL,path TEXT NOT NULL,first_ts INTEGER NOT NULL,last_ts INTEGER NOT NULL,rows INTEGER NOT NULL,checksum TEXT NOT NULL,PRIMARY KEY(series_id,path)); CREATE TABLE IF NOT EXISTS coverage(series_id INTEGER NOT NULL,start_ts INTEGER NOT NULL,end_ts INTEGER NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('data','confirmed_empty'))); CREATE TABLE IF NOT EXISTS sessions(series_id INTEGER NOT NULL,date TEXT NOT NULL,first_ts INTEGER NOT NULL,last_ts INTEGER NOT NULL,bars INTEGER NOT NULL,PRIMARY KEY(series_id,date)); CREATE TABLE IF NOT EXISTS quality(id INTEGER PRIMARY KEY,series_id INTEGER,kind TEXT NOT NULL,ts INTEGER,detail TEXT NOT NULL); CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY,started INTEGER NOT NULL,finished INTEGER,requests INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL); CREATE TABLE IF NOT EXISTS budget(day TEXT PRIMARY KEY,requests INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS trading_calendar(date TEXT PRIMARY KEY,is_trading INTEGER NOT NULL,source TEXT NOT NULL); CREATE TABLE IF NOT EXISTS failures(security_id TEXT NOT NULL,tf TEXT,from_date TEXT,to_date TEXT,error_code TEXT,attempts INTEGER,next_retry TEXT,PRIMARY KEY(security_id,tf,from_date,to_date)); CREATE INDEX IF NOT EXISTS idx_partitions_range ON partitions(series_id, first_ts, last_ts); CREATE INDEX IF NOT EXISTS idx_coverage_range ON coverage(series_id, start_ts, end_ts); CREATE INDEX IF NOT EXISTS idx_quality_series ON quality(series_id, kind);";
         let mut retries = 0;
         loop {
             match conn.execute_batch(schema_sql) {
@@ -627,7 +627,7 @@ impl Catalog {
         today: NaiveDate,
     ) -> Result<Vec<(String, Tf, NaiveDate, NaiveDate)>, DataError> {
         let mut q = self.conn.prepare(
-            "SELECT security_id,tf,from_date,to_date FROM failures WHERE next_retry<=?1 ORDER BY security_id,tf,from_date",
+            "SELECT CAST(security_id AS TEXT),tf,from_date,to_date FROM failures WHERE next_retry<=?1 ORDER BY security_id,tf,from_date",
         )?;
         let rows = q
             .query_map([today.to_string()], |r| {
@@ -648,6 +648,37 @@ impl Catalog {
             let to = NaiveDate::parse_from_str(&to, "%Y-%m-%d")
                 .map_err(|e| DataError::Invalid(e.to_string()))?;
             out.push((id, tf, from, to));
+        }
+        Ok(out)
+    }
+
+    /// Failures whose `next_retry` is strictly after `today` (still backed off).
+    pub fn backed_off_failures(
+        &self,
+        today: NaiveDate,
+    ) -> Result<std::collections::HashSet<(String, Tf, NaiveDate, NaiveDate)>, DataError> {
+        let mut q = self.conn.prepare(
+            "SELECT CAST(security_id AS TEXT),tf,from_date,to_date FROM failures WHERE next_retry>?1",
+        )?;
+        let rows = q
+            .query_map([today.to_string()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = std::collections::HashSet::with_capacity(rows.len());
+        for (id, tf, from, to) in rows {
+            let tf =
+                Tf::parse(&tf).ok_or_else(|| DataError::Invalid("bad tf in failures".into()))?;
+            let from = NaiveDate::parse_from_str(&from, "%Y-%m-%d")
+                .map_err(|e| DataError::Invalid(e.to_string()))?;
+            let to = NaiveDate::parse_from_str(&to, "%Y-%m-%d")
+                .map_err(|e| DataError::Invalid(e.to_string()))?;
+            out.insert((id, tf, from, to));
         }
         Ok(out)
     }
@@ -718,5 +749,137 @@ impl Catalog {
             params![sid, q.kind, q.ts, q.detail],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bulk::{BulkConfig, BulkDownloader};
+    use crate::history::HistoryApi;
+    use crate::types::Bar;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_cat_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn failures_security_id_text_and_legacy_integer_schema() {
+        let dir = temp_dir("failures");
+        let db_path = dir.join("catalog.sqlite");
+        let cat = Catalog::open(&db_path).unwrap();
+        let d_from = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let d_to = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 1, 11).unwrap();
+
+        cat.record_failure("1333", Tf::D1, d_from, d_to, "server", today)
+            .unwrap();
+        cat.record_failure("2885", Tf::D1, d_from, d_to, "server", tomorrow)
+            .unwrap();
+
+        let due = cat.due_failures(today).unwrap();
+        assert_eq!(due, vec![("1333".into(), Tf::D1, d_from, d_to)]);
+        let backed = cat.backed_off_failures(today).unwrap();
+        assert!(backed.contains(&("2885".into(), Tf::D1, d_from, d_to)));
+
+        // Verify legacy INTEGER column schema also works.
+        cat.conn.execute_batch("DROP TABLE failures; CREATE TABLE failures(security_id INTEGER,tf TEXT,from_date TEXT,to_date TEXT,error_code TEXT,attempts INTEGER,next_retry TEXT,PRIMARY KEY(security_id,tf,from_date,to_date));").unwrap();
+        cat.record_failure("1333", Tf::D1, d_from, d_to, "server", today)
+            .unwrap();
+        cat.record_failure("2885", Tf::D1, d_from, d_to, "server", tomorrow)
+            .unwrap();
+        assert_eq!(
+            cat.due_failures(today).unwrap(),
+            vec![("1333".into(), Tf::D1, d_from, d_to)]
+        );
+        assert!(cat
+            .backed_off_failures(today)
+            .unwrap()
+            .contains(&("2885".into(), Tf::D1, d_from, d_to)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct CountingApi(Arc<AtomicUsize>);
+    impl HistoryApi for CountingApi {
+        fn intraday(
+            &self,
+            _id: &str,
+            _instrument: &str,
+            _interval: &str,
+            _from: NaiveDate,
+            _to: NaiveDate,
+        ) -> Result<Vec<Bar>, DataError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        fn daily(
+            &self,
+            _id: &str,
+            _instrument: &str,
+            _from: NaiveDate,
+            _to: NaiveDate,
+        ) -> Result<Vec<Bar>, DataError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn bulk_skips_backed_off_failures_in_serial_and_concurrent() {
+        let from = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let to = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let tomorrow = Utc::now().with_timezone(&Kolkata).date_naive() + chrono::Days::new(1);
+
+        for concurrency in [1usize, 2usize] {
+            let dir = temp_dir(&format!("bulk_backoff_{concurrency}"));
+            let db_path = dir.join("catalog.sqlite");
+            let mut cat = Catalog::open(&db_path).unwrap();
+            cat.refresh_instruments(
+                &[Scrip {
+                    security_id: "1333".into(),
+                    symbol: "HDFCBANK".into(),
+                    lot_size: 1,
+                    tick_size_paise: 5,
+                    instrument: "EQUITY".into(),
+                    is_fno: true,
+                }],
+                1_700_000_000,
+            )
+            .unwrap();
+            cat.record_failure("1333", Tf::D1, from, to, "server", tomorrow)
+                .unwrap();
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = Arc::clone(&calls);
+            let mut cfg = BulkConfig::new(from, to, vec![Tf::D1]);
+            cfg.concurrency = concurrency;
+            let dl = BulkDownloader {
+                make_client: move || Box::new(CountingApi(Arc::clone(&calls_clone))),
+                catalog_path: db_path,
+                store_root: dir.clone(),
+                config: cfg,
+                stop: Arc::new(AtomicBool::new(false)),
+            };
+            dl.run(|_| {}).unwrap();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "concurrency={concurrency} should skip backed-off failure"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

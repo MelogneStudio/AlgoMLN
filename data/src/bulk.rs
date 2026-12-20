@@ -462,18 +462,22 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
             symbols_total: order.len(),
             ..Default::default()
         };
-        {
+        let backed_off = {
             let mut cat = Catalog::open(&self.catalog_path)?;
             report.failures = cat.failure_count()?;
             let store = Store::new(&self.store_root);
             store.reconcile(&mut cat)?;
-        }
+            cat.backed_off_failures(today_date)?
+        };
         'tfs: for tf in &self.config.tfs {
             let mut done = 0usize;
             for (id, symbol, instrument) in &order {
                 if self.stop.load(Ordering::SeqCst) {
                     report.interrupted = true;
                     break 'tfs;
+                }
+                if backed_off.contains(&(id.clone(), *tf, self.config.from, self.config.to)) {
+                    continue;
                 }
                 let budget_used = {
                     let cat = Catalog::open(&self.catalog_path)?;
@@ -620,11 +624,12 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
         // picking up new symbols (in-flight symbols still finish).
         let stop_all = AtomicBool::new(false);
 
-        {
+        let backed_off = {
             let mut cat = Catalog::open(&self.catalog_path)?;
             let store = Store::new(&self.store_root);
             store.reconcile(&mut cat)?;
-        }
+            cat.backed_off_failures(today_date)?
+        };
 
         'tfs: for tf in &self.config.tfs {
             let next = AtomicUsize::new(0);
@@ -640,6 +645,9 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                                 break;
                             }
                             let (id, symbol, instrument) = &order[i];
+                            if backed_off.contains(&(id.clone(), *tf, self.config.from, self.config.to)) {
+                                continue;
+                            }
                             // Budget gate before taking on a new symbol (mirrors the
                             // serial per-symbol check).
                             match Catalog::open(&self.catalog_path)
