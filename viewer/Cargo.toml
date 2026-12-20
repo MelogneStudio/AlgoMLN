@@ -30,9 +30,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 
-chartmelogne-core = { path = "../../ChartMelogne/chartmelogne-rs/crates/core", optional = true }
-chartmelogne-render = { path = "../../ChartMelogne/chartmelogne-rs/crates/render", optional = true }
-chartmelogne-slint = { path = "../../ChartMelogne/chartmelogne-rs/crates/slint", optional = true }
+chartmelogne-core = { path = "../vendor/chartmelogne-rs/crates/core", optional = true }
+chartmelogne-render = { path = "../vendor/chartmelogne-rs/crates/render", optional = true }
+chartmelogne-slint = { path = "../vendor/chartmelogne-rs/crates/slint", optional = true }
 slint = { version = "~1.18", default-features = false, features = [
     "std",
     "backend-winit",

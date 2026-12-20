@@ -878,6 +878,7 @@ version = "1.2.1"
 dependencies = [
  "bytemuck",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -886,6 +887,10 @@ version = "1.2.1"
 dependencies = [
  "bytemuck",
  "chartmelogne-core",
+ "image",
+ "pollster",
+ "serde",
+ "serde_json",
  "wgpu",
 ]
 

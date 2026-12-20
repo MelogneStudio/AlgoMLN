@@ -1,0 +1,983 @@
+export struct PriceTickUi {
+    y_px: length,
+    label: string,
+}
+
+export struct TimeTickUi {
+    x_px: length,
+    label: string,
+}
+
+export struct IndicatorUi {
+    name: string,
+    value: string,
+    color: color,
+}
+
+export struct TooltipRowUi {
+    label: string,
+    value: string,
+    value_color: color,
+}
+
+component CheckboxMenuItem inherits Rectangle {
+    in-out property <string> text;
+    in-out property <bool> checked;
+    callback toggled();
+
+    height: 30px;
+    background: touch.has-hover ? #2a2e39 : transparent;
+    border-radius: 4px;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 10px;
+        alignment: center;
+
+        // Custom checkbox box
+        Rectangle {
+            width: 15px;
+            height: 15px;
+            border-radius: 3px;
+            border-width: 1px;
+            border-color: root.checked ? #2962ff : #50535e;
+            background: root.checked ? #2962ff : transparent;
+
+            if root.checked : Text {
+                text: "✓";
+                color: #ffffff;
+                font-size: 10px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: #d1d4dc;
+            font-size: 12px;
+            font-weight: 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggled();
+        }
+    }
+}
+
+component NavButton inherits Rectangle {
+    in-out property <string> text;
+    callback clicked();
+
+    width: 24px;
+    height: 22px;
+    border-radius: 3px;
+    background: touch.has-hover ? #2a2e39 : transparent;
+
+    Text {
+        text: root.text;
+        color: touch.has-hover ? #ffffff : #d1d4dc;
+        font-size: 12px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PresetPill inherits Rectangle {
+    in-out property <string> text;
+    callback clicked();
+
+    height: 22px;
+    border-radius: 4px;
+    background: touch.has-hover ? #2a2e39 : #1e222d;
+    border-width: 1px;
+    border-color: #363a45;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: touch.has-hover ? #ffffff : #d1d4dc;
+            font-size: 11px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ChartWidget inherits Rectangle {
+    background: root.background_color;
+    clip: true;
+
+    // Viewport image & dimensions
+    in-out property <image> chart_texture;
+    in-out property <length> plot_width <=> plot_area.width;
+    in-out property <length> plot_height <=> plot_area.height;
+
+    // Styling & Theme Colors
+    in-out property <color> background_color: #131722;
+    in-out property <color> up_color: #089981;
+    in-out property <color> down_color: #ef5350;
+
+    // Axis Ticks
+    in-out property <[PriceTickUi]> price_ticks: [];
+    in-out property <[TimeTickUi]> time_ticks: [];
+
+    // Crosshair State
+    in-out property <bool> crosshair_active: false;
+    in-out property <length> crosshair_x: 0px;
+    in-out property <length> crosshair_y: 0px;
+    in-out property <length> crosshair_snapped_x: 0px;
+    in-out property <string> crosshair_price: "";
+    in-out property <string> crosshair_time: "";
+
+    // Last Price
+    in-out property <bool> last_price_visible: true;
+    in-out property <length> last_price_y: 0px;
+    in-out property <string> last_price_str: "";
+    in-out property <color> last_price_color: root.up_color;
+
+    // Auto / Manual Y Mode
+    in-out property <bool> auto_y_mode: true;
+
+    // Top-Left HUD (OHLCV)
+    in-out property <bool> show_hud: true;
+    in-out property <bool> hud_active: false;
+    in-out property <string> hud_open: "";
+    in-out property <string> hud_high: "";
+    in-out property <string> hud_low: "";
+    in-out property <string> hud_close: "";
+    in-out property <string> hud_volume: "";
+    in-out property <color> hud_ohlc_color: root.up_color;
+
+    // Optional Features & Flags
+    in-out property <bool> allow_zoom: true;
+    in-out property <bool> allow_pan: true;
+    in-out property <bool> show_crosshair: true;
+    in-out property <bool> show_tooltip: true;
+    in-out property <bool> show_axes: true;
+    in-out property <string> chart_type: "candlestick";
+    in-out property <bool> show_volume: true;
+    in-out property <bool> show_indicators: false;
+    in-out property <bool> show_markers: true;
+    in-out property <bool> show_menu_button: true;
+    in-out property <bool> menu_open: false;
+    in-out property <[IndicatorUi]> indicators: [];
+
+    // Built-in Marker Tooltip State & Theme (host-driven, no hardcoded fonts)
+    in-out property <bool> tooltip_visible: false;
+    in-out property <length> tooltip_x: 0px;
+    in-out property <length> tooltip_y: 0px;
+    in-out property <string> tooltip_title: "";
+    in-out property <[TooltipRowUi]> tooltip_rows: [];
+    in-out property <color> tooltip_bg: #1e222df5;
+    in-out property <color> tooltip_border_color: #363a45;
+    in-out property <length> tooltip_border_width: 1px;
+    in-out property <length> tooltip_radius: 6px;
+    in-out property <length> tooltip_padding_x: 10px;
+    in-out property <length> tooltip_padding_y: 8px;
+    in-out property <color> tooltip_title_color: #e5e9f0;
+    in-out property <color> tooltip_label_color: #8c94a6;
+    in-out property <color> tooltip_neutral_color: #d1d4dc;
+    in-out property <color> tooltip_positive_color: #26a69a;
+    in-out property <color> tooltip_negative_color: #ef5350;
+    in-out property <length> tooltip_title_font_size: 12px;
+    in-out property <length> tooltip_label_font_size: 11px;
+    in-out property <length> tooltip_value_font_size: 11px;
+    in-out property <string> tooltip_label_font_family: "";
+    in-out property <string> tooltip_value_font_family: "";
+
+    // Viewport Range & Zoom Level
+    in-out property <float> visible_bars: 300.0;
+    in-out property <float> visible_from: 0.0;
+    in-out property <float> visible_to: 300.0;
+    in-out property <float> total_bars: 0.0;
+    in-out property <string> visible_range_str: "300 bars";
+    in-out property <bool> show_navigation_controls: true;
+
+    // Callbacks to Rust Controller / Host Window
+    callback pointer_moved(length, length);
+    callback pointer_left();
+    callback drag_started(length, length);
+    callback drag_ended();
+    callback dragged(length, length);
+    callback scrolled(length, length); // delta_y, cursor_x
+    callback price_axis_scrolled(length, length); // delta_y, cursor_y
+    callback toggle_auto_y();
+    callback toggle_allow_zoom(bool);
+    callback toggle_allow_pan(bool);
+    callback toggle_show_crosshair(bool);
+    callback toggle_show_axes(bool);
+    callback toggle_chart_type(string);
+    callback toggle_show_volume(bool);
+    callback toggle_show_indicators(bool);
+
+    // Viewport & Navigation Callbacks
+    callback zoom_in();
+    callback zoom_out();
+    callback reset_zoom();
+    callback scroll_to_end();
+    callback scroll_to_start();
+    callback pan_bars(float);
+    callback set_visible_bars(float);
+    callback set_visible_range(float, float);
+    callback set_from_index(float);
+
+    // Host Events (v1.2.0)
+    callback marker_hovered(string);
+    callback marker_clicked(string);
+    callback pointer_position_changed(length, length);
+    callback visible_range_changed(float, float);
+    callback visible_time_range_changed(float, float);
+
+    // Main layout
+    GridLayout {
+        spacing: 0px;
+        padding: 0px;
+
+        // TOP-LEFT: Plot Viewport Area (fills available width and height)
+        plot_area := Rectangle {
+            row: 0;
+            col: 0;
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
+            clip: true;
+            background: root.background_color;
+
+            // 1. wgpu Candle & Grid Texture
+            Image {
+                width: 100%;
+                height: 100%;
+                source: root.chart_texture;
+            }
+
+            // 2. Last price horizontal line
+            if root.show_axes && root.last_price_visible && root.last_price_y >= 0px && root.last_price_y <= self.height : Rectangle {
+                x: 0px;
+                y: root.last_price_y - 0.5px;
+                width: 100%;
+                height: 1px;
+                background: root.last_price_color.with-alpha(0.7);
+            }
+
+            // 3. Crosshair Lines
+            if root.show_crosshair && root.crosshair_active : Rectangle {
+                // Vertical crosshair line
+                Rectangle {
+                    x: root.crosshair_snapped_x - 0.5px;
+                    y: 0px;
+                    width: 1px;
+                    height: 100%;
+                    background: #9598a1.with-alpha(0.6);
+                }
+                // Horizontal crosshair line
+                Rectangle {
+                    x: 0px;
+                    y: root.crosshair_y - 0.5px;
+                    width: 100%;
+                    height: 1px;
+                    background: #9598a1.with-alpha(0.6);
+                }
+            }
+
+            // 4. Top-Left HUD (OHLCV + TradingView Style Indicators List)
+            if root.show_hud && root.hud_active : VerticalLayout {
+                x: 12px;
+                y: 10px;
+                spacing: 4px;
+                alignment: start;
+
+                // Row 1: OHLCV
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: start;
+                        Text { text: "O"; color: #787b86; font-size: 11px; }
+                        Text { text: root.hud_open; color: root.hud_ohlc_color; font-size: 11px; font-weight: 600; }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: start;
+                        Text { text: "H"; color: #787b86; font-size: 11px; }
+                        Text { text: root.hud_high; color: root.hud_ohlc_color; font-size: 11px; font-weight: 600; }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: start;
+                        Text { text: "L"; color: #787b86; font-size: 11px; }
+                        Text { text: root.hud_low; color: root.hud_ohlc_color; font-size: 11px; font-weight: 600; }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: start;
+                        Text { text: "C"; color: #787b86; font-size: 11px; }
+                        Text { text: root.hud_close; color: root.hud_ohlc_color; font-size: 11px; font-weight: 600; }
+                    }
+                    if root.show_volume : HorizontalLayout {
+                        spacing: 4px;
+                        alignment: start;
+                        Text { text: "Vol"; color: #787b86; font-size: 11px; }
+                        Text { text: root.hud_volume; color: #787b86; font-size: 11px; font-weight: 600; }
+                    }
+                }
+
+                // Row 2+: TradingView style indicator list
+                if root.show_indicators : VerticalLayout {
+                    spacing: 3px;
+                    alignment: start;
+
+                    for ind in root.indicators : HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        // Colored bullet dot
+                        Rectangle {
+                            width: 6px;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: ind.color;
+                            y: 3px;
+                        }
+
+                        // Indicator name
+                        Text {
+                            text: ind.name;
+                            color: #a3a6af;
+                            font-size: 11px;
+                            font-weight: 500;
+                        }
+
+                        // Indicator value
+                        Text {
+                            text: ind.value;
+                            color: ind.color;
+                            font-size: 11px;
+                            font-weight: 600;
+                        }
+                    }
+                }
+            }
+
+            // 5. Interaction Layer (Pan, Zoom, Hover)
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                mouse-cursor: root.show_crosshair ? crosshair : default;
+
+                changed has-hover => {
+                    if (!self.has-hover) {
+                        root.pointer_left();
+                    }
+                }
+
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) {
+                        root.drag_started(self.mouse-x, self.mouse-y);
+                    } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                        root.drag_ended();
+                        if (self.has-hover) {
+                            root.pointer_moved(self.mouse-x, self.mouse-y);
+                        } else {
+                            root.pointer_left();
+                        }
+                    } else if (event.kind == PointerEventKind.move) {
+                        if (self.pressed) {
+                            if (root.allow_pan) {
+                                root.dragged(self.mouse-x, self.mouse-y);
+                            } else {
+                                root.pointer_moved(self.mouse-x, self.mouse-y);
+                            }
+                        } else {
+                            root.pointer_moved(self.mouse-x, self.mouse-y);
+                        }
+                    }
+                }
+
+                scroll-event(event) => {
+                    if (root.allow_zoom) {
+                        root.scrolled(event.delta-y, self.mouse-x);
+                    }
+                    EventResult.accept
+                }
+            }
+
+            // 5b. Built-in Marker Tooltip (clipped to plot_area, edge-aware placement)
+            if root.show_tooltip && root.tooltip_visible : Rectangle {
+                x: root.tooltip_x;
+                y: root.tooltip_y;
+                width: tooltip_layout.preferred-width;
+                height: tooltip_layout.preferred-height;
+                background: root.tooltip_bg;
+                border-color: root.tooltip_border_color;
+                border-width: root.tooltip_border_width;
+                border-radius: root.tooltip_radius;
+                drop-shadow-blur: 10px;
+                drop-shadow-color: #00000055;
+
+                tooltip_layout := VerticalLayout {
+                    padding-left: root.tooltip_padding_x;
+                    padding-right: root.tooltip_padding_x;
+                    padding-top: root.tooltip_padding_y;
+                    padding-bottom: root.tooltip_padding_y;
+                    spacing: 4px;
+
+                    if root.tooltip_title != "" : Text {
+                        text: root.tooltip_title;
+                        color: root.tooltip_title_color;
+                        font-size: root.tooltip_title_font_size;
+                        font-family: root.tooltip_label_font_family;
+                        font-weight: 700;
+                    }
+
+                    for row in root.tooltip_rows : HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: row.label;
+                            color: root.tooltip_label_color;
+                            font-size: root.tooltip_label_font_size;
+                            font-family: root.tooltip_label_font_family;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: row.value;
+                            color: row.value_color;
+                            font-size: root.tooltip_value_font_size;
+                            font-family: root.tooltip_value_font_family;
+                            font-weight: 600;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // 5c. Floating Navigation & Zoom Toolbar
+            if root.show_navigation_controls : Rectangle {
+                x: 12px;
+                y: root.plot_height - 36px;
+                height: 26px;
+                background: #1e222d.with-alpha(0.85);
+                border-radius: 5px;
+                border-width: 1px;
+                border-color: #363a45;
+
+                HorizontalLayout {
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    spacing: 2px;
+                    alignment: center;
+
+                    NavButton {
+                        text: "−";
+                        clicked => { root.zoom_out(); }
+                    }
+
+                    NavButton {
+                        text: "+";
+                        clicked => { root.zoom_in(); }
+                    }
+
+                    Rectangle { width: 1px; height: 16px; background: #363a45; y: 3px; }
+
+                    NavButton {
+                        text: "◀";
+                        clicked => { root.pan_bars(-50.0); }
+                    }
+
+                    NavButton {
+                        text: "▶";
+                        clicked => { root.pan_bars(50.0); }
+                    }
+
+                    Rectangle { width: 1px; height: 16px; background: #363a45; y: 3px; }
+
+                    NavButton {
+                        text: "⟲";
+                        clicked => { root.reset_zoom(); }
+                    }
+
+                    NavButton {
+                        text: "⏭";
+                        clicked => { root.scroll_to_end(); }
+                    }
+
+                    Rectangle { width: 1px; height: 16px; background: #363a45; y: 3px; }
+
+                    Rectangle {
+                        height: 20px;
+                        border-radius: 3px;
+                        background: #2a2e39;
+                        y: 2px;
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            Text {
+                                text: root.visible_range_str;
+                                color: #9598a1;
+                                font-size: 10px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6. Dismiss backdrop when menu is open
+            if root.menu_open : TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => {
+                    root.menu_open = false;
+                }
+            }
+
+            // 7. Three-dot menu button in top right of plot area (Optional)
+            if root.show_menu_button : Rectangle {
+                x: root.plot_width - 36px;
+                y: 10px;
+                width: 26px;
+                height: 26px;
+                border-radius: 4px;
+                background: menu_touch.has-hover ? #2a2e39 : (root.menu_open ? #2a2e39 : #1e222d);
+                border-width: 1px;
+                border-color: root.menu_open ? #2962ff : #363a45;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 3px;
+                    Rectangle { width: 3px; height: 3px; border-radius: 1.5px; background: #d1d4dc; horizontal-stretch: 0; }
+                    Rectangle { width: 3px; height: 3px; border-radius: 1.5px; background: #d1d4dc; horizontal-stretch: 0; }
+                    Rectangle { width: 3px; height: 3px; border-radius: 1.5px; background: #d1d4dc; horizontal-stretch: 0; }
+                }
+
+                menu_touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.menu_open = !root.menu_open;
+                    }
+                }
+            }
+
+            // 8. Dropdown Menu popup with checkboxes for flags
+            if root.show_menu_button && root.menu_open : Rectangle {
+                x: root.plot_width - 220px;
+                y: 42px;
+                width: 210px;
+                background: #1e222d;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #363a45;
+
+                VerticalLayout {
+                    padding: 6px;
+                    spacing: 2px;
+
+                    // Header
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        Text {
+                            text: "Chart Options";
+                            color: #787b86;
+                            font-size: 11px;
+                            font-weight: 700;
+                        }
+                    }
+
+                    // Separator
+                    Rectangle {
+                        height: 1px;
+                        background: #2a2e39;
+                    }
+
+                    // 1. Allow zoom
+                    CheckboxMenuItem {
+                        text: "Allow zoom";
+                        checked: root.allow_zoom;
+                        toggled => {
+                            root.allow_zoom = !root.allow_zoom;
+                            root.toggle_allow_zoom(root.allow_zoom);
+                        }
+                    }
+
+                    // 2. Allow pan
+                    CheckboxMenuItem {
+                        text: "Allow pan";
+                        checked: root.allow_pan;
+                        toggled => {
+                            root.allow_pan = !root.allow_pan;
+                            root.toggle_allow_pan(root.allow_pan);
+                        }
+                    }
+
+                    // 3. Show crosshair
+                    CheckboxMenuItem {
+                        text: "Show crosshair";
+                        checked: root.show_crosshair;
+                        toggled => {
+                            root.show_crosshair = !root.show_crosshair;
+                            root.toggle_show_crosshair(root.show_crosshair);
+                        }
+                    }
+
+                    // 4. Show axes
+                    CheckboxMenuItem {
+                        text: "Show axes";
+                        checked: root.show_axes;
+                        toggled => {
+                            root.show_axes = !root.show_axes;
+                            root.toggle_show_axes(root.show_axes);
+                        }
+                    }
+
+                    // 3. Show volume
+                    CheckboxMenuItem {
+                        text: "Show volume";
+                        checked: root.show_volume;
+                        toggled => {
+                            root.show_volume = !root.show_volume;
+                            root.toggle_show_volume(root.show_volume);
+                        }
+                    }
+
+                    // 4. Show indicators
+                    CheckboxMenuItem {
+                        text: "Show indicators";
+                        checked: root.show_indicators;
+                        toggled => {
+                            root.show_indicators = !root.show_indicators;
+                            root.toggle_show_indicators(root.show_indicators);
+                        }
+                    }
+
+                    // Separator
+                    Rectangle {
+                        height: 1px;
+                        background: #2a2e39;
+                    }
+
+                    // Chart Type Header
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: 4px;
+                        padding-bottom: 2px;
+                        Text {
+                            text: "Chart Type";
+                            color: #787b86;
+                            font-size: 11px;
+                            font-weight: 700;
+                        }
+                    }
+
+                    // 5. Candlestick
+                    CheckboxMenuItem {
+                        text: "Candlestick";
+                        checked: root.chart_type == "candlestick";
+                        toggled => {
+                            root.chart_type = "candlestick";
+                            root.toggle_chart_type("candlestick");
+                        }
+                    }
+
+                    // 6. Line
+                    CheckboxMenuItem {
+                        text: "Line";
+                        checked: root.chart_type == "line";
+                        toggled => {
+                            root.chart_type = "line";
+                            root.toggle_chart_type("line");
+                        }
+                    }
+
+                    // 7. Area
+                    CheckboxMenuItem {
+                        text: "Area";
+                        checked: root.chart_type == "area";
+                        toggled => {
+                            root.chart_type = "area";
+                            root.toggle_chart_type("area");
+                        }
+                    }
+
+                    // Separator
+                    Rectangle {
+                        height: 1px;
+                        background: #2a2e39;
+                    }
+
+                    // Visible Range Presets Header
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: 4px;
+                        padding-bottom: 2px;
+                        Text {
+                            text: "Visible Range Presets";
+                            color: #787b86;
+                            font-size: 11px;
+                            font-weight: 700;
+                        }
+                    }
+
+                    // Presets Row
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        spacing: 4px;
+
+                        PresetPill {
+                            text: "50b";
+                            clicked => { root.set_visible_bars(50.0); }
+                        }
+                        PresetPill {
+                            text: "100b";
+                            clicked => { root.set_visible_bars(100.0); }
+                        }
+                        PresetPill {
+                            text: "250b";
+                            clicked => { root.set_visible_bars(250.0); }
+                        }
+                        PresetPill {
+                            text: "500b";
+                            clicked => { root.set_visible_bars(500.0); }
+                        }
+                        PresetPill {
+                            text: "All";
+                            clicked => { root.set_visible_bars(root.total_bars); }
+                        }
+                    }
+
+                    // Navigation Actions Row
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        padding-top: 4px;
+                        spacing: 4px;
+
+                        PresetPill {
+                            text: "Zoom −";
+                            clicked => { root.zoom_out(); }
+                        }
+                        PresetPill {
+                            text: "Zoom +";
+                            clicked => { root.zoom_in(); }
+                        }
+                        PresetPill {
+                            text: "⟲ Reset";
+                            clicked => { root.reset_zoom(); }
+                        }
+                        PresetPill {
+                            text: "Latest ⏭";
+                            clicked => { root.scroll_to_end(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // TOP-RIGHT: Price Axis (65px wide, collapses to 0px if !show_axes)
+        if root.show_axes : price_gutter := Rectangle {
+            row: 0;
+            col: 1;
+            width: 65px;
+            background: root.background_color;
+            clip: true;
+
+            // Border left separator
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 1px;
+                height: 100%;
+                background: #242732;
+            }
+
+            // Price Tick Labels
+            for tick in root.price_ticks : Text {
+                x: 6px;
+                y: tick.y_px - 6px;
+                text: tick.label;
+                color: #787b86;
+                font-size: 11px;
+                horizontal-alignment: left;
+            }
+
+            // Last Price Badge
+            if root.last_price_visible && root.last_price_y >= 0px && root.last_price_y <= self.height : Rectangle {
+                x: 2px;
+                y: root.last_price_y - 9px;
+                width: 58px;
+                height: 18px;
+                border-radius: 3px;
+                background: root.last_price_color;
+
+                Text {
+                    text: root.last_price_str;
+                    color: #ffffff;
+                    font-size: 10px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Crosshair Price Badge
+            if root.show_crosshair && root.crosshair_active && root.crosshair_y >= 0px && root.crosshair_y <= self.height : Rectangle {
+                x: 2px;
+                y: root.crosshair_y - 9px;
+                width: 58px;
+                height: 18px;
+                border-radius: 3px;
+                background: #363a45;
+
+                Text {
+                    text: root.crosshair_price;
+                    color: #ffffff;
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Price Axis Interaction (Scroll for Vertical Zoom)
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                mouse-cursor: ns-resize;
+                scroll-event(event) => {
+                    if (root.allow_zoom) {
+                        root.price_axis_scrolled(event.delta-y, self.mouse-y);
+                    }
+                    EventResult.accept
+                }
+            }
+        }
+
+        // BOTTOM-LEFT: Time Axis (28px high, collapses to 0px if !show_axes)
+        if root.show_axes : time_gutter := Rectangle {
+            row: 1;
+            col: 0;
+            height: 28px;
+            background: root.background_color;
+            clip: true;
+
+            // Border top separator
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 1px;
+                background: #242732;
+            }
+
+            // Time Tick Labels
+            for tick in root.time_ticks : Text {
+                x: tick.x_px - 30px;
+                y: 7px;
+                width: 60px;
+                text: tick.label;
+                color: #787b86;
+                font-size: 11px;
+                horizontal-alignment: center;
+            }
+
+            // Crosshair Time Badge
+            if root.show_crosshair && root.crosshair_active : Rectangle {
+                x: root.crosshair_snapped_x - 35px;
+                y: 4px;
+                width: 70px;
+                height: 18px;
+                border-radius: 3px;
+                background: #363a45;
+
+                Text {
+                    text: root.crosshair_time;
+                    color: #ffffff;
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // BOTTOM-RIGHT: "Auto" Mode Toggle Button at the bottom of the price axis
+        if root.show_axes : Rectangle {
+            row: 1;
+            col: 1;
+            width: 65px;
+            height: 28px;
+            background: root.background_color;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 1px;
+                background: #242732;
+            }
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 1px;
+                height: 100%;
+                background: #242732;
+            }
+
+            auto_btn := Rectangle {
+                x: 8px;
+                y: 3px;
+                width: 48px;
+                height: 22px;
+                border-radius: 4px;
+                background: root.auto_y_mode ? (auto_touch.has-hover ? #1f53db : #2962ff) : (auto_touch.has-hover ? #363a45 : #1e222d);
+                border-width: 1px;
+                border-color: root.auto_y_mode ? #2962ff : #363a45;
+
+                Text {
+                    text: "Auto";
+                    color: root.auto_y_mode ? #ffffff : #787b86;
+                    font-size: 11px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                auto_touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.toggle_auto_y();
+                    }
+                }
+            }
+        }
+    }
+}

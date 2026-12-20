@@ -1,0 +1,32 @@
+[package]
+name = "chartmelogne-slint"
+version = "1.2.1"
+edition = "2021"
+license-file = "../../LICENSE"
+
+[dependencies]
+chartmelogne-core = { version = "1.2.1", path = "../core" }
+chartmelogne-render = { version = "1.2.1", path = "../render" }
+slint = { version = "~1.18", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-femtovg-wgpu",
+    "unstable-wgpu-30",
+    "raw-window-handle-06",
+    "compat-1-18",
+] }
+wgpu = "30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+memmap2 = "0.9"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+slint-build = "~1.18"
+
+[[bin]]
+name = "chartmelogne"
+path = "src/main.rs"

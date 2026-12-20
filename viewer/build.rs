@@ -9,7 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/backtest_viewer.slint");
     println!("cargo:rerun-if-changed=ui/tokens.slint");
 
-    let chart_ui_dir = PathBuf::from("../../ChartMelogne/chartmelogne-rs/crates/slint/ui");
+    let chart_ui_dir = PathBuf::from("../vendor/chartmelogne-rs/crates/slint/ui");
     let config = slint_build::CompilerConfiguration::new()
         .with_include_paths(vec![chart_ui_dir]);
     slint_build::compile_with_config("ui/backtest_viewer.slint", config)
