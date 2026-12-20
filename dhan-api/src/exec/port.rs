@@ -192,7 +192,30 @@ impl DhanExecutionPort {
     /// Submit order according to Section 3:
     /// Returns LocalOrderId immediately, never blocks on fill.
     pub fn submit_order(&mut self, req: OrderRequest) -> Result<LocalOrderId, String> {
-        self.risk.validate_order(&req)?;
+        self.submit_order_inner(req, None, false)
+    }
+
+    /// Submit order enforcing notional risk caps on `OrderKind::Market` using `ref_price_paise`.
+    pub fn submit_order_with_ref_price(
+        &mut self,
+        req: OrderRequest,
+        ref_price_paise: Option<i64>,
+    ) -> Result<LocalOrderId, String> {
+        self.submit_order_inner(req, ref_price_paise, true)
+    }
+
+    fn submit_order_inner(
+        &mut self,
+        req: OrderRequest,
+        ref_price_paise: Option<i64>,
+        require_market_ref_price: bool,
+    ) -> Result<LocalOrderId, String> {
+        if require_market_ref_price {
+            self.risk
+                .validate_order_with_ref_price(&req, ref_price_paise)?;
+        } else {
+            self.risk.validate_order(&req)?;
+        }
 
         // Rule 6: Invariant: at most one live exit order per symbol at any time.
         // Enforce it in the state machine and reject a second submit with a clear error.
@@ -800,7 +823,12 @@ impl ExecutionPort for DhanExecutionPort {
             local_seq: self.seq_counter + 1,
         };
 
-        self.submit_order(dhan_req)
+        let ref_price_paise = if r.ref_price.is_finite() && r.ref_price > 0.0 {
+            Some(crate::exec::normalize::rupees_to_paise_half_up(r.ref_price))
+        } else {
+            None
+        };
+        self.submit_order_with_ref_price(dhan_req, ref_price_paise)
             .map(|_| ())
             .map_err(PortError::Message)
     }

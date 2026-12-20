@@ -60,9 +60,28 @@ impl RiskController {
     /// Check order against risk limits (Section 10):
     /// - Local entry lock (never blocks exits)
     /// - Max quantity per order
-    /// - Max value per order
+    /// - Max value per order (uses `ref_price_paise` for `OrderKind::Market`)
     /// - Max orders per minute rate limit
     pub fn validate_order(&mut self, req: &OrderRequest) -> Result<(), &'static str> {
+        self.validate_order_inner(req, None, false)
+    }
+
+    /// Like [`Self::validate_order`], but enforces `max_value_per_order_paise` on
+    /// `OrderKind::Market` entries using `ref_price_paise` (rejecting when absent/<= 0).
+    pub fn validate_order_with_ref_price(
+        &mut self,
+        req: &OrderRequest,
+        ref_price_paise: Option<i64>,
+    ) -> Result<(), &'static str> {
+        self.validate_order_inner(req, ref_price_paise, true)
+    }
+
+    fn validate_order_inner(
+        &mut self,
+        req: &OrderRequest,
+        ref_price_paise: Option<i64>,
+        require_market_ref_price: bool,
+    ) -> Result<(), &'static str> {
         // Exits are NEVER blocked by entry lock
         if req.intent == OrderIntent::Exit {
             return Ok(());
@@ -81,11 +100,17 @@ impl RiskController {
         if let Some(max_val) = self.config.max_value_per_order_paise {
             let price_paise = match req.kind {
                 OrderKind::Limit { price_paise } => price_paise,
-                OrderKind::Market => 0, // For market, strategy sizing applies
+                OrderKind::Market => match ref_price_paise {
+                    Some(p) if p > 0 => p,
+                    _ if require_market_ref_price => {
+                        return Err("order rejected: market order missing reference price for notional check");
+                    }
+                    _ => 0,
+                },
             };
             if price_paise > 0 {
-                let notional = (req.quantity as i64).saturating_mul(price_paise);
-                if notional > max_val {
+                let notional = (req.quantity as i128).saturating_mul(price_paise as i128);
+                if notional > max_val as i128 {
                     return Err("order rejected: notional value exceeds max_value_per_order");
                 }
             }
@@ -142,4 +167,34 @@ pub fn inspect_jwt_expiry(token: &str) -> Result<i64, &'static str> {
         .ok_or("jwt payload missing 'exp' field")?;
 
     Ok(exp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::types::Side;
+
+    #[test]
+    fn test_market_order_notional_check_with_ref_price() {
+        let mut risk = RiskController::new(RiskRailsConfig {
+            max_qty_per_order: Some(1_000),
+            max_value_per_order_paise: Some(100_000), // Rs 1,000
+            max_orders_per_minute: None,
+            broker_kill_switch_on_breach: false,
+            allow_emergency_delete_all_positions: false,
+        });
+        let req = OrderRequest {
+            local_id: "M1".into(),
+            security_id: "1333".into(),
+            side: Side::Buy,
+            quantity: 10,
+            kind: OrderKind::Market,
+            intent: OrderIntent::Entry,
+            local_seq: 1,
+        };
+        assert!(risk.validate_order_with_ref_price(&req, None).is_err());
+        assert!(risk.validate_order_with_ref_price(&req, Some(0)).is_err());
+        assert!(risk.validate_order_with_ref_price(&req, Some(20_000)).is_err()); // Rs 2,000 > Rs 1,000
+        assert!(risk.validate_order_with_ref_price(&req, Some(10_000)).is_ok()); // Rs 1,000 <= Rs 1,000
+    }
 }
