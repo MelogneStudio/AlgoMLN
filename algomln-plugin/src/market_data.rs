@@ -131,8 +131,22 @@ impl MarketDataService {
             return Err(ABI_ERR_TOO_LARGE);
         }
 
-        g.next_handle = g.next_handle.saturating_add(1).max(1);
-        let handle = g.next_handle;
+        let mut handle = None;
+        for _ in 0..=g.subs.len() {
+            let cand = if g.next_handle == i32::MAX || g.next_handle <= 0 {
+                1
+            } else {
+                g.next_handle + 1
+            };
+            g.next_handle = cand;
+            if !g.subs.contains_key(&cand) {
+                handle = Some(cand);
+                break;
+            }
+        }
+        let Some(handle) = handle else {
+            return Err(ABI_ERR_TOO_LARGE);
+        };
         for sym in symbols {
             let key = (sym.clone(), timeframe.to_string());
             *g.feed_refs.entry(key).or_insert(0) += 1;
@@ -357,7 +371,8 @@ impl MarketDataService {
             let hkey = (c.symbol.clone(), c.timeframe.clone());
             let hlist = g.history.entry(hkey).or_default();
             if !hlist.iter().any(|x| x.timestamp_ms == c.timestamp_ms) {
-                hlist.push(c.clone());
+                let pos = hlist.partition_point(|x| x.timestamp_ms <= c.timestamp_ms);
+                hlist.insert(pos, c.clone());
             }
 
             let mut target_plugins: Vec<String> = g
@@ -402,5 +417,69 @@ impl MarketDataService {
         pids.sort();
         pids.dedup();
         pids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_candle(sym: &str, tf: &str, ts: i64) -> MarketCandle {
+        MarketCandle {
+            symbol: sym.into(),
+            timeframe: tf.into(),
+            timestamp_ms: ts,
+            open_paise: 100,
+            high_paise: 100,
+            low_paise: 100,
+            close_paise: 100,
+            volume: 10,
+            completed: true,
+        }
+    }
+
+    #[test]
+    fn plan_candle_deliveries_keeps_history_sorted_and_handles_wrap_safely() {
+        let md = MarketDataService::new();
+        md.register_symbol("INFY");
+        md.record_candle(mk_candle("INFY", "1m", 300));
+        // Earlier bar arriving via plan_candle_deliveries must insert in sorted order.
+        let _ = md.plan_candle_deliveries(&[mk_candle("INFY", "1m", 100)]);
+        md.record_candle(mk_candle("INFY", "1m", 200));
+
+        let clock = HostClock::deterministic(RunMode::Live, 1_000);
+        let hist = md
+            .history("INFY", "1m", 10, 1_000, &clock, BacktestSupport::Full)
+            .unwrap();
+        let timestamps: Vec<i64> = hist.iter().map(|c| c.timestamp_ms).collect();
+        assert_eq!(timestamps, vec![100, 200, 300]);
+
+        // Handle wrap at i32::MAX must not overwrite an active subscription handle.
+        md.inner.lock().unwrap().next_handle = i32::MAX - 1;
+        let h1 = md
+            .subscribe(
+                "p1",
+                &["INFY".into()],
+                "1m",
+                &["1m".into()],
+                5,
+                BacktestSupport::Full,
+                RunMode::Live,
+            )
+            .unwrap();
+        let h2 = md
+            .subscribe(
+                "p2",
+                &["INFY".into()],
+                "1m",
+                &["1m".into()],
+                5,
+                BacktestSupport::Full,
+                RunMode::Live,
+            )
+            .unwrap();
+        assert_eq!(h1, i32::MAX);
+        assert_ne!(h2, h1);
+        assert_eq!(md.active_handle_count(), 2);
     }
 }
