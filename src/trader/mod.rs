@@ -19,7 +19,9 @@ use crate::{
     engine::{LevelFrame, Program, RuleId, Symbol},
     indicators::Candle,
 };
-use math::{decimal_rupees_to_paise, decimal_scaled, round_half_even_ratio};
+use math::{cmp_percent_of, floor_mul_decimal_div, round_half_even_ratio};
+#[cfg(test)]
+use math::{decimal_rupees_to_paise, decimal_scaled};
 use std::collections::{BTreeMap, BTreeSet};
 use types::{event_id, Pending};
 
@@ -406,28 +408,25 @@ impl Trader {
         }
         if !full_exit && !self.has_pending_exit(&f.symbol) {
             if let Some(pos) = self.positions.get(&f.symbol).filter(|p| p.filled_qty > 0) {
-                let stop = self
-                    .program
-                    .stop_loss()
-                    .and_then(|v| decimal_scaled(&v.spelling, 100))
-                    .is_some_and(|bp| {
-                        rupees_to_paise(c.close)
-                            <= round_half_even_ratio(
-                                pos.avg_entry_paise as i128 * (10_000 - bp),
-                                10_000,
-                            ) as i64
-                    });
-                let take = self
-                    .program
-                    .take_profit()
-                    .and_then(|v| decimal_scaled(&v.spelling, 100))
-                    .is_some_and(|bp| {
-                        rupees_to_paise(c.close)
-                            >= round_half_even_ratio(
-                                pos.avg_entry_paise as i128 * (10_000 + bp),
-                                10_000,
-                            ) as i64
-                    });
+                let close_paise = rupees_to_paise(c.close);
+                let stop = self.program.stop_loss().is_some_and(|v| {
+                    close_paise < pos.avg_entry_paise
+                        && cmp_percent_of(
+                            (pos.avg_entry_paise as i128 - close_paise as i128) as u128,
+                            pos.avg_entry_paise.max(0) as u128,
+                            &v.value,
+                        )
+                        .is_ge()
+                });
+                let take = self.program.take_profit().is_some_and(|v| {
+                    close_paise > pos.avg_entry_paise
+                        && cmp_percent_of(
+                            (close_paise as i128 - pos.avg_entry_paise as i128) as u128,
+                            pos.avg_entry_paise.max(0) as u128,
+                            &v.value,
+                        )
+                        .is_ge()
+                });
                 if stop || take {
                     self.emit_at(
                         &mut out,
@@ -576,9 +575,12 @@ impl Trader {
             .as_ref()
             .is_some_and(|limit| {
                 self.initial_cash_paise > 0
-                    && self.realized_loss_today_paise as i128 * 10_000
-                        >= decimal_scaled(&limit.spelling, 100).unwrap_or(0)
-                            * self.initial_cash_paise as i128
+                    && cmp_percent_of(
+                        self.realized_loss_today_paise.max(0) as u128,
+                        self.initial_cash_paise as u128,
+                        &limit.value,
+                    )
+                    .is_ge()
             })
     }
 
@@ -589,28 +591,28 @@ impl Trader {
         let raw = match a {
             TradeAmount::Quantity(n) => *n,
             TradeAmount::Worth(x) => {
-                let worth_paise = decimal_rupees_to_paise(&x.spelling)?;
                 let ref_paise = rupees_to_paise(p);
                 if ref_paise <= 0 {
                     0
                 } else {
-                    (worth_paise.max(0) as i128 / ref_paise as i128) as u64
+                    floor_mul_decimal_div(1, &x.value, 2, ref_paise as u128)
                 }
             }
             TradeAmount::BuyCapitalPercentage(x) => {
-                let pct_bp = decimal_scaled(&x.spelling, 100).unwrap_or(0);
                 let ref_paise = rupees_to_paise(p);
                 if ref_paise <= 0 {
                     0
                 } else {
-                    (((self.available_cash() as i128 * pct_bp) / (ref_paise as i128 * 10_000))
-                        .max(0)) as u64
+                    floor_mul_decimal_div(
+                        self.available_cash().max(0) as u128,
+                        &x.value,
+                        0,
+                        ref_paise as u128 * 100,
+                    )
                 }
             }
             TradeAmount::SellPositionPercentage(x) => {
-                (((self.net_position(s) as i128 * decimal_scaled(&x.spelling, 100).unwrap_or(0))
-                    / 10_000)
-                    .max(0)) as u64
+                floor_mul_decimal_div(self.net_position(s).max(0) as u128, &x.value, 0, 100)
             }
         };
         let r = self

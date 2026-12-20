@@ -787,3 +787,109 @@ fn daily_loss_flatten_emits_order_for_unreserved_position_when_partial_exit_pend
     assert_eq!(breach.orders[0].qty, 8);
     assert_eq!(breach.orders[0].reason, OrderReason::DailyLossFlatten);
 }
+
+#[test]
+fn sub_basis_point_and_high_precision_decimals_do_not_truncate_or_disable() {
+    // 0.004% must NOT round to 0 bp:
+    // - STOP_LOSS 0.004% must not exit at breakeven, must exit on a real loss.
+    let mut sl = trader(
+        "TRADE_IN ABC\nSTOP_LOSS 0.004%\nWHEN close > 1\nBUY 1\n",
+        1000.0,
+    );
+    let b = sl
+        .on_frame(&frame(1, &[("rule_1", true)], &[]), &candle(1, 100.0), Mode::Act)
+        .orders
+        .remove(0);
+    fill_buy(&mut sl, &b.client_order_id, 1, 100.0);
+    assert!(sl
+        .on_frame(&frame(2, &[("rule_1", false)], &[]), &candle(2, 100.0), Mode::Act)
+        .orders
+        .is_empty());
+    let sl_exit = sl.on_frame(
+        &frame(3, &[("rule_1", false)], &[]),
+        &candle(3, 99.99),
+        Mode::Act,
+    );
+    assert_eq!(sl_exit.orders.len(), 1);
+    assert_eq!(sl_exit.orders[0].reason, OrderReason::StopLoss);
+
+    // - TAKE_PROFIT 0.004% must not exit at breakeven, must exit on a real gain.
+    let mut tp = trader(
+        "TRADE_IN ABC\nTAKE_PROFIT 0.004%\nWHEN close > 1\nBUY 1\n",
+        1000.0,
+    );
+    let b = tp
+        .on_frame(&frame(1, &[("rule_1", true)], &[]), &candle(1, 100.0), Mode::Act)
+        .orders
+        .remove(0);
+    fill_buy(&mut tp, &b.client_order_id, 1, 100.0);
+    assert!(tp
+        .on_frame(&frame(2, &[("rule_1", false)], &[]), &candle(2, 100.0), Mode::Act)
+        .orders
+        .is_empty());
+    let tp_exit = tp.on_frame(
+        &frame(3, &[("rule_1", false)], &[]),
+        &candle(3, 100.01),
+        Mode::Act,
+    );
+    assert_eq!(tp_exit.orders.len(), 1);
+    assert_eq!(tp_exit.orders[0].reason, OrderReason::TakeProfit);
+
+    // - MAX_DAILY_LOSS 0.004% on 1000.0 cash = 0.04 rupees (4 paise) must not breach at 0 loss.
+    let mut dl = trader(
+        "TRADE_IN ABC\nRISK MAX_DAILY_LOSS 0.004%\nWHEN close > 1\nBUY 1\n",
+        1000.0,
+    );
+    let first = dl.on_frame(
+        &frame(1, &[("rule_1", true)], &[]),
+        &candle(1, 100.0),
+        Mode::Act,
+    );
+    assert_eq!(first.orders.len(), 1, "0.004% daily loss limit must not breach at zero loss");
+    dl.realized_loss_today_paise = 3;
+    assert!(!dl.daily_loss_breached());
+    dl.realized_loss_today_paise = 4;
+    assert!(dl.daily_loss_breached());
+
+    // >9 fractional digits must stay active for SL/TP, MAX_DAILY_LOSS, and resolve_size.
+    let mut hp = trader(
+        "TRADE_IN ABC\nSTOP_LOSS 10.1234567895%\nTAKE_PROFIT 10.1234567895%\nRISK MAX_DAILY_LOSS 5.1234567895%\nWHEN close > 1\nBUY 10.1234567895 WORTH\nWHEN close < 1\nSELL 50.1234567895%\n",
+        1000.0,
+    );
+    assert!(!hp.daily_loss_breached());
+    let b = hp
+        .on_frame(&frame(1, &[("rule_1", true)], &[("rule_2", false)]), &candle(1, 2.0), Mode::Act)
+        .orders
+        .remove(0);
+    assert_eq!(b.qty, 5); // floor(10.1234567895 / 2.0) = 5
+    fill_buy(&mut hp, &b.client_order_id, 5, 100.0);
+    assert_eq!(
+        hp.resolve_size(
+            &TradeAmount::BuyCapitalPercentage(
+                crate::source::NumericLiteral::parse("10.1234567895".into(), Default::default())
+                    .unwrap()
+            ),
+            10.0,
+            "ABC",
+        ),
+        Some(5) // 500.0 remaining cash * 10.1234567895% / 10.0 = 5.06 -> 5
+    );
+    assert_eq!(
+        hp.resolve_size(
+            &TradeAmount::SellPositionPercentage(
+                crate::source::NumericLiteral::parse("50.1234567895".into(), Default::default())
+                    .unwrap()
+            ),
+            10.0,
+            "ABC",
+        ),
+        Some(2) // floor(5 * 50.1234567895%) = 2
+    );
+    let sl_hp = hp.on_frame(
+        &frame(2, &[("rule_1", false)], &[("rule_2", false)]),
+        &candle(2, 89.0),
+        Mode::Act,
+    );
+    assert_eq!(sl_hp.orders.len(), 1);
+    assert_eq!(sl_hp.orders[0].reason, OrderReason::StopLoss);
+}
