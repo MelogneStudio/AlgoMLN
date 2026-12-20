@@ -1239,11 +1239,7 @@ fn eval_compiled(
         CompiledOp::Mod(a, b) => {
             let x = num_at(vals, a);
             let y = num_at(vals, b);
-            NodeVal::Num(if x.is_finite() && y.is_finite() && y != 0.0 {
-                clean(x - y * (x / y).floor())
-            } else {
-                f64::NAN
-            })
+            NodeVal::Num(mln_std::eval::floored_mod(x, y))
         }
         CompiledOp::Diff(x) => {
             let cur = num_at(vals, x);

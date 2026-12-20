@@ -161,17 +161,23 @@ pub fn op_clamp(x: &[f64], lo: &[f64], hi: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+/// Floored modulo matching Python/pandas (`x % y`) without overflowing `x / y`.
+#[inline]
+pub fn floored_mod(x: f64, y: f64) -> f64 {
+    if !x.is_finite() || !y.is_finite() || y == 0.0 {
+        return f64::NAN;
+    }
+    let mut r = x % y;
+    if r != 0.0 && (r < 0.0) != (y < 0.0) {
+        r += y;
+    }
+    clean(r)
+}
+
 pub fn op_mod(a: &[f64], b: &[f64]) -> Vec<f64> {
     a.iter()
         .zip(b.iter())
-        .map(|(&x, &y)| {
-            if x.is_finite() && y.is_finite() && y != 0.0 {
-                // Match Python/pandas floored modulo (`x % y`).
-                clean(x - y * (x / y).floor())
-            } else {
-                f64::NAN
-            }
-        })
+        .map(|(&x, &y)| floored_mod(x, y))
         .collect()
 }
 
@@ -997,5 +1003,14 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0], 10.0);
         assert_eq!(out[1], 17.5);
+    }
+
+    #[test]
+    fn op_mod_handles_extreme_ratios_without_overflow_nan() {
+        let out = op_mod(&[1e308, -1e308, -1.0, 1.0], &[1e-10, 1e-10, 3.0, -3.0]);
+        assert!(out[0].is_finite() && out[0] >= 0.0 && out[0] < 1e-10, "got {}", out[0]);
+        assert!(out[1].is_finite() && out[1] >= 0.0 && out[1] < 1e-10, "got {}", out[1]);
+        assert_eq!(out[2], 2.0);
+        assert_eq!(out[3], -2.0);
     }
 }
