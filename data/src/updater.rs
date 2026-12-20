@@ -25,6 +25,28 @@ pub(crate) fn instrument_interval(tf: Tf) -> &'static str {
     }
 }
 
+fn filter_completed_d1(bars: Vec<Bar>, now: i64) -> Vec<Bar> {
+    let current_local = DateTime::<Utc>::from_timestamp(now, 0)
+        .unwrap_or(DateTime::UNIX_EPOCH)
+        .with_timezone(&Kolkata);
+    bars.into_iter()
+        .filter(|b| {
+            let session_date = DateTime::<Utc>::from_timestamp(b.ts, 0)
+                .unwrap_or(DateTime::UNIX_EPOCH)
+                .with_timezone(&Kolkata)
+                .date_naive();
+            let ready_at = session_date
+                .and_hms_opt(16, 0, 0)
+                .unwrap()
+                .and_local_timezone(Kolkata)
+                .single()
+                .unwrap()
+                .timestamp();
+            now >= ready_at || session_date < current_local.date_naive()
+        })
+        .collect()
+}
+
 pub struct Updater {
     pub client: Box<dyn HistoryApi>,
     pub catalog: Catalog,
@@ -38,6 +60,64 @@ pub struct Updater {
 }
 
 impl Updater {
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_with_d1_fallback(
+        &mut self,
+        security_id: &str,
+        tf: Tf,
+        instrument: &str,
+        request_from: NaiveDate,
+        request_to: NaiveDate,
+        today: &str,
+        requests: &mut u64,
+        requests_out: &mut u64,
+    ) -> Result<Vec<Bar>, DataError> {
+        self.budget_guard(today)?;
+        let fetch = if tf == Tf::D1 {
+            self.client
+                .daily(security_id, instrument, request_from, request_to)
+        } else {
+            self.client.intraday(
+                security_id,
+                instrument,
+                instrument_interval(tf),
+                request_from,
+                request_to,
+            )
+        };
+        *requests += 1;
+        *requests_out += 1;
+        self.catalog.budget_add(today, 1)?;
+        match fetch {
+            Ok(rows) => Ok(rows),
+            Err(error)
+                if tf == Tf::D1
+                    && !matches!(
+                        error,
+                        DataError::Api(dhan_api::ApiError::DataUnavailable(_))
+                    )
+                    && (request_to - request_from).num_days() + 1 > 1825 =>
+            {
+                eprintln!("daily request failed for {request_from}..={request_to}; retrying in 5-year fallback chunks: {error}");
+                let mut rows = Vec::new();
+                for (fallback_from, fallback_to) in
+                    chunk_dates_limited(request_from, request_to, 1825)
+                {
+                    self.budget_guard(today)?;
+                    let part =
+                        self.client
+                            .daily(security_id, instrument, fallback_from, fallback_to);
+                    *requests += 1;
+                    *requests_out += 1;
+                    self.catalog.budget_add(today, 1)?;
+                    rows.extend(part?);
+                }
+                Ok(rows)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn budget_guard(&self, today: &str) -> Result<(), DataError> {
         let used = self.catalog.budget_used(today)?;
         if used >= self.budget_cap {
@@ -134,53 +214,16 @@ impl Updater {
                         request_from,
                         request_to
                     );
-                    let fetch = if tf == Tf::D1 {
-                        self.client
-                            .daily(security_id, instrument, request_from, request_to)
-                    } else {
-                        self.client.intraday(
-                            security_id,
-                            instrument,
-                            instrument_interval(tf),
-                            request_from,
-                            request_to,
-                        )
-                    };
-                    requests += 1;
-                    *requests_out += 1;
-                    self.catalog.budget_add(&today, 1)?;
-                    let candles = match fetch {
-                        Ok(rows) => rows,
-                        Err(error)
-                            if tf == Tf::D1
-                                && !matches!(
-                                    error,
-                                    DataError::Api(dhan_api::ApiError::DataUnavailable(_))
-                                )
-                                && (request_to - request_from).num_days() + 1 > 1825 =>
-                        {
-                            eprintln!("daily request failed for {request_from}..={request_to}; retrying in 5-year fallback chunks: {error}");
-                            let mut rows = Vec::new();
-                            for (fallback_from, fallback_to) in
-                                chunk_dates_limited(request_from, request_to, 1825)
-                            {
-                                self.budget_guard(&today)?;
-                                let part = self.client.daily(
-                                    security_id,
-                                    instrument,
-                                    fallback_from,
-                                    fallback_to,
-                                );
-                                requests += 1;
-                                *requests_out += 1;
-                                self.catalog.budget_add(&today, 1)?;
-                                rows.extend(part?);
-                            }
-                            rows
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    let bars: Vec<Bar> = candles;
+                    let bars: Vec<Bar> = self.fetch_with_d1_fallback(
+                        security_id,
+                        tf,
+                        instrument,
+                        request_from,
+                        request_to,
+                        &today,
+                        &mut requests,
+                        requests_out,
+                    )?;
                     if bars.is_empty() {
                         let from_ts = local_midnight(a);
                         let to_ts = local_midnight(b + chrono::Days::new(1)) - 1;
@@ -202,25 +245,7 @@ impl Updater {
                     }
                     let now = chrono::Utc::now().timestamp();
                     let saved: Vec<Bar> = if tf == Tf::D1 {
-                        let current_local = DateTime::<Utc>::from_timestamp(now, 0)
-                            .unwrap_or(DateTime::UNIX_EPOCH)
-                            .with_timezone(&Kolkata);
-                        bars.into_iter()
-                            .filter(|b| {
-                                let session_date = DateTime::<Utc>::from_timestamp(b.ts, 0)
-                                    .unwrap_or(DateTime::UNIX_EPOCH)
-                                    .with_timezone(&Kolkata)
-                                    .date_naive();
-                                let ready_at = session_date
-                                    .and_hms_opt(16, 0, 0)
-                                    .unwrap()
-                                    .and_local_timezone(Kolkata)
-                                    .single()
-                                    .unwrap()
-                                    .timestamp();
-                                now >= ready_at || session_date < current_local.date_naive()
-                            })
-                            .collect()
+                        filter_completed_d1(bars, now)
                     } else {
                         complete_intraday(bars, now, tf, &HashMap::new(), self.margin_seconds)
                     };
@@ -252,31 +277,47 @@ impl Updater {
                     let (kind, diffs) = check_overlap(&existing_all, &saved);
                     if kind == "corporate_action" {
                         let sid = self.catalog.series(security_id, tf)?;
+                        // Compute union of existing series range and requested range before purging.
+                        let (existing_first, existing_last): (Option<i64>, Option<i64>) =
+                            self.catalog.conn.query_row(
+                                "SELECT first_ts, last_ts FROM series WHERE id=?1",
+                                [sid],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )?;
+                        let mut rebuild_from = from;
+                        let mut rebuild_to = to;
+                        if let Some(ft) = existing_first {
+                            rebuild_from = rebuild_from.min(crate::session::ts_to_ist_date(ft));
+                        }
+                        if let Some(lt) = existing_last {
+                            rebuild_to = rebuild_to.max(crate::session::ts_to_ist_date(lt));
+                        }
+                        let rebuild_chunks = if tf == Tf::D1 {
+                            vec![(rebuild_from, rebuild_to)]
+                        } else {
+                            chunk_dates(rebuild_from, rebuild_to)
+                        };
+
                         // Stage all downloads into memory first to guarantee API success before deleting existing data
                         let mut staged = Vec::new();
-                        for (full_from, full_to) in chunks.clone() {
-                            self.budget_guard(&today)?;
-                            let full = if tf == Tf::D1 {
-                                self.client
-                                    .daily(security_id, instrument, full_from, full_to)?
-                            } else {
-                                self.client.intraday(
-                                    security_id,
-                                    instrument,
-                                    instrument_interval(tf),
-                                    full_from,
-                                    full_to,
-                                )?
-                            };
-                            requests += 1;
-                            *requests_out += 1;
-                            self.catalog.budget_add(&today, 1)?;
+                        let rebuild_now = chrono::Utc::now().timestamp();
+                        for (full_from, full_to) in rebuild_chunks {
+                            let full = self.fetch_with_d1_fallback(
+                                security_id,
+                                tf,
+                                instrument,
+                                full_from,
+                                full_to,
+                                &today,
+                                &mut requests,
+                                requests_out,
+                            )?;
                             let complete = if tf == Tf::D1 {
-                                full
+                                filter_completed_d1(full, rebuild_now)
                             } else {
                                 complete_intraday(
                                     full,
-                                    chrono::Utc::now().timestamp(),
+                                    rebuild_now,
                                     tf,
                                     &HashMap::new(),
                                     self.margin_seconds,
@@ -290,28 +331,59 @@ impl Updater {
                             .conn
                             .execute("UPDATE series SET needs_refresh=1 WHERE id=?1", [sid])?;
                         self.store.remove_series_files(security_id, tf)?;
-                        self.catalog
+                        let parts = if staged.is_empty() {
+                            Vec::new()
+                        } else {
+                            self.store.write_partitions(security_id, tf, &staged)?
+                        };
+                        let tx = self
+                            .catalog
                             .conn
-                            .execute("DELETE FROM partitions WHERE series_id=?1", [sid])?;
-                        self.catalog
-                            .conn
-                            .execute("DELETE FROM coverage WHERE series_id=?1", [sid])?;
-                        self.catalog
-                            .conn
-                            .execute("DELETE FROM sessions WHERE series_id=?1", [sid])?;
-                        self.catalog.conn.execute(
-                            "UPDATE series SET first_ts=NULL,last_ts=NULL,rows=0 WHERE id=?1",
-                            [sid],
-                        )?;
-                        if !staged.is_empty() {
-                            let parts = self.store.write_partitions(security_id, tf, &staged)?;
-                            for p in parts {
-                                self.catalog.record_partition(sid, &self.store, &p)?;
-                            }
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                        tx.execute("DELETE FROM partitions WHERE series_id=?1", [sid])?;
+                        tx.execute("DELETE FROM coverage WHERE series_id=?1", [sid])?;
+                        tx.execute("DELETE FROM sessions WHERE series_id=?1", [sid])?;
+                        for part in &parts {
+                            let rel = part
+                                .path
+                                .strip_prefix(&self.store.root)
+                                .unwrap_or(&part.path)
+                                .to_string_lossy()
+                                .to_string();
+                            tx.execute(
+                                "INSERT INTO partitions VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(series_id,path) DO UPDATE SET first_ts=excluded.first_ts,last_ts=excluded.last_ts,rows=excluded.rows,checksum=excluded.checksum",
+                                params![sid, rel, part.first_ts, part.last_ts, part.rows, part.checksum],
+                            )?;
                         }
-                        self.catalog
-                            .conn
-                            .execute("UPDATE series SET needs_refresh=0 WHERE id=?1", [sid])?;
+                        if staged.is_empty() {
+                            tx.execute(
+                                "UPDATE series SET first_ts=NULL,last_ts=NULL,rows=0,needs_refresh=0 WHERE id=?1",
+                                [sid],
+                            )?;
+                        } else {
+                            let first = staged.iter().map(|x| x.ts).min().unwrap();
+                            let last = staged.iter().map(|x| x.ts).max().unwrap();
+                            let shapes = session_shapes(&staged);
+                            for (d, (f, l, n)) in shapes {
+                                tx.execute(
+                                    "INSERT INTO coverage VALUES(?1,?2,?3,'data')",
+                                    params![
+                                        sid,
+                                        local_midnight(d),
+                                        local_midnight(d + chrono::Days::new(1)) - 1
+                                    ],
+                                )?;
+                                tx.execute(
+                                    "INSERT INTO sessions VALUES(?1,?2,?3,?4,?5) ON CONFLICT(series_id,date) DO UPDATE SET first_ts=excluded.first_ts,last_ts=excluded.last_ts,bars=excluded.bars",
+                                    params![sid, d.to_string(), f, l, n],
+                                )?;
+                            }
+                            tx.execute(
+                                "UPDATE series SET first_ts=?2,last_ts=?3,rows=(SELECT COALESCE(SUM(rows),0) FROM partitions WHERE series_id=?1),needs_refresh=0 WHERE id=?1",
+                                params![sid, first, last],
+                            )?;
+                        }
+                        tx.commit()?;
                         return Ok(());
                     }
                     if kind == "revised" && !diffs.is_empty() {
@@ -483,4 +555,131 @@ pub fn plan_requests(
         }
         _ => 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockCorpActionApi {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<(NaiveDate, NaiveDate)>>>,
+        all_dates: Vec<NaiveDate>,
+        scale: f64,
+    }
+
+    impl HistoryApi for MockCorpActionApi {
+        fn intraday(
+            &self,
+            _id: &str,
+            _instrument: &str,
+            _interval: &str,
+            from: NaiveDate,
+            to: NaiveDate,
+        ) -> Result<Vec<Bar>, DataError> {
+            self.calls.lock().unwrap().push((from, to));
+            Ok(self
+                .all_dates
+                .iter()
+                .filter(|d| **d >= from && **d <= to)
+                .map(|d| Bar {
+                    ts: d
+                        .and_hms_opt(9, 15, 0)
+                        .unwrap()
+                        .and_local_timezone(Kolkata)
+                        .single()
+                        .unwrap()
+                        .timestamp(),
+                    open: 100.0 * self.scale,
+                    high: 105.0 * self.scale,
+                    low: 95.0 * self.scale,
+                    close: 102.0 * self.scale,
+                    volume: 1000.0,
+                })
+                .collect())
+        }
+        fn daily(
+            &self,
+            id: &str,
+            instrument: &str,
+            from: NaiveDate,
+            to: NaiveDate,
+        ) -> Result<Vec<Bar>, DataError> {
+            self.intraday(id, instrument, "day", from, to)
+        }
+    }
+
+    #[test]
+    fn corporate_action_rebuild_refetches_full_history_and_records_sessions() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_corp_action_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("catalog.sqlite");
+        let d0 = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(); // Fri (outside incremental range)
+        let d1 = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(); // Mon
+        let d2 = NaiveDate::from_ymd_opt(2026, 1, 6).unwrap(); // Tue
+        let d3 = NaiveDate::from_ymd_opt(2026, 1, 7).unwrap(); // Wed
+        let d4 = NaiveDate::from_ymd_opt(2026, 1, 8).unwrap(); // Thu
+
+        // Initial load: d0, d2, d3 at scale 1.0 (d1 left missing so d1..=d4 overlaps d2..=d3).
+        {
+            let mut u = Updater {
+                client: Box::new(MockCorpActionApi {
+                    calls: Default::default(),
+                    all_dates: vec![d0, d2, d3],
+                    scale: 1.0,
+                }),
+                catalog: Catalog::open(&db).unwrap(),
+                store: Store::new(&dir),
+                max_retries: 0,
+                margin_seconds: 0,
+                reference_symbol_id: None,
+                budget_cap: DEFAULT_BUDGET_CAP,
+            };
+            u.update("1001", Tf::D1, "EQUITY", d0, d0).unwrap();
+            u.update("1001", Tf::D1, "EQUITY", d2, d3).unwrap();
+        }
+
+        // Incremental update over d1..=d4 with split (scale 0.5) overlapping d2..=d3; d0 is NOT in chunks.
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let mut u = Updater {
+                client: Box::new(MockCorpActionApi {
+                    calls: std::sync::Arc::clone(&calls),
+                    all_dates: vec![d0, d1, d2, d3, d4],
+                    scale: 0.5,
+                }),
+                catalog: Catalog::open(&db).unwrap(),
+                store: Store::new(&dir),
+                max_retries: 0,
+                margin_seconds: 0,
+                reference_symbol_id: None,
+                budget_cap: DEFAULT_BUDGET_CAP,
+            };
+            u.update("1001", Tf::D1, "EQUITY", d1, d4).unwrap();
+
+            // Must still cover d0..=d4 with split-adjusted prices AND have sessions recorded.
+            assert!(
+                u.catalog.missing_dates("1001", Tf::D1, d0, d4).unwrap().is_empty(),
+                "expected d0..=d4 covered after corporate action rebuild"
+            );
+            let sid = u.catalog.series("1001", Tf::D1).unwrap();
+            let path: String = u
+                .catalog
+                .conn
+                .query_row("SELECT path FROM partitions WHERE series_id=?1", [sid], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let bars = read_bars(&dir.join(path)).unwrap();
+            assert_eq!(bars.len(), 5, "d0 must not be deleted by corporate action rebuild");
+            assert!(bars.iter().all(|b| (b.close - 51.0).abs() < 1e-6));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
