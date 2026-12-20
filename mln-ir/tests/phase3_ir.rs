@@ -332,3 +332,119 @@ fn min_window_2_enforced_in_lowering() {
         "got {direct_err:?}"
     );
 }
+
+#[test]
+fn multi_output_bindings_are_lexically_scoped_and_preserve_pct_and_tf() {
+    use rust_decimal::Decimal;
+    let reg = tier1_registry();
+    let cfg = CheckConfig::default();
+
+    // 1. Captured input must not follow later reassignment of `x` (direct lower).
+    let src_reassign = "\
+x = close
+b = bollinger(x, 20)
+x = open
+entry = b.upper > 0
+exit = false
+";
+    let p = parse(src_reassign);
+    let c = mln_check::check(&p.program, &reg, &cfg);
+    let g = lower(&p.program, &c.program, &reg).expect("direct lower reassign");
+    let upper = &g.nodes[g.nodes[g.entry.0 as usize].inputs[0].0 as usize];
+    assert_eq!(upper.op, IrOp::Builtin("bollinger"));
+    let inp = &g.nodes[upper.inputs[0].0 as usize];
+    assert_eq!(inp.op, IrOp::Series(mln_ir::SeriesField::Close));
+
+    // 2. Overwriting `b` clears its multi-output status (direct lower).
+    let src_overwrite = "\
+b = bollinger(close, 20)
+b = close
+entry = b.upper > 0
+exit = false
+";
+    let p = parse(src_overwrite);
+    let c = mln_check::check(&p.program, &reg, &cfg);
+    assert!(
+        lower(&p.program, &c.program, &reg).is_err(),
+        "overwritten multi-output binding must not expose .upper"
+    );
+
+    // 3. `def` parameter shadows outer multi-output binding (direct lower).
+    let src_shadow = "\
+b = bollinger(close, 20)
+def f(b) = b.upper
+entry = f(close) > 0
+exit = false
+";
+    let p = parse(src_shadow);
+    let c = mln_check::check(&p.program, &reg, &cfg);
+    assert!(
+        lower(&p.program, &c.program, &reg).is_err(),
+        "def param shadowing b must not resolve outer bollinger"
+    );
+
+    // 4. `def` parameter named `x` must not be captured by outer `b`.
+    let src_dyn_capture = "\
+x = close
+b = bollinger(x, 20)
+def f(x) = b.upper
+entry = f(open) > 0
+exit = false
+";
+    let p = parse(src_dyn_capture);
+    let c = mln_check::check(&p.program, &reg, &cfg);
+    let g = lower(&p.program, &c.program, &reg).expect("lower dyn capture");
+    let upper = &g.nodes[g.nodes[g.entry.0 as usize].inputs[0].0 as usize];
+    let inp = &g.nodes[upper.inputs[0].0 as usize];
+    assert_eq!(
+        inp.op,
+        IrOp::Series(mln_ir::SeriesField::Close),
+        "b.upper must capture outer close, not f's parameter open"
+    );
+
+    // 5. Percent multiplier on bollinger must be scaled by 1/100 (200% -> 2).
+    let src_pct = "\
+b = bollinger(close, 20, 200%)
+entry = b.upper > 0
+exit = b.lower > 0
+";
+    let g = lower_default(&parse(src_pct).program).expect("lower pct");
+    let upper = &g.nodes[g.nodes[g.entry.0 as usize].inputs[0].0 as usize];
+    let lower_n = &g.nodes[g.nodes[g.exit.0 as usize].inputs[0].0 as usize];
+    assert_eq!(
+        upper.const_args[1],
+        IrConst::Dec {
+            value: Decimal::from(2),
+            pct: false
+        }
+    );
+    assert_eq!(
+        lower_n.const_args[1],
+        IrConst::Dec {
+            value: Decimal::from(-2),
+            pct: false
+        }
+    );
+
+    // 6. `@tf` clock validation on multi-output calls (direct lower & checked).
+    let src_bad_tf = "\
+b = bollinger(close @ 15m, 20) @ 1h
+entry = b.upper > 0
+exit = false
+";
+    let p = parse(src_bad_tf);
+    let c = mln_check::check(&p.program, &reg, &cfg);
+    assert!(
+        lower(&p.program, &c.program, &reg).is_err(),
+        "bollinger(close @ 15m, 20) @ 1h must fail finer-in-coarser clock check"
+    );
+
+    let src_ok_tf = "\
+b = bollinger(close, 20) @ 1h
+entry = b.upper > 0
+exit = false
+";
+    let g = lower_default(&parse(src_ok_tf).program).expect("lower ok tf");
+    let upper = &g.nodes[g.nodes[g.entry.0 as usize].inputs[0].0 as usize];
+    assert_eq!(upper.clock, IrClock::Tf(Tf::new(1, TfUnit::Hour)));
+}

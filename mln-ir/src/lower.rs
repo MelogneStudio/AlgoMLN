@@ -93,11 +93,62 @@ pub fn lower(
 const MAX_CALL_DEPTH: usize = 64;
 
 #[derive(Debug, Clone)]
+enum MultiTarget {
+    Bollinger {
+        x: NodeId,
+        n: i64,
+        mult: rust_decimal::Decimal,
+        clock: IrClock,
+    },
+    Macd {
+        x: NodeId,
+        fast: i64,
+        slow: i64,
+        signal: i64,
+        clock: IrClock,
+    },
+}
+
+impl MultiTarget {
+    fn with_clock(self, clock: IrClock) -> Self {
+        match self {
+            MultiTarget::Bollinger { x, n, mult, .. } => MultiTarget::Bollinger { x, n, mult, clock },
+            MultiTarget::Macd {
+                x,
+                fast,
+                slow,
+                signal,
+                ..
+            } => MultiTarget::Macd {
+                x,
+                fast,
+                slow,
+                signal,
+                clock,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct IrValue {
     node: NodeId,
     ty: IrTy,
     clock: IrClock,
     const_val: Option<IrConst>,
+    multi: Option<MultiTarget>,
+}
+
+impl IrValue {
+    fn plain(node: NodeId, ty: IrTy, clock: IrClock, const_val: Option<IrConst>) -> Self {
+        Self {
+            node,
+            ty,
+            clock,
+            const_val,
+            multi: None,
+        }
+    }
 }
 
 struct Lowerer<'a> {
@@ -106,7 +157,6 @@ struct Lowerer<'a> {
     graph: IrGraph,
     defs: HashMap<String, &'a Def>,
     globals: HashMap<String, IrValue>,
-    multi_calls: HashMap<String, &'a Expr>,
     state_vars: HashMap<String, (StateId, IrTy, IrClock)>,
     state_epoch: u32,
     active_block: Option<usize>,
@@ -126,7 +176,6 @@ impl<'a> Lowerer<'a> {
             graph: IrGraph::new(base_clock),
             defs: HashMap::new(),
             globals: HashMap::new(),
-            multi_calls: HashMap::new(),
             state_vars: HashMap::new(),
             state_epoch: 0,
             active_block: None,
@@ -184,9 +233,6 @@ impl<'a> Lowerer<'a> {
                 }
                 Stmt::Assign { name, value, .. } => {
                     let val = self.lower_expr(value, self.base_clock)?;
-                    if is_multi_output_expr(value) {
-                        self.multi_calls.insert(name.name.clone(), value);
-                    }
                     self.graph.bindings.push((name.name.clone(), val.node));
                     self.globals.insert(name.name.clone(), val);
                 }
@@ -421,12 +467,7 @@ impl<'a> Lowerer<'a> {
             IrClock::Constant,
             ty,
         );
-        IrValue {
-            node,
-            ty,
-            clock: IrClock::Constant,
-            const_val: Some(c),
-        }
+        IrValue::plain(node, ty, IrClock::Constant, Some(c))
     }
 
     fn lower_expr(&mut self, expr: &'a Expr, ambient: Tf) -> Result<IrValue, IrError> {
@@ -458,12 +499,7 @@ impl<'a> Lowerer<'a> {
                         eff_clock,
                         ty,
                     );
-                    return Ok(IrValue {
-                        node,
-                        ty,
-                        clock: eff_clock,
-                        const_val: None,
-                    });
+                    return Ok(IrValue::plain(node, ty, eff_clock, None));
                 }
                 if let Some(field) = SeriesField::from_name(&id.name) {
                     let clock = self.clock_from_tf(ambient);
@@ -474,12 +510,7 @@ impl<'a> Lowerer<'a> {
                         clock,
                         IrTy::Num,
                     );
-                    return Ok(IrValue {
-                        node,
-                        ty: IrTy::Num,
-                        clock,
-                        const_val: None,
-                    });
+                    return Ok(IrValue::plain(node, IrTy::Num, clock, None));
                 }
                 Err(IrError::Unsupported("unknown identifier"))
             }
@@ -495,12 +526,7 @@ impl<'a> Lowerer<'a> {
                     inner.clock,
                     inner.ty,
                 );
-                Ok(IrValue {
-                    node,
-                    ty: inner.ty,
-                    clock: inner.clock,
-                    const_val: None,
-                })
+                Ok(IrValue::plain(node, inner.ty, inner.clock, None))
             }
             Expr::Binary { op, l, r, .. } => {
                 let vl = self.lower_expr(l, ambient)?;
@@ -523,12 +549,7 @@ impl<'a> Lowerer<'a> {
                     clock,
                     ty,
                 );
-                Ok(IrValue {
-                    node,
-                    ty,
-                    clock,
-                    const_val: None,
-                })
+                Ok(IrValue::plain(node, ty, clock, None))
             }
             Expr::Compare { first, rest, .. } => {
                 if rest.is_empty() {
@@ -587,12 +608,7 @@ impl<'a> Lowerer<'a> {
                         IrTy::Bool,
                     );
                 }
-                Ok(IrValue {
-                    node: acc_id,
-                    ty: IrTy::Bool,
-                    clock: acc_clock,
-                    const_val: None,
-                })
+                Ok(IrValue::plain(acc_id, IrTy::Bool, acc_clock, None))
             }
             Expr::Not(inner, _) => {
                 let v = self.lower_expr(inner, ambient)?;
@@ -601,12 +617,7 @@ impl<'a> Lowerer<'a> {
                 }
                 let node =
                     self.intern_node(IrOp::Not, vec![v.node], Vec::new(), v.clock, IrTy::Bool);
-                Ok(IrValue {
-                    node,
-                    ty: IrTy::Bool,
-                    clock: v.clock,
-                    const_val: None,
-                })
+                Ok(IrValue::plain(node, IrTy::Bool, v.clock, None))
             }
             Expr::And(l, r, _) | Expr::Or(l, r, _) => {
                 let is_and = matches!(expr, Expr::And(_, _, _));
@@ -626,12 +637,7 @@ impl<'a> Lowerer<'a> {
                 let op = if is_and { IrOp::And } else { IrOp::Or };
                 let node =
                     self.intern_node(op, vec![vl.node, vr.node], Vec::new(), clock, IrTy::Bool);
-                Ok(IrValue {
-                    node,
-                    ty: IrTy::Bool,
-                    clock,
-                    const_val: None,
-                })
+                Ok(IrValue::plain(node, IrTy::Bool, clock, None))
             }
             Expr::IfElse {
                 cond,
@@ -665,12 +671,7 @@ impl<'a> Lowerer<'a> {
                     clock,
                     ty,
                 );
-                Ok(IrValue {
-                    node,
-                    ty,
-                    clock,
-                    const_val: None,
-                })
+                Ok(IrValue::plain(node, ty, clock, None))
             }
             Expr::Index { base, index, .. } => {
                 let vb = self.lower_expr(base, ambient)?;
@@ -685,12 +686,7 @@ impl<'a> Lowerer<'a> {
                 }
                 let node =
                     self.intern_node(IrOp::Lag(k), vec![vb.node], Vec::new(), vb.clock, vb.ty);
-                Ok(IrValue {
-                    node,
-                    ty: vb.ty,
-                    clock: vb.clock,
-                    const_val: None,
-                })
+                Ok(IrValue::plain(node, vb.ty, vb.clock, None))
             }
             Expr::At { base, tf, .. } => {
                 let target_tf = Tf::from(*tf);
@@ -709,11 +705,13 @@ impl<'a> Lowerer<'a> {
                     }
                     Some(_) => {}
                 }
+                let out_clock = self.clock_from_tf(target_tf);
                 Ok(IrValue {
                     node: vb.node,
                     ty: vb.ty,
-                    clock: self.clock_from_tf(target_tf),
+                    clock: out_clock,
                     const_val: None,
+                    multi: vb.multi.map(|m| m.with_clock(out_clock)),
                 })
             }
             Expr::Call { callee, args, .. } => self.lower_call(callee, args, ambient),
@@ -872,12 +870,56 @@ impl<'a> Lowerer<'a> {
             mln_std::ReturnTy::Num => IrTy::Num,
             mln_std::ReturnTy::Bool => IrTy::Bool,
         };
+        let multi = match op.name {
+            "bollinger" => {
+                let IrConst::Int(n) = const_args[0] else {
+                    return Err(IrError::Unsupported("non-int bollinger n"));
+                };
+                let mult = match const_args[1] {
+                    IrConst::Dec { value, pct } => {
+                        if pct {
+                            value
+                                .checked_div(rust_decimal::Decimal::from(100))
+                                .ok_or(IrError::Unsupported("bollinger mult overflow"))?
+                                .normalize()
+                        } else {
+                            value.normalize()
+                        }
+                    }
+                    _ => return Err(IrError::Unsupported("non-const bollinger mult")),
+                };
+                Some(MultiTarget::Bollinger {
+                    x: inputs[0],
+                    n,
+                    mult,
+                    clock,
+                })
+            }
+            "macd" => {
+                let (IrConst::Int(fast), IrConst::Int(slow), IrConst::Int(signal)) = (
+                    const_args[0].clone(),
+                    const_args[1].clone(),
+                    const_args[2].clone(),
+                ) else {
+                    return Err(IrError::Unsupported("non-int macd period"));
+                };
+                Some(MultiTarget::Macd {
+                    x: inputs[0],
+                    fast,
+                    slow,
+                    signal,
+                    clock,
+                })
+            }
+            _ => None,
+        };
         let node = self.intern_node(IrOp::Builtin(op.name), inputs, const_args, clock, ty);
         Ok(IrValue {
             node,
             ty,
             clock,
             const_val: None,
+            multi,
         })
     }
 
@@ -929,61 +971,20 @@ impl<'a> Lowerer<'a> {
                 )
             }
         };
-        IrValue {
-            node,
-            ty: IrTy::Num,
-            clock,
-            const_val: None,
-        }
+        IrValue::plain(node, IrTy::Num, clock, None)
     }
 
-    fn lower_multi_attr(
-        &mut self,
-        expr: &'a Expr,
-        attr: &str,
-        ambient: Tf,
-    ) -> Result<IrValue, IrError> {
-        let (call_expr, target_tf) = match expr {
-            Expr::At { base, tf, .. } => (base.as_ref(), Tf::from(*tf)),
-            other => (other, ambient),
-        };
-        let Expr::Call { callee, args, .. } = call_expr else {
-            return Err(IrError::Unsupported("invalid multi-output target"));
-        };
-        let Expr::Name(c) = callee.as_ref() else {
-            return Err(IrError::Unsupported("invalid multi-output target"));
-        };
-        match c.name.as_str() {
-            "bollinger" => {
-                let bound = bind_call_args(&["x", "n", "mult"], args)?;
-                let x = self.lower_expr(
-                    bound[0].ok_or(IrError::Unsupported("missing bollinger x"))?,
-                    target_tf,
-                )?;
-                let n_const = self
-                    .eval_const_only(
-                        bound[1].ok_or(IrError::Unsupported("missing bollinger n"))?,
-                    )?
-                    .ok_or(IrError::Unsupported("non-const bollinger n"))?;
-                let n_int = const_exact_int(&n_const)
-                    .ok_or(IrError::Unsupported("non-int bollinger n"))?;
-                let mult_dec = if let Some(m) = bound[2] {
-                    match self.eval_const_only(m)? {
-                        Some(IrConst::Dec { value, .. }) => value.normalize(),
-                        _ => return Err(IrError::Unsupported("non-const bollinger mult")),
-                    }
-                } else {
-                    rust_decimal::Decimal::from(2)
-                };
-                let clock = x.clock;
+    fn lower_multi_attr(&mut self, target: &MultiTarget, attr: &str) -> Result<IrValue, IrError> {
+        match *target {
+            MultiTarget::Bollinger { x, n, mult, clock } => {
                 let node = match attr {
                     "upper" => self.intern_node(
                         IrOp::Builtin("bollinger"),
-                        vec![x.node],
+                        vec![x],
                         vec![
-                            IrConst::Int(n_int),
+                            IrConst::Int(n),
                             IrConst::Dec {
-                                value: mult_dec,
+                                value: mult,
                                 pct: false,
                             },
                         ],
@@ -992,18 +993,18 @@ impl<'a> Lowerer<'a> {
                     ),
                     "mid" => self.intern_node(
                         IrOp::Builtin("sma"),
-                        vec![x.node],
-                        vec![IrConst::Int(n_int)],
+                        vec![x],
+                        vec![IrConst::Int(n)],
                         clock,
                         IrTy::Num,
                     ),
                     "lower" => self.intern_node(
                         IrOp::Builtin("bollinger"),
-                        vec![x.node],
+                        vec![x],
                         vec![
-                            IrConst::Int(n_int),
+                            IrConst::Int(n),
                             IrConst::Dec {
-                                value: -mult_dec,
+                                value: -mult,
                                 pct: false,
                             },
                         ],
@@ -1012,45 +1013,27 @@ impl<'a> Lowerer<'a> {
                     ),
                     _ => return Err(IrError::Unsupported("unknown bollinger attribute")),
                 };
-                Ok(IrValue {
-                    node,
-                    ty: IrTy::Num,
-                    clock,
-                    const_val: None,
-                })
+                Ok(IrValue::plain(node, IrTy::Num, clock, None))
             }
-            "macd" => {
-                let bound = bind_call_args(&["x", "fast", "slow", "signal"], args)?;
-                let x = self.lower_expr(
-                    bound[0].ok_or(IrError::Unsupported("missing macd x"))?,
-                    target_tf,
-                )?;
-                let get_int = |idx: usize, def: i64| -> Result<i64, IrError> {
-                    if let Some(e) = bound[idx] {
-                        let c = self
-                            .eval_const_only(e)?
-                            .ok_or(IrError::Unsupported("non-const macd period"))?;
-                        const_exact_int(&c).ok_or(IrError::Unsupported("non-int macd period"))
-                    } else {
-                        Ok(def)
-                    }
-                };
-                let fast = get_int(1, 12)?;
-                let slow = get_int(2, 26)?;
-                let signal = get_int(3, 9)?;
-                let clock = x.clock;
+            MultiTarget::Macd {
+                x,
+                fast,
+                slow,
+                signal,
+                clock,
+            } => {
                 let node = match attr {
                     "line" => {
                         let ef = self.intern_node(
                             IrOp::Builtin("ema"),
-                            vec![x.node],
+                            vec![x],
                             vec![IrConst::Int(fast)],
                             clock,
                             IrTy::Num,
                         );
                         let es = self.intern_node(
                             IrOp::Builtin("ema"),
-                            vec![x.node],
+                            vec![x],
                             vec![IrConst::Int(slow)],
                             clock,
                             IrTy::Num,
@@ -1066,14 +1049,14 @@ impl<'a> Lowerer<'a> {
                     "signal" => {
                         let ef = self.intern_node(
                             IrOp::Builtin("ema"),
-                            vec![x.node],
+                            vec![x],
                             vec![IrConst::Int(fast)],
                             clock,
                             IrTy::Num,
                         );
                         let es = self.intern_node(
                             IrOp::Builtin("ema"),
-                            vec![x.node],
+                            vec![x],
                             vec![IrConst::Int(slow)],
                             clock,
                             IrTy::Num,
@@ -1095,7 +1078,7 @@ impl<'a> Lowerer<'a> {
                     }
                     "hist" => self.intern_node(
                         IrOp::Builtin("macd"),
-                        vec![x.node],
+                        vec![x],
                         vec![
                             IrConst::Int(fast),
                             IrConst::Int(slow),
@@ -1106,24 +1089,21 @@ impl<'a> Lowerer<'a> {
                     ),
                     _ => return Err(IrError::Unsupported("unknown macd attribute")),
                 };
-                Ok(IrValue {
-                    node,
-                    ty: IrTy::Num,
-                    clock,
-                    const_val: None,
-                })
+                Ok(IrValue::plain(node, IrTy::Num, clock, None))
             }
-            _ => Err(IrError::Unsupported("unknown multi-output indicator")),
         }
     }
 
     fn lower_attr(&mut self, base: &'a Expr, attr: &str, ambient: Tf) -> Result<IrValue, IrError> {
-        if let Some(call_expr) = match base {
-            Expr::Name(id) => self.multi_calls.get(&id.name).copied(),
-            e if is_multi_output_expr(e) => Some(e),
-            _ => None,
-        } {
-            return self.lower_multi_attr(call_expr, attr, ambient);
+        if let Expr::Name(id) = base {
+            if let Some(target) = self.lookup(&id.name).and_then(|v| v.multi.clone()) {
+                return self.lower_multi_attr(&target, attr);
+            }
+        } else if is_multi_output_expr(base) {
+            let val = self.lower_expr(base, ambient)?;
+            if let Some(target) = val.multi {
+                return self.lower_multi_attr(&target, attr);
+            }
         }
         match base {
             Expr::Name(id) if id.name == "position" => {
@@ -1138,12 +1118,7 @@ impl<'a> Lowerer<'a> {
                 let clock = self.clock_from_tf(ambient);
                 let node =
                     self.intern_node(IrOp::Position(field), Vec::new(), Vec::new(), clock, ty);
-                Ok(IrValue {
-                    node,
-                    ty,
-                    clock,
-                    const_val: None,
-                })
+                Ok(IrValue::plain(node, ty, clock, None))
             }
             Expr::Call { callee, args, .. } => {
                 let Expr::Name(c) = callee.as_ref() else {
@@ -1175,12 +1150,7 @@ impl<'a> Lowerer<'a> {
                     clock,
                     ty,
                 );
-                Ok(IrValue {
-                    node,
-                    ty,
-                    clock,
-                    const_val: None,
-                })
+                Ok(IrValue::plain(node, ty, clock, None))
             }
             _ => Err(IrError::Unsupported("invalid attribute target")),
         }
