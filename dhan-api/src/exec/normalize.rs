@@ -50,30 +50,45 @@ pub fn rupees_to_paise_half_up(val: f64) -> i64 {
 pub fn parse_rupees_to_paise(val: &serde_json::Value) -> Option<i64> {
     if let Some(s) = val.as_str() {
         let s = s.trim();
-        if let Some((int_part, frac_part)) = s.split_once('.') {
-            let whole: i64 = int_part.parse().ok()?;
-            let mut frac_str = frac_part.to_string();
-            if frac_str.len() == 1 {
-                frac_str.push('0');
-            } else if frac_str.len() > 2 {
-                let round_up = frac_str.as_bytes()[2] >= b'5';
-                frac_str.truncate(2);
-                let mut paise: i64 = frac_str.parse().ok()?;
-                if round_up {
-                    paise += 1;
-                }
-                return Some(whole * 100 + paise);
+        let (neg, unsigned) = if let Some(rest) = s.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = s.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (false, s)
+        };
+        let mag_paise: i128 = if let Some((int_part, frac_part)) = unsigned.split_once('.') {
+            if int_part.is_empty()
+                || frac_part.is_empty()
+                || !int_part.bytes().all(|b| b.is_ascii_digit())
+                || !frac_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
             }
-            let paise: i64 = frac_str.parse().ok()?;
-            return Some(whole * 100 + paise);
-        } else if let Ok(whole) = s.parse::<i64>() {
-            return Some(whole * 100);
-        }
+            let whole: i128 = int_part.parse().ok()?;
+            let fb = frac_part.as_bytes();
+            let mut paise: i128 = match fb.len() {
+                1 => (fb[0] - b'0') as i128 * 10,
+                _ => (fb[0] - b'0') as i128 * 10 + (fb[1] - b'0') as i128,
+            };
+            if fb.len() > 2 && fb[2] >= b'5' {
+                paise += 1;
+            }
+            whole.checked_mul(100)?.checked_add(paise)?
+        } else {
+            if unsigned.is_empty() || !unsigned.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let whole: i128 = unsigned.parse().ok()?;
+            whole.checked_mul(100)?
+        };
+        let signed = if neg { mag_paise.checked_neg()? } else { mag_paise };
+        return i64::try_from(signed).ok();
     }
-    if let Some(f) = val.as_f64() {
+    if let Some(i) = val.as_i64() {
+        i.checked_mul(100)
+    } else if let Some(f) = val.as_f64() {
         Some(rupees_to_paise_half_up(f))
-    } else if let Some(i) = val.as_i64() {
-        Some(i * 100)
     } else {
         None
     }
@@ -313,4 +328,34 @@ pub fn parse_ws_order(val: &serde_json::Value) -> Result<NormalizedOrderUpdate, 
         reject_reason,
         update_time,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_rupees_to_paise_negatives_utf8_and_overflow() {
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!("-10.50")), Some(-1050));
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!("-0.50")), Some(-50));
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!("-10.556")), Some(-1056));
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!("-0.999")), Some(-100));
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!("+10.50")), Some(1050));
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!("10.5")), Some(1050));
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!("10.999")), Some(1100));
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!("10.")), None);
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!("1.éé")), None);
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!("1.2a")), None);
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!(i64::MAX)), None);
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!(i64::MIN)), None);
+        assert_eq!(
+            parse_rupees_to_paise(&serde_json::json!("92233720368547758.07")),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            parse_rupees_to_paise(&serde_json::json!("92233720368547759.00")),
+            None
+        );
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!(250.75)), Some(25075));
+    }
 }
