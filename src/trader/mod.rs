@@ -406,7 +406,8 @@ impl Trader {
                 f.candle_ts,
             )
         }
-        if !full_exit && !self.has_pending_exit(&f.symbol) {
+        let unreserved = self.net_position(&f.symbol);
+        if !full_exit && unreserved > 0 {
             if let Some(pos) = self.positions.get(&f.symbol).filter(|p| p.filled_qty > 0) {
                 let close_paise = rupees_to_paise(c.close);
                 let stop = self.program.stop_loss().is_some_and(|v| {
@@ -432,7 +433,7 @@ impl Trader {
                         &mut out,
                         &f.symbol,
                         Side::Sell,
-                        pos.filled_qty as u64,
+                        unreserved as u64,
                         if stop {
                             OrderReason::StopLoss
                         } else {
@@ -479,12 +480,6 @@ impl Trader {
         );
         out.events.push(TraderEvent::OrderEmitted(req.clone()));
         out.orders.push(req)
-    }
-
-    fn has_pending_exit(&self, s: &str) -> bool {
-        self.orders
-            .values()
-            .any(|o| o.live() && o.req.symbol == s && o.req.side == Side::Sell)
     }
 
     pub fn net_position(&self, s: &str) -> i64 {

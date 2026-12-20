@@ -893,3 +893,42 @@ fn sub_basis_point_and_high_precision_decimals_do_not_truncate_or_disable() {
     assert_eq!(sl_hp.orders.len(), 1);
     assert_eq!(sl_hp.orders[0].reason, OrderReason::StopLoss);
 }
+
+#[test]
+fn partial_pending_exit_does_not_suppress_stop_loss_on_remaining_shares() {
+    let mut t = trader(
+        "TRADE_IN ABC\nSTOP_LOSS 10%\nWHEN close > 1\nBUY 10\nWHEN close < 10\nSELL 3\n",
+        1000.0,
+    );
+    let buy = t
+        .on_frame(
+            &frame(1, &[("rule_1", true)], &[("rule_2", false)]),
+            &candle(1, 10.0),
+            Mode::Act,
+        )
+        .orders
+        .remove(0);
+    fill_buy(&mut t, &buy.client_order_id, 10, 10.0);
+
+    // Partial sell of 3 shares and stop-loss breach on the same bar:
+    // remaining 7 unreserved shares must receive a StopLoss exit order.
+    let out = t.on_frame(
+        &frame(2, &[("rule_1", false)], &[("rule_2", true)]),
+        &candle(2, 8.0),
+        Mode::Act,
+    );
+    assert_eq!(out.orders.len(), 2);
+    assert_eq!(out.orders[0].qty, 3);
+    assert_eq!(out.orders[0].reason, OrderReason::Rule("rule_2".into()));
+    assert_eq!(out.orders[1].qty, 7);
+    assert_eq!(out.orders[1].reason, OrderReason::StopLoss);
+    assert_eq!(t.net_position("ABC"), 0);
+
+    // No duplicate SL once all 10 shares are reserved.
+    let next = t.on_frame(
+        &frame(3, &[("rule_1", false)], &[("rule_2", false)]),
+        &candle(3, 7.0),
+        Mode::Act,
+    );
+    assert!(next.orders.is_empty());
+}
