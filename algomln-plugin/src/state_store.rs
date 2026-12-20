@@ -66,14 +66,51 @@ impl StateStore {
         if let Some(ref p) = dir {
             let _ = fs::create_dir_all(p);
         }
+        let quota_bytes = (quota_kb as usize).saturating_mul(1024);
+        let max_keys_usize = max_keys as usize;
+        let mut entries = BTreeMap::new();
+        let mut total_bytes = 0usize;
+        if let Some(ref p) = dir {
+            if let Ok(read_dir) = fs::read_dir(p) {
+                let mut paths: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
+                paths.sort();
+                for path in paths {
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let Some(key) = fname.strip_suffix(".bin") else {
+                        continue;
+                    };
+                    if !is_valid_state_key(key) {
+                        continue;
+                    }
+                    if entries.len() >= max_keys_usize {
+                        break;
+                    }
+                    let Ok(bytes) = fs::read(&path) else {
+                        continue;
+                    };
+                    if bytes.len() > MAX_STATE_VALUE_BYTES
+                        || total_bytes.saturating_add(bytes.len()) > quota_bytes
+                    {
+                        continue;
+                    }
+                    total_bytes += bytes.len();
+                    entries.insert(key.to_string(), bytes);
+                }
+            }
+        }
         Self {
             inner: Arc::new(Mutex::new(StateInner {
                 mode,
                 dir,
-                quota_bytes: (quota_kb as usize).saturating_mul(1024),
-                max_keys: max_keys as usize,
-                total_bytes: 0,
-                entries: BTreeMap::new(),
+                quota_bytes,
+                max_keys: max_keys_usize,
+                total_bytes,
+                entries,
                 write_seq: 0,
             })),
         }
@@ -336,4 +373,29 @@ pub fn write_sized_output(mem: &mut [u8], out_ptr: i32, out_max: i32, data: &[u8
     }
     mem[start..start + data.len()].copy_from_slice(data);
     req_len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_store_reloads_persisted_entries_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = StateStore::new("p1", RunMode::Live, Some(dir.path()), 16, 4);
+            assert_eq!(store.set("alpha", b"hello"), ABI_OK);
+            assert_eq!(store.set("beta", b"world"), ABI_OK);
+        }
+        // Leave a stray temp file that must be ignored on reload.
+        fs::write(dir.path().join("p1").join(".tmp-gamma-1"), b"partial").unwrap();
+
+        let reloaded = StateStore::new("p1", RunMode::Live, Some(dir.path()), 16, 4);
+        assert_eq!(reloaded.get("alpha"), Ok(b"hello".to_vec()));
+        assert_eq!(reloaded.get("beta"), Ok(b"world".to_vec()));
+        assert_eq!(reloaded.get("gamma"), Err(ABI_ERR_NOT_FOUND));
+        let page = reloaded.list(None, 10).unwrap();
+        assert_eq!(page.keys, vec!["alpha".to_string(), "beta".to_string()]);
+        assert_eq!(reloaded.inner.lock().unwrap().total_bytes, 10);
+    }
 }

@@ -427,11 +427,13 @@ impl KeyStoreService {
     }
 
     /// Removes all keychain entries belonging to `plugin_id` on confirmed uninstall (K10).
+    /// Entries are removed from the index only after the backend confirms deletion so
+    /// transient backend failures do not orphan secrets.
     pub fn uninstall_cleanup(&self, plugin_id: &str) -> Result<(), KeyStoreError> {
         let names: Vec<String> = {
-            let mut idx = self.index.lock().unwrap();
-            idx.remove(plugin_id)
-                .map(|s| s.into_iter().collect())
+            let idx = self.index.lock().unwrap();
+            idx.get(plugin_id)
+                .map(|s| s.iter().cloned().collect())
                 .unwrap_or_default()
         };
         let service = Self::service_name(plugin_id);
@@ -441,6 +443,13 @@ impl KeyStoreService {
                     KeyStoreError::new("PL0805", crate::abi::ABI_ERR_INTERNAL, m)
                 }
             })?;
+            let mut idx = self.index.lock().unwrap();
+            if let Some(set) = idx.get_mut(plugin_id) {
+                set.remove(&name);
+                if set.is_empty() {
+                    idx.remove(plugin_id);
+                }
+            }
         }
         Ok(())
     }
@@ -496,4 +505,55 @@ fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
         out.push(u8::from_str_radix(s, 16).ok()?);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FlakyDeleteBackend {
+        inner: MemoryKeyBackend,
+        fail_delete: AtomicBool,
+    }
+
+    impl KeyBackend for FlakyDeleteBackend {
+        fn put(&self, service: &str, name: &str, secret: &[u8]) -> Result<(), KeyBackendError> {
+            self.inner.put(service, name, secret)
+        }
+        fn get(
+            &self,
+            service: &str,
+            name: &str,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyBackendError> {
+            self.inner.get(service, name)
+        }
+        fn delete(&self, service: &str, name: &str) -> Result<(), KeyBackendError> {
+            if self.fail_delete.load(Ordering::SeqCst) {
+                Err(KeyBackendError::Unavailable("transient error".into()))
+            } else {
+                self.inner.delete(service, name)
+            }
+        }
+    }
+
+    #[test]
+    fn uninstall_cleanup_retains_index_entries_on_backend_delete_error() {
+        let backend = Arc::new(FlakyDeleteBackend {
+            inner: MemoryKeyBackend::new(),
+            fail_delete: AtomicBool::new(false),
+        });
+        let ks = KeyStoreService::new(backend.clone());
+        ks.key_put("p1", 4, "k1", b"s1", RunMode::Live).unwrap();
+        ks.key_put("p1", 4, "k2", b"s2", RunMode::Live).unwrap();
+
+        backend.fail_delete.store(true, Ordering::SeqCst);
+        assert!(ks.uninstall_cleanup("p1").is_err());
+        // Keys must stay indexed so a retry can still delete them.
+        assert_eq!(ks.key_list("p1", RunMode::Live).unwrap(), vec!["k1", "k2"]);
+
+        backend.fail_delete.store(false, Ordering::SeqCst);
+        ks.uninstall_cleanup("p1").unwrap();
+        assert!(ks.key_list("p1", RunMode::Live).unwrap().is_empty());
+    }
 }
