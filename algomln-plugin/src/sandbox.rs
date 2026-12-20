@@ -165,14 +165,45 @@ impl EpochTicker {
     }
 
     /// Registers `engine` so its epoch is incremented every 1 ms.
+    /// Duplicate registrations of the same `Arc<Engine>` are ignored so shared
+    /// engines tick at a constant 1 ms cadence.
     pub fn register(&self, engine: &Arc<Engine>) {
         if let Ok(mut list) = self.inner.engines.lock() {
-            list.push(Arc::downgrade(engine));
+            let weak = Arc::downgrade(engine);
+            list.retain(|w| w.strong_count() > 0);
+            if !list.iter().any(|w| w.ptr_eq(&weak)) {
+                list.push(weak);
+            }
         }
     }
 
     /// Returns the number of ticker threads spawned in this process (always 1 once initialized).
     pub fn active_ticker_threads() -> usize {
         TICKER_THREADS.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_ticker_deduplicates_shared_engine_registrations() {
+        let cfg = HostRuntimeConfig::default();
+        let e1 = Arc::new(build_engine(&cfg).unwrap());
+        let e2 = Arc::new(build_engine(&cfg).unwrap());
+        let ticker = EpochTicker::global();
+
+        let before = ticker.inner.engines.lock().unwrap().len();
+        for _ in 0..10 {
+            ticker.register(&e1);
+        }
+        assert_eq!(
+            ticker.inner.engines.lock().unwrap().len(),
+            before + 1,
+            "repeated registration of the same Engine must not duplicate weak refs"
+        );
+        ticker.register(&e2);
+        assert_eq!(ticker.inner.engines.lock().unwrap().len(), before + 2);
     }
 }
