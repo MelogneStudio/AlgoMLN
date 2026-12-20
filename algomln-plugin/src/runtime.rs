@@ -1254,49 +1254,17 @@ fn scheduler_loop(
                     let call_res = invoke_guest(&mut store, &instance, &export, &args);
                     let elapsed_ns =
                         u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    slot.call_count.fetch_add(1, Ordering::Relaxed);
-                    slot.total_time_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
-                    if let Some(mem) = instance.get_memory(&mut store, "memory") {
-                        let bytes = mem.data_size(&store);
-                        slot.memory_high_water_bytes
-                            .fetch_max(bytes, Ordering::Relaxed);
-                    }
-                    if kind == CallKind::Event {
-                        slot.executed_events.fetch_add(1, Ordering::Relaxed);
-                    }
-                    match &call_res {
-                        Ok(_) => {
-                            *slot.consecutive_timeouts.lock().unwrap() = 0;
-                        }
-                        Err(d) if d.code == "PL0301" => {
-                            slot.timeout_count.fetch_add(1, Ordering::Relaxed);
-                            let mut ct = slot.consecutive_timeouts.lock().unwrap();
-                            *ct += 1;
-                            if *ct >= 3 {
-                                *slot.state.lock().unwrap() = PluginState::Faulted;
-                                if quarantine
-                                    .lock()
-                                    .unwrap()
-                                    .record_fault(&plugin_id, clock.now_ms())
-                                    .is_some()
-                                {
-                                    *slot.state.lock().unwrap() = PluginState::Quarantined;
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            slot.trap_count.fetch_add(1, Ordering::Relaxed);
-                            *slot.state.lock().unwrap() = PluginState::Faulted;
-                            if quarantine
-                                .lock()
-                                .unwrap()
-                                .record_fault(&plugin_id, clock.now_ms())
-                                .is_some()
-                            {
-                                *slot.state.lock().unwrap() = PluginState::Quarantined;
-                            }
-                        }
-                    }
+                    record_call_outcome(
+                        &mut store,
+                        &instance,
+                        &slot,
+                        &plugin_id,
+                        &quarantine,
+                        &clock,
+                        kind,
+                        elapsed_ns,
+                        &call_res,
+                    );
                     call_res
                 };
 
@@ -1335,6 +1303,7 @@ fn scheduler_loop(
                     continue;
                 }
                 store.set_epoch_deadline(budgets.event_ticks);
+                let started = Instant::now();
                 let call_res = invoke_guest_with_payload(
                     &mut store,
                     &instance,
@@ -1342,22 +1311,75 @@ fn scheduler_loop(
                     &prefix_args,
                     &payload,
                 );
-                slot.executed_events.fetch_add(1, Ordering::Relaxed);
-                match &call_res {
-                    Ok(_) => {
-                        *slot.consecutive_timeouts.lock().unwrap() = 0;
-                    }
-                    Err(d) if d.code == "PL0301" => {
-                        let mut ct = slot.consecutive_timeouts.lock().unwrap();
-                        *ct += 1;
-                        if *ct >= 3 {
-                            *slot.state.lock().unwrap() = PluginState::Faulted;
-                        }
-                    }
-                    Err(_) => {
-                        *slot.state.lock().unwrap() = PluginState::Faulted;
-                    }
+                let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                record_call_outcome(
+                    &mut store,
+                    &instance,
+                    &slot,
+                    &plugin_id,
+                    &quarantine,
+                    &clock,
+                    CallKind::Event,
+                    elapsed_ns,
+                    &call_res,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_call_outcome(
+    store: &mut Store<StoreData>,
+    instance: &Instance,
+    slot: &PluginSlot,
+    plugin_id: &str,
+    quarantine: &Mutex<QuarantineTracker>,
+    clock: &HostClock,
+    kind: CallKind,
+    elapsed_ns: u64,
+    call_res: &Result<Vec<CallArg>, Diagnostic>,
+) {
+    slot.call_count.fetch_add(1, Ordering::Relaxed);
+    slot.total_time_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+    if let Some(mem) = instance.get_memory(&mut *store, "memory") {
+        let bytes = mem.data_size(&*store);
+        slot.memory_high_water_bytes
+            .fetch_max(bytes, Ordering::Relaxed);
+    }
+    if kind == CallKind::Event {
+        slot.executed_events.fetch_add(1, Ordering::Relaxed);
+    }
+    match call_res {
+        Ok(_) => {
+            *slot.consecutive_timeouts.lock().unwrap() = 0;
+        }
+        Err(d) if d.code == "PL0301" => {
+            slot.timeout_count.fetch_add(1, Ordering::Relaxed);
+            let mut ct = slot.consecutive_timeouts.lock().unwrap();
+            *ct += 1;
+            if *ct >= 3 {
+                *slot.state.lock().unwrap() = PluginState::Faulted;
+                if quarantine
+                    .lock()
+                    .unwrap()
+                    .record_fault(plugin_id, clock.now_ms())
+                    .is_some()
+                {
+                    *slot.state.lock().unwrap() = PluginState::Quarantined;
                 }
+            }
+        }
+        Err(_) => {
+            slot.trap_count.fetch_add(1, Ordering::Relaxed);
+            *slot.state.lock().unwrap() = PluginState::Faulted;
+            if quarantine
+                .lock()
+                .unwrap()
+                .record_fault(plugin_id, clock.now_ms())
+                .is_some()
+            {
+                *slot.state.lock().unwrap() = PluginState::Quarantined;
             }
         }
     }
@@ -1386,45 +1408,44 @@ fn invoke_guest_with_payload(
     let mut args = prefix_args.to_vec();
     let mut alloc_ptr: Option<(i32, i32)> = None;
     if !payload.is_empty() {
-        let len_i32 = i32::try_from(payload.len()).unwrap_or(i32::MAX);
-        if let Some(alloc_fn) = instance.get_func(&mut *store, "_algomln_alloc") {
-            let mut out = [Val::I32(0)];
-            if alloc_fn
-                .call(&mut *store, &[Val::I32(len_i32)], &mut out)
-                .is_ok()
-            {
-                let ptr = out[0].i32().unwrap_or(0);
-                if let Some(wasmtime::Extern::Memory(mem)) =
-                    instance.get_export(&mut *store, "memory")
-                {
-                    if write_guest_bytes(mem.data_mut(&mut *store), ptr, len_i32, payload).is_ok() {
-                        alloc_ptr = Some((ptr, len_i32));
-                        args.push(CallArg::I32(ptr));
-                        args.push(CallArg::I32(len_i32));
-                    } else {
-                        args.push(CallArg::I32(0));
-                        args.push(CallArg::I32(0));
-                    }
-                } else {
-                    args.push(CallArg::I32(0));
-                    args.push(CallArg::I32(0));
-                }
-            } else {
-                args.push(CallArg::I32(0));
-                args.push(CallArg::I32(0));
-            }
-        } else {
-            args.push(CallArg::I32(0));
-            args.push(CallArg::I32(0));
+        let len_i32 = i32::try_from(payload.len())
+            .map_err(|_| Diagnostic::error("PL0303", "payload exceeds i32 length"))?;
+        let Some(alloc_fn) = instance.get_func(&mut *store, "_algomln_alloc") else {
+            return Err(Diagnostic::error(
+                "PL0303",
+                "missing `_algomln_alloc` for event payload",
+            ));
+        };
+        let mut out = [Val::I32(0)];
+        alloc_fn
+            .call(&mut *store, &[Val::I32(len_i32)], &mut out)
+            .map_err(|e| classify_wasmtime_error(&e, false, "_algomln_alloc"))?;
+        let ptr = out[0].i32().unwrap_or(-1);
+        let Some(wasmtime::Extern::Memory(mem)) = instance.get_export(&mut *store, "memory") else {
+            return Err(Diagnostic::error(
+                "PL0303",
+                "missing guest memory for event payload",
+            ));
+        };
+        if write_guest_bytes(mem.data_mut(&mut *store), ptr, len_i32, payload).is_err() {
+            return Err(Diagnostic::error(
+                "PL0303",
+                "guest `_algomln_alloc` returned invalid range for event payload",
+            ));
         }
+        alloc_ptr = Some((ptr, len_i32));
+        args.push(CallArg::I32(ptr));
+        args.push(CallArg::I32(len_i32));
     } else {
         args.push(CallArg::I32(0));
         args.push(CallArg::I32(0));
     }
     let res = invoke_guest(store, instance, export, &args);
-    if let Some((ptr, len)) = alloc_ptr {
-        if let Some(free_fn) = instance.get_func(&mut *store, "_algomln_free") {
-            let _ = free_fn.call(&mut *store, &[Val::I32(ptr), Val::I32(len)], &mut []);
+    if res.is_ok() {
+        if let Some((ptr, len)) = alloc_ptr {
+            if let Some(free_fn) = instance.get_func(&mut *store, "_algomln_free") {
+                let _ = free_fn.call(&mut *store, &[Val::I32(ptr), Val::I32(len)], &mut []);
+            }
         }
     }
     res

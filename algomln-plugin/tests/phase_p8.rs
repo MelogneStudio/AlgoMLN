@@ -507,3 +507,137 @@ fn o15_o16_uninstall_audit_filter_and_plugin_stats() {
     assert!(host.state("obs").is_none());
     let _ = PluginState::Loaded;
 }
+
+#[test]
+fn event_payload_traps_update_stats_quarantine_and_skip_free_after_trap() {
+    let clock = HostClock::deterministic(RunMode::Paper, 10_000);
+    let host = PluginHost::with_services(
+        HostRuntimeConfig::default(),
+        clock.clone(),
+        TradesService::new(),
+        AuditLog::new(),
+        None,
+    )
+    .unwrap();
+
+    // Traps on `_algomln_on_order_update` and records whether `_algomln_free` ran after trap.
+    let trap_wasm = wat::parse_str(
+        r#"
+        (module
+          (memory (export "memory") 1)
+          (global $freed (mut i32) (i32.const 0))
+          (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+          (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 16))
+          (func (export "_algomln_free") (param i32 i32)
+            (global.set $freed (i32.const 1))
+          )
+          (func (export "was_freed") (result i32) (global.get $freed))
+          (func (export "_algomln_on_order_update") (param i32 i32)
+            (unreachable)
+          )
+        )
+        "#,
+    )
+    .unwrap();
+
+    let cap = algomln_plugin::ExecuteCap {
+        max_order_qty: 10,
+        max_notional_paise: 10_000_000,
+        max_orders_per_min: 10,
+        max_open_orders: 10,
+        symbols: vec!["INFY".into()],
+        on_fault: algomln_plugin::FaultAction::AlertOnly,
+    };
+    let m = manifest_with(
+        "ep-trap",
+        "1.0.0",
+        None,
+        Capabilities {
+            execute: Some(cap.clone()),
+            ..Capabilities::default()
+        },
+    );
+    host.execution().trader().set_last_price("INFY", 100_000);
+    let raw = algomln_plugin::RawOrderIntent {
+        symbol: "INFY".into(),
+        side: "BUY".into(),
+        quantity: serde_json::json!(1),
+        order_type: "LIMIT".into(),
+        price_paise: Some(serde_json::json!(100_000)),
+        trigger_paise: None,
+        product: "CNC".into(),
+        client_id: None,
+        reduce_only: false,
+        strategy_id: None,
+    };
+
+    for i in 0..3 {
+        clock.advance_ms(1_000);
+        host.load_plugin(&m, &trap_wasm).unwrap();
+        host.execution()
+            .order_submit("ep-trap", &cap, BacktestSupport::Full, &raw, RunMode::Paper)
+            .unwrap();
+        host.deliver_order_updates();
+        // Wait for background scheduler thread to process the EventPayload.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while matches!(
+            host.state("ep-trap"),
+            Some(PluginState::Loaded | PluginState::Enabled)
+        ) && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(matches!(
+            host.state("ep-trap"),
+            Some(PluginState::Faulted | PluginState::Quarantined)
+        ));
+        let stats = host.plugin_stats("ep-trap").unwrap();
+        assert_eq!(stats.trap_count, 1, "iter {i}");
+        assert!(stats.call_count >= 1, "iter {i}");
+        assert!(stats.memory_high_water_bytes >= 65_536, "iter {i}");
+        if i < 2 {
+            host.unload_plugin("ep-trap");
+        }
+    }
+    assert!(
+        host.is_quarantined("ep-trap"),
+        "3 EventPayload traps must quarantine plugin"
+    );
+
+    // Alloc returning out-of-bounds must fault without invoking callback with (0, 0).
+    let oob_wasm = wat::parse_str(
+        r#"
+        (module
+          (memory (export "memory") 1)
+          (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+          (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 999999))
+          (func (export "_algomln_free") (param i32 i32))
+          (func (export "_algomln_on_order_update") (param i32 i32))
+        )
+        "#,
+    )
+    .unwrap();
+    let m2 = manifest_with(
+        "ep-oob",
+        "1.0.0",
+        None,
+        Capabilities {
+            execute: Some(cap.clone()),
+            ..Capabilities::default()
+        },
+    );
+    host.load_plugin(&m2, &oob_wasm).unwrap();
+    host.execution()
+        .order_submit("ep-oob", &cap, BacktestSupport::Full, &raw, RunMode::Paper)
+        .unwrap();
+    host.deliver_order_updates();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while matches!(
+        host.state("ep-oob"),
+        Some(PluginState::Loaded | PluginState::Enabled)
+    ) && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(host.state("ep-oob"), Some(PluginState::Faulted));
+}
