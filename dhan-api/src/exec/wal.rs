@@ -4,7 +4,7 @@ use crate::exec::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -18,6 +18,12 @@ pub struct WalRecord {
     pub state: OrderState,
     pub request: OrderRequest,
     pub cum_traded_qty: u64,
+    #[serde(default)]
+    pub seen_trade_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub last_avg_price_paise: Option<i64>,
+    #[serde(default)]
+    pub cum_notional_paise: i64,
     pub ts_ms: i64,
 }
 
@@ -68,6 +74,9 @@ impl OrderWal {
             state: tracker.state,
             request: tracker.request.clone(),
             cum_traded_qty: tracker.cum_traded_qty,
+            seen_trade_ids: tracker.seen_trade_ids.clone(),
+            last_avg_price_paise: tracker.last_avg_price_paise,
+            cum_notional_paise: tracker.cum_notional_paise,
             ts_ms: now_ms,
         };
 
@@ -102,6 +111,9 @@ impl OrderWal {
                 tracker.dhan_order_id = rec.dhan_order_id;
                 tracker.cum_traded_qty = rec.cum_traded_qty;
                 tracker.remaining_qty = tracker.order_qty.saturating_sub(rec.cum_traded_qty);
+                tracker.seen_trade_ids = rec.seen_trade_ids;
+                tracker.last_avg_price_paise = rec.last_avg_price_paise;
+                tracker.cum_notional_paise = rec.cum_notional_paise;
             }
         }
 

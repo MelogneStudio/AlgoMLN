@@ -137,12 +137,19 @@ impl DhanExecutionPort {
             rt,
         };
 
-        // Recover existing open orders from WAL on startup (Section 9)
-        if let Ok(recovered) = port.wal.recover_open_orders() {
-            for tracker in recovered {
+        // Recover existing orders & sequence high-water mark from WAL on startup (Section 9)
+        let recovered_all = port
+            .wal
+            .recover_all()
+            .map_err(|e| format!("failed recovering WAL: {e}"))?;
+        let mut max_seq = 0u64;
+        for tracker in recovered_all.into_values() {
+            max_seq = max_seq.max(tracker.request.local_seq);
+            if tracker.state.is_open_or_pending() {
                 port.local_orders.insert(tracker.local_id.clone(), tracker);
             }
         }
+        port.seq_counter = max_seq;
 
         // Run startup check
         Self::run_future(&port.rt, async {
@@ -1016,5 +1023,53 @@ mod tests {
         assert!(safety.iter().any(|e| matches!(e, ExecEvent::ExternalChange { security_id, .. } if security_id == "1333")));
         assert!(safety.iter().any(|e| matches!(e, ExecEvent::Halt { reason } if reason == "test halt")));
         assert!(safety.iter().any(|e| matches!(e, ExecEvent::Unknown { local_id, reason } if local_id == "L-1" && reason.contains("missing fill price"))));
+    }
+
+    #[test]
+    fn test_wal_restores_seq_counter_and_fill_accounting() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_wal_restore_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let wal_path = dir.join("orders.wal");
+        {
+            let mut wal = OrderWal::open(&wal_path).unwrap();
+            let req = OrderRequest {
+                local_id: "W1".into(),
+                security_id: "1333".into(),
+                side: Side::Buy,
+                quantity: 100,
+                kind: OrderKind::Market,
+                intent: OrderIntent::Entry,
+                local_seq: 42,
+            };
+            let mut t = OrderTracker::new(req, "AMLN-PORTTEST-0042".into());
+            t.state = OrderState::PartiallyFilled;
+            t.cum_traded_qty = 40;
+            t.seen_trade_ids.insert("TR-1".into());
+            t.last_avg_price_paise = Some(25_000);
+            t.cum_notional_paise = 1_000_000;
+            wal.append(&t).unwrap();
+        }
+        let cfg = DhanExecutionPortConfig {
+            client_id: "1000000000".into(),
+            mode_config: ModeConfig::resolve(ExecutionMode::Dry, None).unwrap(),
+            risk_config: RiskRailsConfig::default(),
+            wal_path: Some(wal_path),
+            tick_sizes_paise: BTreeMap::new(),
+            run_tag: "PORTTEST".into(),
+            exit_replace_config: ExitReplaceConfig::default(),
+        };
+        let port = DhanExecutionPort::new(cfg).unwrap();
+        assert_eq!(port.seq_counter, 42);
+        let recovered = port.local_orders().get("W1").expect("recovered W1");
+        assert!(recovered.seen_trade_ids.contains("TR-1"));
+        assert_eq!(recovered.last_avg_price_paise, Some(25_000));
+        assert_eq!(recovered.cum_notional_paise, 1_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
