@@ -44,19 +44,42 @@ impl CandleSource for LiveCandleSource {
         tf: Timeframe,
         range: DateRange,
     ) -> Result<CandleStream, SourceError> {
+        if tf != Timeframe::M1 {
+            return Err(SourceError::Other(format!(
+                "LiveCandleSource only supports 1m timeframe, got {}",
+                tf.as_str()
+            )));
+        }
+
         let warmup_stream = if let Some(cat) = &self.catalog_source {
             Some(cat.open(symbols, tf, range)?)
         } else {
             None
         };
 
-        let mut builders = HashMap::new();
+        let mut builders = std::collections::BTreeMap::new();
         for sym in symbols {
-            let (security_id, is_fno) = self.symbols_info.get(sym).copied().unwrap_or_else(|| {
-                // Default fallback: parse security id if numeric, default is_fno = true
-                let id: i32 = sym.parse().unwrap_or(0);
-                (id, true)
-            });
+            let (security_id, is_fno) = match self.symbols_info.get(sym).copied() {
+                Some(info) => info,
+                None => {
+                    let id: i32 = sym.parse().map_err(|_| {
+                        SourceError::Other(format!(
+                            "unknown symbol '{sym}' missing from LiveCandleSource symbols_info"
+                        ))
+                    })?;
+                    if id <= 0 {
+                        return Err(SourceError::Other(format!(
+                            "invalid security_id {id} for symbol '{sym}'"
+                        )));
+                    }
+                    (id, true)
+                }
+            };
+            if let Some((existing_sym, _)) = builders.get(&security_id) {
+                return Err(SourceError::Other(format!(
+                    "duplicate security_id {security_id} mapped to both '{existing_sym}' and '{sym}'"
+                )));
+            }
             let config = CandleBuilderConfig::new(security_id, is_fno);
             builders.insert(security_id, (sym.clone(), CandleBuilder::new(config)));
         }
@@ -92,7 +115,7 @@ impl CandleSource for LiveCandleSource {
 struct LiveCandleStream {
     warmup_stream: Option<CandleStream>,
     feed_source: Arc<Mutex<Box<dyn TickSource + Send>>>,
-    builders: HashMap<i32, (Symbol, CandleBuilder)>,
+    builders: std::collections::BTreeMap<i32, (Symbol, CandleBuilder)>,
     queued_candles: VecDeque<(Symbol, Candle)>,
     flushed: bool,
 }
@@ -138,8 +161,13 @@ impl Iterator for LiveCandleStream {
                     let clock_utc = feed.current_time_utc().unwrap_or(0);
                     match &ev {
                         FeedEvent::Tick(t) => {
-                            if let Some((sym, builder)) = self.builders.get_mut(&t.security_id) {
-                                builder.handle_event(&ev, clock_utc);
+                            let tick_sec_id = t.security_id;
+                            for (&sec_id, (sym, builder)) in self.builders.iter_mut() {
+                                if sec_id == tick_sec_id {
+                                    builder.handle_event(&ev, clock_utc);
+                                } else if clock_utc > 0 {
+                                    builder.advance_clock(clock_utc);
+                                }
                                 while let Some(c) = builder.pop_candle() {
                                     self.queued_candles.push_back((
                                         sym.clone(),
@@ -242,5 +270,114 @@ mod tests {
         for i in 1..candles.len() {
             assert_eq!(candles[i].1.timestamp - candles[i - 1].1.timestamp, 60);
         }
+    }
+
+    struct VecTickSource {
+        events: VecDeque<(i64, FeedEvent)>,
+        now: i64,
+    }
+    impl TickSource for VecTickSource {
+        fn next(&mut self) -> Option<FeedEvent> {
+            let (ts, ev) = self.events.pop_front()?;
+            self.now = ts;
+            Some(ev)
+        }
+        fn current_time_utc(&self) -> Option<i64> {
+            Some(self.now)
+        }
+    }
+
+    #[test]
+    fn live_source_rejects_non_1m_unmapped_and_advances_illiquid_clocks() {
+        use dhan_api::feed::normalize::Tick;
+
+        let base_ts = 1_700_019_900i64; // 09:15 IST on a valid day -> check via IST
+        let ts0 = chrono::NaiveDate::from_ymd_opt(2026, 1, 5)
+            .unwrap()
+            .and_hms_opt(9, 15, 10)
+            .unwrap()
+            .and_local_timezone(chrono_tz::Asia::Kolkata)
+            .single()
+            .unwrap()
+            .timestamp();
+        let _ = base_ts;
+
+        // 1. Non-1m timeframe rejected.
+        let src_tf = LiveCandleSource::new(
+            Box::new(VecTickSource {
+                events: VecDeque::new(),
+                now: ts0,
+            }),
+            HashMap::from([("RELIANCE".to_string(), (2885, true))]),
+        );
+        assert!(src_tf
+            .open(&["RELIANCE".to_string()], Timeframe::M5, DateRange::default())
+            .is_err());
+
+        // 2. Unmapped non-numeric symbol rejected.
+        assert!(src_tf
+            .open(&["UNKNOWN".to_string()], Timeframe::M1, DateRange::default())
+            .is_err());
+
+        // 3. Duplicate security_id rejected.
+        let src_dup = LiveCandleSource::new(
+            Box::new(VecTickSource {
+                events: VecDeque::new(),
+                now: ts0,
+            }),
+            HashMap::from([
+                ("AAA".to_string(), (100, true)),
+                ("BBB".to_string(), (100, true)),
+            ]),
+        );
+        assert!(src_dup
+            .open(
+                &["AAA".to_string(), "BBB".to_string()],
+                Timeframe::M1,
+                DateRange::default()
+            )
+            .is_err());
+
+        // 4. Liquid symbol ticks advance illiquid symbol's clock and close its bar.
+        let events = VecDeque::from([
+            (
+                ts0,
+                FeedEvent::Tick(Tick {
+                    security_id: 2,
+                    price_paise: 10_000,
+                    time_utc: ts0,
+                    volume: None,
+                    recv_ns: 0,
+                }),
+            ),
+            (
+                ts0 + 130,
+                FeedEvent::Tick(Tick {
+                    security_id: 1,
+                    price_paise: 20_000,
+                    time_utc: ts0 + 130,
+                    volume: None,
+                    recv_ns: 0,
+                }),
+            ),
+        ]);
+        let src = LiveCandleSource::new(
+            Box::new(VecTickSource { events, now: ts0 }),
+            HashMap::from([
+                ("LIQ".to_string(), (1, true)),
+                ("ILLIQ".to_string(), (2, true)),
+            ]),
+        );
+        let mut stream = src
+            .open(
+                &["LIQ".to_string(), "ILLIQ".to_string()],
+                Timeframe::M1,
+                DateRange::default(),
+            )
+            .unwrap();
+        // Before flush (only 2 ticks fed), the first event from ILLIQ must arrive while LIQ advances clock.
+        let first = stream.next().unwrap().unwrap();
+        assert_eq!(first.0, "ILLIQ");
+        assert_eq!(first.1.timestamp, (ts0 / 60) * 60);
     }
 }
