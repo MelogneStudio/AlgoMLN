@@ -64,6 +64,18 @@ struct TradeCsvRow {
     avg_entry: String,
     avg_exit: String,
     net_pnl: f64,
+    #[serde(default)]
+    side: Option<String>,
+}
+
+fn parse_marker_side(s: &str) -> Result<&'static str, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "buy" | "long" => Ok("buy"),
+        "sell" | "short" => Ok("sell"),
+        other => Err(format!(
+            "invalid marker side '{other}' (expected buy/long/sell/short)"
+        )),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -326,12 +338,16 @@ pub fn export_trade_markers_csv(
         if !r.symbol.eq_ignore_ascii_case(symbol) {
             continue;
         }
+        let side = match r.side.as_deref() {
+            Some(s) => parse_marker_side(s)?,
+            None => "buy",
+        };
         // ChartMelogne splits CSV lines by ',', so keep labels comma-free.
         let label = format!("q{} {:+.2}", r.qty, r.net_pnl);
         writeln!(
             w,
-            "{},{},{},{},buy,{}",
-            r.entry_ts, r.exit_ts, r.avg_entry, r.avg_exit, label
+            "{},{},{},{},{},{}",
+            r.entry_ts, r.exit_ts, r.avg_entry, r.avg_exit, side, label
         )?;
         count += 1;
     }
@@ -355,10 +371,7 @@ pub fn export_fill_markers_csv(
         if !r.symbol.eq_ignore_ascii_case(symbol) {
             continue;
         }
-        let kind = match r.side.trim().to_ascii_lowercase().as_str() {
-            "sell" | "short" => "sell",
-            _ => "buy",
-        };
+        let kind = parse_marker_side(&r.side)?;
         let clean_id = r.order_id.replace(',', "_");
         writeln!(w, "{},{},{},{} q{}", r.ts, kind, r.price, clean_id, r.qty)?;
         count += 1;
@@ -504,5 +517,75 @@ mod tests {
             ]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_export_fill_markers_rejects_unknown_side() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_chart_test_bad_fill_side_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fills_csv = dir.join("fills.csv");
+        let out_csv = dir.join("markers.csv");
+
+        fs::write(
+            &fills_csv,
+            concat!(
+                "ts,symbol,order_id,side,qty,price,price_paise,fees,fees_paise,reason\n",
+                "1735703340,RELIANCE,trader-1,HOLD,1,1215.6,121560,0.0,0,\"Rule(\"\"rule_1\"\")\"\n"
+            ),
+        )
+        .unwrap();
+
+        let res = export_fill_markers_csv(&fills_csv, &out_csv, "RELIANCE");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_export_trade_markers_honors_side_column_and_rejects_unknown() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_chart_test_trade_side_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let trades_csv = dir.join("trades.csv");
+        let out_csv = dir.join("markers.csv");
+
+        fs::write(
+            &trades_csv,
+            concat!(
+                "symbol,entry_ts,exit_ts,qty,avg_entry,avg_entry_paise,avg_exit,avg_exit_paise,fees,fees_paise,net_pnl,net_pnl_paise,exit_reason,side\n",
+                "TCS,1735704720,1735704780,1,4101.0,410100,4095.7,409570,0.0,0,5.3,530,\"Rule(\"\"rule_2\"\")\",Short\n"
+            ),
+        )
+        .unwrap();
+
+        let count = export_trade_markers_csv(&trades_csv, &out_csv, "TCS").unwrap();
+        assert_eq!(count, 1);
+        let written = fs::read_to_string(&out_csv).unwrap();
+        assert_eq!(
+            written.lines().collect::<Vec<_>>(),
+            vec![
+                "entry_time,exit_time,entry_price,exit_price,side,id",
+                "1735704720,1735704780,4101.0,4095.7,sell,q1 +5.30",
+            ]
+        );
+
+        fs::write(
+            &trades_csv,
+            concat!(
+                "symbol,entry_ts,exit_ts,qty,avg_entry,avg_entry_paise,avg_exit,avg_exit_paise,fees,fees_paise,net_pnl,net_pnl_paise,exit_reason,side\n",
+                "TCS,1735704720,1735704780,1,4101.0,410100,4095.7,409570,0.0,0,5.3,530,\"Rule(\"\"rule_2\"\")\",Bogus\n"
+            ),
+        )
+        .unwrap();
+
+        let bad = export_trade_markers_csv(&trades_csv, &out_csv, "TCS");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(bad.is_err());
     }
 }
