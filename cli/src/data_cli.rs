@@ -393,16 +393,14 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             );
             let fp = cat.catalog_fingerprint()?;
             println!("catalog fingerprint: {fp}");
-            if report.interrupted {
-                println!("interrupted; progress is saved, rerun to continue");
-            }
-            if report.budget_reached {
-                let used = cat.budget_used(&today)?;
-                return Err(format!(
-                    "daily budget reached ({used}/{budget_cap}); rerun tomorrow, progress is saved"
-                )
-                .into());
-            }
+            let used = cat.budget_used(&today)?;
+            bulk_exit_result(
+                report.symbols_failed,
+                report.interrupted,
+                report.budget_reached,
+                used,
+                budget_cap,
+            )?;
         }
         _ => return Err(format!("unknown data command {sub}").into()),
     }
@@ -479,6 +477,29 @@ fn import_file(
     Ok(out)
 }
 
+fn bulk_exit_result(
+    symbols_failed: usize,
+    interrupted: bool,
+    budget_reached: bool,
+    budget_used: u64,
+    budget_cap: u64,
+) -> Result<(), String> {
+    if budget_reached {
+        return Err(format!(
+            "daily budget reached ({budget_used}/{budget_cap}); rerun tomorrow, progress is saved"
+        ));
+    }
+    if interrupted {
+        return Err("interrupted; progress is saved, rerun to continue".into());
+    }
+    if symbols_failed > 0 {
+        return Err(format!(
+            "bulk download finished with {symbols_failed} failed symbol(s)"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,5 +511,13 @@ mod tests {
             session.weekday() != chrono::Weekday::Sat && session.weekday() != chrono::Weekday::Sun,
             "last completed session cannot be Saturday or Sunday"
         );
+    }
+
+    #[test]
+    fn test_bulk_exit_result_reports_failed_interrupted_and_budget() {
+        assert!(bulk_exit_result(0, false, false, 10, 100).is_ok());
+        assert!(bulk_exit_result(0, false, true, 100, 100).is_err());
+        assert!(bulk_exit_result(3, false, false, 10, 100).is_err());
+        assert!(bulk_exit_result(0, true, false, 10, 100).is_err());
     }
 }

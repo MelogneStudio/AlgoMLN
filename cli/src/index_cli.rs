@@ -171,6 +171,7 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                     if failed > 0 {
                         eprintln!("Note: Failed indices left existing cached constituents untouched.");
                     }
+                    refresh_all_exit_result(succeeded, failed)?;
                 }
             }
             Ok(())
@@ -186,6 +187,16 @@ pub(crate) fn indices_cache_dir(explicit_data_dir: Option<&std::path::Path>) -> 
     }
 }
 
+fn refresh_all_exit_result(succeeded: usize, failed: usize) -> Result<(), String> {
+    if failed > 0 {
+        return Err(format!(
+            "index refresh failed for {failed} of {} indices",
+            succeeded + failed
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,5 +206,12 @@ mod tests {
         let custom = std::path::Path::new("custom-data");
         assert_eq!(indices_cache_dir(Some(custom)), custom.join("indices"));
         assert_eq!(indices_cache_dir(None), default_indices_cache_dir());
+    }
+
+    #[test]
+    fn test_refresh_all_exit_result_errors_on_failures() {
+        assert!(refresh_all_exit_result(22, 0).is_ok());
+        assert!(refresh_all_exit_result(0, 22).is_err());
+        assert!(refresh_all_exit_result(20, 2).is_err());
     }
 }
