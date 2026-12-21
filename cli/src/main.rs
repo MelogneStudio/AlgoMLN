@@ -277,17 +277,8 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     let live_source_holder;
     let src: &dyn algomln::sim::CandleSource = if let Some(replay_path) = opts.get("--replay") {
         let replay = dhan_api::feed::ReplaySource::from_file(replay_path)?;
-        let mut sym_map = std::collections::HashMap::new();
         let db = data.join("catalog.sqlite");
-        if let Ok(cat) = algomln_data::Catalog::open(&db) {
-            for sym in &symbols {
-                if let Ok((id_str, _)) = cat.resolve(sym) {
-                    let id: i32 = id_str.parse().unwrap_or(0);
-                    let is_fno = cat.instrument(&id_str).is_ok();
-                    sym_map.insert(sym.clone(), (id, is_fno));
-                }
-            }
-        }
+        let (sym_map, _) = build_live_symbols_info(&db, &symbols)?;
         let mut cat_src = algomln_data::CatalogSource::new(
             algomln_data::Store::new(&data),
             data.join("catalog.sqlite"),
@@ -301,19 +292,8 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     } else if opts.contains_key("--live") {
         let token = std::env::var("DHAN_ACCESS_TOKEN")
             .map_err(|_| "missing DHAN_ACCESS_TOKEN for live feed")?;
-        let mut instruments = Vec::new();
-        let mut sym_map = std::collections::HashMap::new();
         let db = data.join("catalog.sqlite");
-        if let Ok(cat) = algomln_data::Catalog::open(&db) {
-            for sym in &symbols {
-                if let Ok((id_str, _)) = cat.resolve(sym) {
-                    let id: i32 = id_str.parse().unwrap_or(0);
-                    let is_fno = cat.instrument(&id_str).is_ok();
-                    sym_map.insert(sym.clone(), (id, is_fno));
-                    instruments.push(dhan_api::feed::InstrumentSubscription::nse_eq(&id_str));
-                }
-            }
-        }
+        let (sym_map, instruments) = build_live_symbols_info(&db, &symbols)?;
         let mode = match opts.get("--mode").map(String::as_str).unwrap_or("ticker") {
             "ticker" => dhan_api::feed::RequestCode::Ticker,
             "quote" => dhan_api::feed::RequestCode::Quote,
@@ -515,6 +495,38 @@ fn launch_viewer(
     )
 }
 
+fn build_live_symbols_info(
+    db: &std::path::Path,
+    symbols: &[String],
+) -> Result<
+    (
+        std::collections::HashMap<String, (i32, bool)>,
+        Vec<dhan_api::feed::InstrumentSubscription>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let cat = algomln_data::Catalog::open(db)
+        .map_err(|e| format!("failed to open catalog {}: {e}", db.display()))?;
+    let mut sym_map = std::collections::HashMap::with_capacity(symbols.len());
+    let mut instruments = Vec::with_capacity(symbols.len());
+    for sym in symbols {
+        let inst = cat
+            .resolve_full(sym)
+            .map_err(|e| format!("failed to resolve symbol '{sym}' in catalog: {e}"))?;
+        let id: i32 = inst.security_id.parse().map_err(|e| {
+            format!(
+                "invalid numeric security_id '{}' for symbol '{sym}': {e}",
+                inst.security_id
+            )
+        })?;
+        sym_map.insert(sym.clone(), (id, inst.is_fno));
+        instruments.push(dhan_api::feed::InstrumentSubscription::nse_eq(
+            &inst.security_id,
+        ));
+    }
+    Ok((sym_map, instruments))
+}
+
 fn validate_exec_mode(exec_mode: dhan_api::exec::ExecutionMode) -> Result<(), String> {
     if exec_mode != dhan_api::exec::ExecutionMode::Dry {
         return Err(format!(
@@ -575,5 +587,56 @@ mod tests {
         assert!(sandbox_err.contains("not yet wired") || sandbox_err.contains("unsupported"));
         let live_err = validate_exec_mode(ExecutionMode::Live).unwrap_err();
         assert!(live_err.contains("not yet wired") || live_err.contains("unsupported"));
+    }
+
+    #[test]
+    fn test_build_live_symbols_info_uses_actual_is_fno_and_propagates_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_cli_live_info_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("catalog.sqlite");
+        let mut cat = algomln_data::Catalog::open(&db).unwrap();
+        let scrips = vec![
+            dhan_api::Scrip {
+                security_id: "100".into(),
+                symbol: "FNO_SYM".into(),
+                lot_size: 1,
+                tick_size_paise: 5,
+                instrument: "EQUITY".into(),
+                is_fno: true,
+            },
+            dhan_api::Scrip {
+                security_id: "200".into(),
+                symbol: "CASH_SYM".into(),
+                lot_size: 1,
+                tick_size_paise: 5,
+                instrument: "EQUITY".into(),
+                is_fno: false,
+            },
+            dhan_api::Scrip {
+                security_id: "NOT_A_NUM".into(),
+                symbol: "BAD_ID".into(),
+                lot_size: 1,
+                tick_size_paise: 5,
+                instrument: "EQUITY".into(),
+                is_fno: false,
+            },
+        ];
+        cat.refresh_instruments(&scrips, 0).unwrap();
+        drop(cat);
+
+        let (map, subs) =
+            build_live_symbols_info(&db, &["FNO_SYM".into(), "CASH_SYM".into()]).unwrap();
+        assert_eq!(subs.len(), 2);
+        assert_eq!(map.get("FNO_SYM"), Some(&(100, true)));
+        assert_eq!(map.get("CASH_SYM"), Some(&(200, false)));
+
+        assert!(build_live_symbols_info(&db, &["MISSING".into()]).is_err());
+        assert!(build_live_symbols_info(&db, &["BAD_ID".into()]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
