@@ -199,6 +199,20 @@ pub fn serve_stdio(registry: &OpRegistry, config: &CheckConfig) -> io::Result<()
     let mut docs: HashMap<String, String> = HashMap::new();
 
     while let Some(msg) = read_lsp_message(&mut reader)? {
+        if !handle_message(&msg, &mut docs, &mut writer, registry, config)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn handle_message<W: Write>(
+    msg: &Value,
+    docs: &mut HashMap<String, String>,
+    writer: &mut W,
+    registry: &OpRegistry,
+    config: &CheckConfig,
+) -> io::Result<bool> {
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let id = msg.get("id").cloned();
 
@@ -206,7 +220,7 @@ pub fn serve_stdio(registry: &OpRegistry, config: &CheckConfig) -> io::Result<()
             "initialize" => {
                 if let Some(id) = id {
                     write_lsp_message(
-                        &mut writer,
+                        writer,
                         &json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -224,12 +238,12 @@ pub fn serve_stdio(registry: &OpRegistry, config: &CheckConfig) -> io::Result<()
             "shutdown" => {
                 if let Some(id) = id {
                     write_lsp_message(
-                        &mut writer,
+                        writer,
                         &json!({ "jsonrpc": "2.0", "id": id, "result": null }),
                     )?;
                 }
             }
-            "exit" => break,
+            "exit" => return Ok(false),
             "textDocument/didOpen" => {
                 if let Some(td) = msg.pointer("/params/textDocument") {
                     if let (Some(uri), Some(text)) = (
@@ -238,7 +252,7 @@ pub fn serve_stdio(registry: &OpRegistry, config: &CheckConfig) -> io::Result<()
                     ) {
                         docs.insert(uri.to_string(), text.to_string());
                         let diags = lsp_diagnostics(text, registry, config);
-                        publish_diags(&mut writer, uri, &diags)?;
+                        publish_diags(writer, uri, &diags)?;
                     }
                 }
             }
@@ -253,8 +267,16 @@ pub fn serve_stdio(registry: &OpRegistry, config: &CheckConfig) -> io::Result<()
                     {
                         docs.insert(uri.to_string(), text.to_string());
                         let diags = lsp_diagnostics(text, registry, config);
-                        publish_diags(&mut writer, uri, &diags)?;
+                        publish_diags(writer, uri, &diags)?;
                     }
+                }
+            }
+            "textDocument/didClose" => {
+                if let Some(uri) = msg
+                    .pointer("/params/textDocument/uri")
+                    .and_then(|v| v.as_str())
+                {
+                    docs.remove(uri);
                 }
             }
             "textDocument/hover" => {
@@ -284,7 +306,7 @@ pub fn serve_stdio(registry: &OpRegistry, config: &CheckConfig) -> io::Result<()
                         })
                         .unwrap_or(Value::Null);
                     write_lsp_message(
-                        &mut writer,
+                        writer,
                         &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                     )?;
                 }
@@ -296,15 +318,25 @@ pub fn serve_stdio(registry: &OpRegistry, config: &CheckConfig) -> io::Result<()
                         .map(|c| json!({ "label": c.label, "detail": c.detail }))
                         .collect();
                     write_lsp_message(
-                        &mut writer,
+                        writer,
                         &json!({ "jsonrpc": "2.0", "id": id, "result": items }),
                     )?;
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(id) = id {
+                    write_lsp_message(
+                        writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": format!("method not found: {method}") }
+                        }),
+                    )?;
+                }
+            }
         }
-    }
-    Ok(())
+    Ok(true)
 }
 
 fn publish_diags<W: Write>(writer: &mut W, uri: &str, diags: &[LspDiagnostic]) -> io::Result<()> {
@@ -332,23 +364,48 @@ fn publish_diags<W: Write>(writer: &mut W, uri: &str, diags: &[LspDiagnostic]) -
     )
 }
 
+const MAX_LSP_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_LSP_CONTENT_LENGTH: usize = 16 * 1024 * 1024;
+
 fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
     let mut content_length: Option<usize> = None;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        let mut buf = Vec::new();
+        let n = io::Read::take(&mut *reader, (MAX_LSP_HEADER_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)?;
         if n == 0 {
             return Ok(None);
         }
+        if buf.len() > MAX_LSP_HEADER_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LSP header line exceeds 8 KiB limit",
+            ));
+        }
+        let line = std::str::from_utf8(&buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-            content_length = rest.trim().parse::<usize>().ok();
+        if let Some((name, val)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("Content-Length") {
+                let len = val.trim().parse::<usize>().map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("invalid Content-Length: {e}"))
+                })?;
+                if len > MAX_LSP_CONTENT_LENGTH {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "LSP Content-Length exceeds 16 MiB limit",
+                    ));
+                }
+                content_length = Some(len);
+            }
         }
     }
-    let len = content_length.unwrap_or(0);
+    let len = content_length.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
+    })?;
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     let val: Value =
@@ -362,4 +419,55 @@ fn write_lsp_message<W: Write>(writer: &mut W, val: &Value) -> io::Result<()> {
     write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
     writer.write_all(&body)?;
     writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_lsp_message_caps_content_length_and_requires_header_case_insensitively() {
+        // Huge Content-Length must fail cleanly instead of attempting OOM allocation.
+        let mut huge = Cursor::new(b"Content-Length: 999999999999\r\n\r\n");
+        assert!(read_lsp_message(&mut huge).is_err());
+
+        // Missing Content-Length must return InvalidData error.
+        let mut missing = Cursor::new(b"X-Other: 1\r\n\r\n{}");
+        assert!(read_lsp_message(&mut missing).is_err());
+
+        // Overlong header line (> 8 KiB) must fail cleanly.
+        let long_hdr = format!("X-Pad: {}\r\n\r\n", "a".repeat(9 * 1024));
+        let mut overlong = Cursor::new(long_hdr.into_bytes());
+        assert!(read_lsp_message(&mut overlong).is_err());
+
+        // Case-insensitive Content-Length succeeds.
+        let body = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let msg = format!("content-length: {}\r\n\r\n{body}", body.len());
+        let mut valid = Cursor::new(msg.into_bytes());
+        let parsed = read_lsp_message(&mut valid).unwrap().unwrap();
+        assert_eq!(parsed["method"], "exit");
+    }
+
+    #[test]
+    fn serve_message_did_close_removes_doc() {
+        let reg = mln_std::std_registry();
+        let cfg = CheckConfig::default();
+        let mut docs = HashMap::new();
+        let mut out = Vec::new();
+        let open_msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": "file:///a.mln", "text": "entry = true\nexit = false\n" } }
+        });
+        let close_msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didClose",
+            "params": { "textDocument": { "uri": "file:///a.mln" } }
+        });
+        assert!(handle_message(&open_msg, &mut docs, &mut out, &reg, &cfg).unwrap());
+        assert!(docs.contains_key("file:///a.mln"));
+        assert!(handle_message(&close_msg, &mut docs, &mut out, &reg, &cfg).unwrap());
+        assert!(!docs.contains_key("file:///a.mln"));
+    }
 }
