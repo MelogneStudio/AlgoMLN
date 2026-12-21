@@ -1071,3 +1071,138 @@ fn http_cancel_rejects_foreign_plugin_handle() {
     );
     host.api_access().release_handle("victim", h);
 }
+
+#[test]
+fn api_access_rejects_forbidden_auth_header_and_cancels_in_flight() {
+    let ks = KeyStoreService::default();
+    ks.key_put("p1", 2, "tok", b"secret-token", RunMode::Live)
+        .unwrap();
+    let cfg = ApiAccessConfig {
+        test_allow_loopback: true,
+        dev_allow_http_localhost: true,
+        ..ApiAccessConfig::default()
+    };
+    let svc = Arc::new(
+        ApiAccessService::new(
+            MockResolver::single(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80)),
+            ks,
+            AuditLog::new(),
+            cfg,
+        )
+        .unwrap(),
+    );
+    let cap = api_cap(vec!["localhost"], vec![80, 443], vec!["GET"], vec![]);
+    for bad in ["host", "Host", "content-length", "cookie", "transfer-encoding"] {
+        let req = HttpRequest {
+            method: "GET".into(),
+            host: "localhost".into(),
+            port: Some(80),
+            use_http_dev: true,
+            path_and_query: "/".into(),
+            headers: vec![],
+            body: vec![],
+            auth: Some(HttpAuthRef {
+                header_name: bad.into(),
+                key_name: "tok".into(),
+                prefix: None,
+            }),
+            timeout_ms: Some(1_000),
+        };
+        let err = svc
+            .execute_request("p1", &cap, &req, RunMode::Live)
+            .unwrap_err();
+        assert_eq!(err.code, "PL0706", "expected PL0706 for auth header {bad}");
+    }
+
+    // Hanging server request cancelled mid-flight returns promptly.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _srv = std::thread::spawn(move || {
+        if let Ok((_stream, _)) = listener.accept() {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+    let svc2 = Arc::new(
+        ApiAccessService::new(
+            MockResolver::single(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+            KeyStoreService::default(),
+            AuditLog::new(),
+            ApiAccessConfig {
+                test_allow_loopback: true,
+                dev_allow_http_localhost: true,
+                total_timeout: Duration::from_secs(5),
+                ..ApiAccessConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let cap2 = api_cap(vec!["localhost"], vec![port], vec!["GET"], vec![]);
+    let handle = svc2.allocate_handle("p1", &cap2, RunMode::Live).unwrap();
+    let svc_bg = Arc::clone(&svc2);
+    let req2 = HttpRequest {
+        method: "GET".into(),
+        host: "localhost".into(),
+        port: Some(port),
+        use_http_dev: true,
+        path_and_query: "/hang".into(),
+        headers: vec![],
+        body: vec![],
+        auth: None,
+        timeout_ms: Some(5_000),
+    };
+    let t0 = std::time::Instant::now();
+    let jh = std::thread::spawn(move || svc_bg.execute_with_handle("p1", &cap2, &req2, handle));
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(svc2.cancel("p1", handle));
+    let res = jh.join().unwrap();
+    assert!(res.is_err());
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "mid-flight cancel took {:?}",
+        t0.elapsed()
+    );
+
+    // Oversized GuestHttpReq JSON must be rejected before deserializing.
+    let host = PluginHost::new(HostRuntimeConfig::default()).unwrap();
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (import "algomln" "http_request" (func $req (param i32 i32) (result i64)))
+          (memory (export "memory") 1)
+          (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+          (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 0))
+          (func (export "_algomln_free") (param i32 i32))
+          (func (export "big_req") (param i64) (result i64)
+            (call $req (i32.const 0) (i32.const 6000000))
+          )
+        )
+        "#,
+    )
+    .unwrap();
+    let m = Manifest {
+        schema: 1,
+        plugin: PluginMeta {
+            id: "big-http".into(),
+            name: "Big".into(),
+            version: "1.0.0".into(),
+            description: None,
+            entrypoint: "p.wasm".into(),
+            sha256: None,
+            min_host: None,
+        },
+        capabilities: Capabilities {
+            api_access: Some(api_cap(vec!["api.example.com"], vec![443], vec!["GET"], vec![])),
+            ..Capabilities::default()
+        },
+        config: Vec::new(),
+        limits: Limits::default(),
+        backtest: None,
+        dsl: Default::default(),
+        visual: Default::default(),
+    };
+    host.load_plugin(&m, &wasm).unwrap();
+    assert_eq!(
+        host.call_operator_i64("big-http", "big_req", 0).unwrap(),
+        i64::from(algomln_plugin::ABI_ERR_TOO_LARGE)
+    );
+}

@@ -46,6 +46,14 @@ const FORBIDDEN_HEADERS: &[&str] = &[
     "transfer-encoding",
 ];
 
+const FORBIDDEN_AUTH_HEADERS: &[&str] = &["content-length", "cookie", "host", "transfer-encoding"];
+
+struct CancelState {
+    owner: String,
+    cancelled: bool,
+    notify: Arc<tokio::sync::Notify>,
+}
+
 /// Auth key reference attached to an outbound plugin HTTP request (N18).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpAuthRef {
@@ -188,7 +196,7 @@ pub struct ApiAccessService {
     runtime: tokio::runtime::Runtime,
     next_handle: AtomicU64,
     plugins: Mutex<HashMap<String, PluginNetState>>,
-    cancelled: Mutex<HashMap<u64, (String, bool)>>,
+    cancelled: Mutex<HashMap<u64, CancelState>>,
 }
 
 impl ApiAccessService {
@@ -261,10 +269,14 @@ impl ApiAccessService {
         entry.in_flight += 1;
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.cancelled
-            .lock()
-            .unwrap()
-            .insert(handle, (plugin_id.to_string(), false));
+        self.cancelled.lock().unwrap().insert(
+            handle,
+            CancelState {
+                owner: plugin_id.to_string(),
+                cancelled: false,
+                notify: Arc::new(tokio::sync::Notify::new()),
+            },
+        );
         Ok(handle)
     }
 
@@ -280,14 +292,25 @@ impl ApiAccessService {
     }
 
     pub fn cancel(&self, plugin_id: &str, handle: u64) -> bool {
-        let mut c = self.cancelled.lock().unwrap();
-        if let Some((owner, flag)) = c.get_mut(&handle) {
-            if owner == plugin_id {
-                *flag = true;
-                return true;
+        let notify = {
+            let mut c = self.cancelled.lock().unwrap();
+            if let Some(st) = c.get_mut(&handle) {
+                if st.owner == plugin_id {
+                    st.cancelled = true;
+                    Some(Arc::clone(&st.notify))
+                } else {
+                    None
+                }
+            } else {
+                None
             }
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
+            true
+        } else {
+            false
         }
-        false
     }
 
     /// Executes a validated HTTP request synchronously on the isolated HTTP runtime,
@@ -376,6 +399,14 @@ impl ApiAccessService {
         // 2. Attach host-side auth header if requested (secret never enters guest or logs).
         let mut auth_header_name: Option<HeaderName> = None;
         if let Some(auth) = &req.auth {
+            let lower = auth.header_name.to_ascii_lowercase();
+            if FORBIDDEN_AUTH_HEADERS.contains(&lower.as_str()) {
+                return Err(ApiAccessError::new(
+                    "PL0706",
+                    crate::abi::ABI_ERR_PERMISSION_DENIED,
+                    format!("auth header '{}' cannot be set by plugins", auth.header_name),
+                ));
+            }
             let hname = HeaderName::from_bytes(auth.header_name.as_bytes()).map_err(|_| {
                 ApiAccessError::new(
                     "PL0711",
@@ -424,12 +455,18 @@ impl ApiAccessService {
         let mut cur_body = req.body.clone();
         let mut redirects = 0usize;
 
+        let cancel_notify = self
+            .cancelled
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&handle).map(|st| Arc::clone(&st.notify)));
+
         loop {
             if self
                 .cancelled
                 .lock()
                 .ok()
-                .and_then(|c| c.get(&handle).map(|(_, f)| *f))
+                .and_then(|c| c.get(&handle).map(|st| st.cancelled))
                 .unwrap_or(false)
             {
                 return Err(ApiAccessError::new(
@@ -489,16 +526,29 @@ impl ApiAccessService {
             }
 
             let response = self.runtime.block_on(async {
-                tokio::time::timeout(remaining, rb.send())
-                    .await
-                    .map_err(|_| {
-                        ApiAccessError::new(
-                            "PL0708",
-                            crate::abi::ABI_ERR_INTERNAL,
-                            "request total timeout exceeded",
-                        )
-                    })?
-                    .map_err(map_reqwest_err)
+                let send_fut = tokio::time::timeout(remaining, rb.send());
+                let res = if let Some(ref notify) = cancel_notify {
+                    tokio::select! {
+                        r = send_fut => r,
+                        _ = notify.notified() => {
+                            return Err(ApiAccessError::new(
+                                "PL0711",
+                                crate::abi::ABI_ERR_INVALID_ARG,
+                                "request cancelled",
+                            ));
+                        }
+                    }
+                } else {
+                    send_fut.await
+                };
+                res.map_err(|_| {
+                    ApiAccessError::new(
+                        "PL0708",
+                        crate::abi::ABI_ERR_INTERNAL,
+                        "request total timeout exceeded",
+                    )
+                })?
+                .map_err(map_reqwest_err)
             })?;
 
             let status = response.status();
@@ -585,8 +635,8 @@ impl ApiAccessService {
                     ));
                 }
 
-                // Never forward auth headers across host changes on redirect.
-                if next_host != cur_host {
+                // Never forward auth headers across host or port changes on redirect.
+                if next_host != cur_host || next_port != cur_port {
                     if let Some(ref ah) = auth_header_name {
                         header_map.remove(ah);
                     }
@@ -627,7 +677,12 @@ impl ApiAccessService {
                 }
             }
 
-            let raw_bytes = self.read_bounded_body(response, started, total_timeout)?;
+            let raw_bytes = self.read_bounded_body(
+                response,
+                started,
+                total_timeout,
+                cancel_notify.as_deref(),
+            )?;
             let body = if is_gzip {
                 decompress_gzip_bounded(&raw_bytes, self.config.max_decompressed_bytes)?
             } else {
@@ -699,6 +754,7 @@ impl ApiAccessService {
         mut response: reqwest::Response,
         started: Instant,
         total_timeout: Duration,
+        cancel_notify: Option<&tokio::sync::Notify>,
     ) -> Result<Vec<u8>, ApiAccessError> {
         let max_bytes = self.config.max_response_bytes;
         self.runtime.block_on(async {
@@ -720,8 +776,22 @@ impl ApiAccessService {
                         "request timed out",
                     ));
                 }
-                let chunk = tokio::time::timeout(remaining, response.chunk())
-                    .await
+                let chunk_fut = tokio::time::timeout(remaining, response.chunk());
+                let chunk_res = if let Some(notify) = cancel_notify {
+                    tokio::select! {
+                        r = chunk_fut => r,
+                        _ = notify.notified() => {
+                            return Err(ApiAccessError::new(
+                                "PL0711",
+                                crate::abi::ABI_ERR_INVALID_ARG,
+                                "request cancelled",
+                            ));
+                        }
+                    }
+                } else {
+                    chunk_fut.await
+                };
+                let chunk = chunk_res
                     .map_err(|_| {
                         ApiAccessError::new(
                             "PL0708",

@@ -2152,6 +2152,13 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                     "algomln",
                     "http_request",
                     |mut caller: Caller<'_, StoreData>, rptr: i32, rlen: i32| -> i64 {
+                        const MAX_GUEST_HTTP_REQ_JSON_BYTES: i32 = 5 * 1024 * 1024;
+                        if rlen < 0 {
+                            return i64::from(ABI_ERR_INVALID_ARG);
+                        }
+                        if rlen > MAX_GUEST_HTTP_REQ_JSON_BYTES {
+                            return i64::from(ABI_ERR_TOO_LARGE);
+                        }
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
                             return i64::from(ABI_ERR_INVALID_ARG);
