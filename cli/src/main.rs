@@ -351,10 +351,12 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     if !slip.is_finite() || !(0.0..10000.0).contains(&slip) {
         return Err("--slippage-bps must be in [0, 10000)".into());
     }
+    let initial_cash = number("--cash", 100_000.0)?;
+    validate_initial_cash(initial_cash)?;
     let config = RunConfig {
         timeframe: tf,
         range,
-        initial_cash: number("--cash", 100_000.0)?,
+        initial_cash,
         warmup_bars: opts
             .get("--warmup-bars")
             .map_or(Ok(program.warmup_bars()), |s| {
@@ -527,6 +529,13 @@ fn build_live_symbols_info(
     Ok((sym_map, instruments))
 }
 
+fn validate_initial_cash(cash: f64) -> Result<(), String> {
+    if !cash.is_finite() || cash <= 0.0 {
+        return Err("--cash must be finite and greater than 0".into());
+    }
+    Ok(())
+}
+
 fn validate_exec_mode(exec_mode: dhan_api::exec::ExecutionMode) -> Result<(), String> {
     if exec_mode != dhan_api::exec::ExecutionMode::Dry {
         return Err(format!(
@@ -638,5 +647,16 @@ mod tests {
         assert!(build_live_symbols_info(&db, &["BAD_ID".into()]).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate_initial_cash_rejects_non_positive_and_non_finite() {
+        assert!(validate_initial_cash(100_000.0).is_ok());
+        assert!(validate_initial_cash(0.01).is_ok());
+        assert!(validate_initial_cash(0.0).is_err());
+        assert!(validate_initial_cash(-100.0).is_err());
+        assert!(validate_initial_cash(f64::NAN).is_err());
+        assert!(validate_initial_cash(f64::INFINITY).is_err());
+        assert!(validate_initial_cash(f64::NEG_INFINITY).is_err());
     }
 }
