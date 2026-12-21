@@ -641,3 +641,57 @@ fn event_payload_traps_update_stats_quarantine_and_skip_free_after_trap() {
     }
     assert_eq!(host.state("ep-oob"), Some(PluginState::Faulted));
 }
+
+#[test]
+fn uninstall_full_stops_scheduler_before_clearing_state_and_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HostClock::deterministic(RunMode::Live, 10_000);
+    let host = PluginHost::with_services(
+        HostRuntimeConfig::default(),
+        clock,
+        TradesService::new(),
+        AuditLog::new(),
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (import "algomln" "state_set" (func $set (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "lastbye")
+          (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+          (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 0))
+          (func (export "_algomln_free") (param i32 i32))
+          (func (export "_algomln_on_unload")
+            (drop (call $set (i32.const 0) (i32.const 4) (i32.const 4) (i32.const 3)))
+          )
+        )
+        "#,
+    )
+    .unwrap();
+    let m = manifest_with(
+        "u-race",
+        "1.0.0",
+        None,
+        Capabilities {
+            plugin_state: Some(algomln_plugin::PluginStateCap {
+                quota_kb: 16,
+                max_keys: 8,
+            }),
+            ..Capabilities::default()
+        },
+    );
+    host.load_plugin(&m, &wasm).unwrap();
+    let store = host.plugin_state_store("u-race").unwrap();
+    host.uninstall_full("u-race", true).unwrap();
+
+    assert!(
+        store.get("last").is_err(),
+        "state written during _algomln_on_unload must be cleared after shutdown"
+    );
+    assert!(
+        !dir.path().join("u-race").join("last.bin").exists(),
+        "persisted state file written during _algomln_on_unload must not remain"
+    );
+}

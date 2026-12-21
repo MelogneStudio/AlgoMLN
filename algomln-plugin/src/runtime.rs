@@ -1001,15 +1001,24 @@ impl PluginHost {
             })
             .collect();
 
+        let state_store = if remove_state_and_keys {
+            self.plugins
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(|slot| slot.state_store.clone())
+        } else {
+            None
+        };
+        self.force_unload_plugin(id);
         if remove_state_and_keys {
-            if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
-                slot.state_store.clear();
+            if let Some(store) = state_store {
+                store.clear();
             }
             self.key_store
                 .uninstall_cleanup(id)
                 .map_err(|e| Diagnostic::error(e.code, e.message))?;
         }
-        self.force_unload_plugin(id);
         Ok(diags)
     }
 
