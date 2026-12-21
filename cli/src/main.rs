@@ -94,25 +94,8 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     let data = PathBuf::from(opts.get("--data").map(String::as_str).unwrap_or("data"));
     let exec_mode_str = opts.get("--exec").map(String::as_str).unwrap_or("dry");
     let exec_mode: dhan_api::exec::ExecutionMode = exec_mode_str.parse()?;
-    let mode_config = dhan_api::exec::ModeConfig::resolve(exec_mode, None)?;
+    validate_exec_mode(exec_mode)?;
     println!("execution mode (start): {exec_mode}");
-
-    if exec_mode != dhan_api::exec::ExecutionMode::Dry {
-        let client_id = std::env::var("DHAN_CLIENT_ID")
-            .map_err(|_| "missing DHAN_CLIENT_ID environment variable for sandbox/live execution")?;
-        let wal_path = data.join("exec-wal.log");
-        let port_cfg = dhan_api::exec::DhanExecutionPortConfig {
-            client_id,
-            mode_config: mode_config.clone(),
-            risk_config: dhan_api::exec::RiskRailsConfig::default(),
-            wal_path: Some(wal_path),
-            tick_sizes_paise: BTreeMap::new(),
-            run_tag: "STARTUP".into(),
-            exit_replace_config: dhan_api::exec::ExitReplaceConfig::default(),
-        };
-        let _port = dhan_api::exec::DhanExecutionPort::new(port_cfg)
-            .map_err(|e| format!("startup check failed: {e}"))?;
-    }
     let tf = Timeframe::parse(opts.get("--tf").map(String::as_str).unwrap_or("1m"))
         .ok_or("invalid --tf")?;
     let date = |key: &str| -> Result<Option<i64>, Box<dyn std::error::Error>> {
@@ -532,6 +515,15 @@ fn launch_viewer(
     )
 }
 
+fn validate_exec_mode(exec_mode: dhan_api::exec::ExecutionMode) -> Result<(), String> {
+    if exec_mode != dhan_api::exec::ExecutionMode::Dry {
+        return Err(format!(
+            "execution mode '{exec_mode}' is not yet wired into `algomln run`; only 'dry' simulation is supported"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_date_range(from: Option<i64>, to: Option<i64>) -> Result<(), String> {
     if let (Some(f), Some(t)) = (from, to) {
         if f > t {
@@ -573,5 +565,15 @@ mod tests {
         assert_eq!("sandbox".parse::<ExecutionMode>().unwrap(), ExecutionMode::Sandbox);
         assert_eq!("live".parse::<ExecutionMode>().unwrap(), ExecutionMode::Live);
         assert!("invalid".parse::<ExecutionMode>().is_err());
+    }
+
+    #[test]
+    fn test_non_dry_exec_mode_is_rejected() {
+        use dhan_api::exec::ExecutionMode;
+        assert!(validate_exec_mode(ExecutionMode::Dry).is_ok());
+        let sandbox_err = validate_exec_mode(ExecutionMode::Sandbox).unwrap_err();
+        assert!(sandbox_err.contains("not yet wired") || sandbox_err.contains("unsupported"));
+        let live_err = validate_exec_mode(ExecutionMode::Live).unwrap_err();
+        assert!(live_err.contains("not yet wired") || live_err.contains("unsupported"));
     }
 }
