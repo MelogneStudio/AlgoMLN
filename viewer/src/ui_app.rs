@@ -53,8 +53,8 @@ struct ChartState {
     show_volume: bool,
     chart_dirty: bool,
     gpu_upload_pending: bool,
-    prev_y_min: f64,
-    prev_y_max: f64,
+    prev_y_min: Option<f64>,
+    prev_y_max: Option<f64>,
     prev_phys_h: u32,
     prev_grid_y: Vec<f32>,
     hovered_marker_id: Option<String>,
@@ -97,8 +97,8 @@ impl ChartState {
             show_volume,
             chart_dirty: true,
             gpu_upload_pending: true,
-            prev_y_min: f64::NAN,
-            prev_y_max: f64::NAN,
+            prev_y_min: None,
+            prev_y_max: None,
             prev_phys_h: 0,
             prev_grid_y: Vec::new(),
             hovered_marker_id: None,
@@ -130,8 +130,8 @@ impl ChartState {
         self.viewport.update_auto_y(min_p, max_p, true);
         self.chart_type = chart_type;
         self.show_volume = show_volume;
-        self.prev_y_min = f64::NAN;
-        self.prev_y_max = f64::NAN;
+        self.prev_y_min = None;
+        self.prev_y_max = None;
         self.hovered_marker_id = None;
         self.gpu_upload_pending = true;
         self.chart_dirty = true;
@@ -887,9 +887,14 @@ fn wire_wgpu_renderer(
                         let mut grid_x = Vec::new();
 
                         if should_render && st.store.count() > 0 {
-                            let price_changed = (y_min - st.prev_y_min).abs() > 1e-6
-                                || (y_max - st.prev_y_max).abs() > 1e-6
-                                || phys_h != st.prev_phys_h;
+                            let price_changed = price_ticks_need_rebuild(
+                                y_min,
+                                y_max,
+                                phys_h,
+                                st.prev_y_min,
+                                st.prev_y_max,
+                                st.prev_phys_h,
+                            );
                             if price_changed {
                                 let mut ticks = Vec::new();
                                 generate_price_ticks_into(
@@ -912,8 +917,8 @@ fn wire_wgpu_renderer(
                                     }
                                 }
                                 ui.set_price_ticks(ModelRc::new(VecModel::from(ui_ticks)));
-                                st.prev_y_min = y_min;
-                                st.prev_y_max = y_max;
+                                st.prev_y_min = Some(y_min);
+                                st.prev_y_max = Some(y_max);
                                 st.prev_phys_h = phys_h;
                             }
                             grid_y.extend_from_slice(&st.prev_grid_y);
@@ -1105,9 +1110,67 @@ fn wire_wgpu_renderer(
     Ok(())
 }
 
+fn price_ticks_need_rebuild(
+    y_min: f64,
+    y_max: f64,
+    phys_h: u32,
+    prev_y_min: Option<f64>,
+    prev_y_max: Option<f64>,
+    prev_phys_h: u32,
+) -> bool {
+    if phys_h != prev_phys_h {
+        return true;
+    }
+    match (prev_y_min, prev_y_max) {
+        (Some(pmin), Some(pmax)) if pmin.is_finite() && pmax.is_finite() => {
+            !((y_min - pmin).abs() <= 1e-6 && (y_max - pmax).abs() <= 1e-6)
+        }
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_price_ticks_need_rebuild_after_dataset_reset() {
+        // After set_dataset resets prev bounds to None (or if non-finite) while height stays unchanged,
+        // price ticks MUST be rebuilt.
+        assert!(price_ticks_need_rebuild(1200.0, 1300.0, 600, None, None, 600));
+        assert!(price_ticks_need_rebuild(
+            1200.0,
+            1300.0,
+            600,
+            Some(f64::NAN),
+            Some(f64::NAN),
+            600
+        ));
+        assert!(!price_ticks_need_rebuild(
+            1200.0,
+            1300.0,
+            600,
+            Some(1200.0),
+            Some(1300.0),
+            600
+        ));
+        assert!(price_ticks_need_rebuild(
+            1205.0,
+            1300.0,
+            600,
+            Some(1200.0),
+            Some(1300.0),
+            600
+        ));
+        assert!(price_ticks_need_rebuild(
+            1200.0,
+            1300.0,
+            700,
+            Some(1200.0),
+            Some(1300.0),
+            600
+        ));
+    }
 
     #[test]
     fn test_build_equity_candle_data_maps_timestamps_and_prices() {
