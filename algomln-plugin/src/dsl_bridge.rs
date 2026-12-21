@@ -358,8 +358,21 @@ fn expand_block(
     hygiene: &mut mln_plugin::HygieneCtx,
 ) -> Result<Vec<Stmt>, mln_lang::Diagnostic> {
     let template = def.template.as_deref().unwrap_or("{{body}}");
+    if template.trim() == "{{body}}" {
+        return Ok(block.body.clone());
+    }
 
     let mut rendered = template.to_string();
+
+    // Substitute {{body}} with a hygienic sentinel BEFORE substituting {{arg}}
+    // so an argument containing literal `{{body}}` cannot inject the block body.
+    let body_placeholder = if rendered.contains("{{body}}") {
+        let ph = hygiene.fresh_name("body");
+        rendered = rendered.replace("{{body}}", &format!("{ph} = 0"));
+        Some(ph)
+    } else {
+        None
+    };
 
     // Substitute {{fresh:<hint>}} tokens hygienically so each invocation gets unique locals.
     while let Some(start) = rendered.find("{{fresh:") {
@@ -386,18 +399,15 @@ fn expand_block(
         rendered = rendered.replace("{{arg}}", &arg_src);
     }
 
-    if rendered.contains("{{body}}") {
-        if rendered.trim() == "{{body}}" {
-            return Ok(block.body.clone());
-        }
-        let parsed_body = parse(&rendered.replace("{{body}}", "__mln_placeholder = 0"));
-        if let Some(err) = parsed_body.diags.into_iter().next() {
-            return Err(err);
-        }
+    let parsed = parse(&rendered);
+    if let Some(err) = parsed.diags.into_iter().next() {
+        return Err(err);
+    }
+    if let Some(ph) = body_placeholder {
         let mut out = Vec::new();
-        for stmt in parsed_body.program.stmts {
+        for stmt in parsed.program.stmts {
             if let Stmt::Assign { ref name, .. } = stmt {
-                if name.name == "__mln_placeholder" {
+                if name.name == ph {
                     out.extend(block.body.clone());
                     continue;
                 }
@@ -405,11 +415,6 @@ fn expand_block(
             out.push(stmt);
         }
         return Ok(out);
-    }
-
-    let parsed = parse(&rendered);
-    if let Some(err) = parsed.diags.into_iter().next() {
-        return Err(err);
     }
     Ok(parsed.program.stmts)
 }
@@ -564,3 +569,82 @@ fn build_param_spec(p: &DslParamDef) -> Result<ParamSpec, Diagnostic> {
 
 #[allow(dead_code)]
 fn _unused_span(_: Span) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mln_plugin::PluginRegistry;
+
+    #[test]
+    fn expand_block_does_not_expand_body_placeholder_inside_arg() {
+        let def = DslBlockDef {
+            keyword: "risk".into(),
+            clauses: vec![],
+            expand: "template".into(),
+            template: Some("tag = {{arg}}\n{{body}}".into()),
+        };
+        let block = PluginBlock {
+            keyword: mln_lang::Ident {
+                name: "risk".into(),
+                span: Span::empty(0),
+            },
+            header: vec![Expr::Str("{{body}}".into(), Span::empty(0))],
+            body: vec![Stmt::Assign {
+                name: mln_lang::Ident {
+                    name: "x".into(),
+                    span: Span::empty(0),
+                },
+                value: Expr::Num {
+                    value: Decimal::ONE,
+                    pct: false,
+                    span: Span::empty(0),
+                },
+                span: Span::empty(0),
+            }],
+            span: Span::empty(0),
+        };
+        // Build a HygieneCtx indirectly through a minimal expand_program or helper.
+        let mut reg = PluginRegistry::new();
+        reg.install_plugin(PluginManifest {
+            id: "t".into(),
+            version: "1.0.0".into(),
+            content_hash: "0".into(),
+            capabilities: [Capability::RegisterDsl].into_iter().collect(),
+            optional: false,
+            default_value: None,
+        })
+        .unwrap();
+        let def_clone = def.clone();
+        reg.register_dsl(
+            "t",
+            DslRegistration {
+                blocks: vec![PluginBlockDef {
+                    keyword: "risk".into(),
+                    expander: Arc::new(move |b, h| expand_block(&def_clone, b, h)),
+                }],
+                ..DslRegistration::default()
+            },
+        )
+        .unwrap();
+        let prog = Program {
+            stmts: vec![Stmt::PluginBlock(block)],
+        };
+        let expanded = mln_plugin::expand_program(&prog, &reg);
+        assert!(expanded.diags.is_empty(), "{:?}", expanded.diags);
+        assert_eq!(expanded.program.stmts.len(), 2);
+        match &expanded.program.stmts[0] {
+            Stmt::Assign { name, value, .. } => {
+                assert_eq!(name.name, "tag");
+                assert_eq!(
+                    match value {
+                        Expr::Str(s, _) => s.as_str(),
+                        other => panic!("expected string literal, got {other:?}"),
+                    },
+                    "{{body}}",
+                    "arg containing {{{{body}}}} must not be substituted"
+                );
+            }
+            other => panic!("expected tag assign, got {other:?}"),
+        }
+    }
+}
