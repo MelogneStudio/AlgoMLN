@@ -98,9 +98,28 @@ enum CachedEntry {
     Error(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    symbol: String,
+    tf: &'static str,
+    from: Option<i64>,
+    to: Option<i64>,
+}
+
+impl CacheKey {
+    fn new(symbol: &str, tf: Timeframe, range: DateRange) -> Self {
+        Self {
+            symbol: symbol.to_string(),
+            tf: tf.as_str(),
+            from: range.from,
+            to: range.to,
+        }
+    }
+}
+
 struct LoadCompletion {
     request_id: u64,
-    symbol: String,
+    key: CacheKey,
     result: Result<Vec<Candle>, CandleLoadError>,
 }
 
@@ -108,13 +127,13 @@ struct LoadCompletion {
 pub struct LazyCandleManager {
     loader: Arc<dyn CandleLoader>,
     cache_capacity: usize,
-    cache: HashMap<String, CachedEntry>,
-    lru: VecDeque<String>,
+    cache: HashMap<CacheKey, CachedEntry>,
+    lru: VecDeque<CacheKey>,
     tx: Sender<LoadCompletion>,
     rx: Receiver<LoadCompletion>,
     next_request_id: u64,
     active_request_id: Option<u64>,
-    active_symbol: Option<String>,
+    active_key: Option<CacheKey>,
     status: CandleStatus,
 }
 
@@ -130,7 +149,7 @@ impl LazyCandleManager {
             rx,
             next_request_id: 1,
             active_request_id: None,
-            active_symbol: None,
+            active_key: None,
             status: CandleStatus::Idle,
         }
     }
@@ -140,11 +159,11 @@ impl LazyCandleManager {
     }
 
     pub fn active_symbol(&self) -> Option<&str> {
-        self.active_symbol.as_deref()
+        self.active_key.as_ref().map(|k| k.symbol.as_str())
     }
 
     pub fn clear_selection(&mut self) {
-        self.active_symbol = None;
+        self.active_key = None;
         self.active_request_id = None;
         self.status = CandleStatus::Idle;
     }
@@ -152,10 +171,11 @@ impl LazyCandleManager {
     /// Request candles for `symbol` restricted to `(tf, range)`.
     /// Uses the LRU cache on hit; otherwise spawns a background load.
     pub fn request(&mut self, symbol: &str, tf: Timeframe, range: DateRange) {
-        self.active_symbol = Some(symbol.to_string());
+        let key = CacheKey::new(symbol, tf, range);
+        self.active_key = Some(key.clone());
 
-        if let Some(entry) = self.cache.get(symbol).cloned() {
-            self.touch_lru(symbol);
+        if let Some(entry) = self.cache.get(&key).cloned() {
+            self.touch_lru(&key);
             self.active_request_id = None;
             self.status = match entry {
                 CachedEntry::Ready(_) => CandleStatus::Ready,
@@ -177,7 +197,7 @@ impl LazyCandleManager {
             let result = loader.load_symbol_candles(&sym, tf, range);
             let _ = tx.send(LoadCompletion {
                 request_id: req_id,
-                symbol: sym,
+                key,
                 result,
             });
         });
@@ -194,10 +214,10 @@ impl LazyCandleManager {
                 Err(CandleLoadError::Unavailable(_)) => CachedEntry::Unavailable,
                 Err(CandleLoadError::Error(msg)) => CachedEntry::Error(msg),
             };
-            self.insert_cache(done.symbol.clone(), entry.clone());
+            self.insert_cache(done.key.clone(), entry.clone());
 
             if self.active_request_id == Some(done.request_id)
-                && self.active_symbol.as_deref() == Some(done.symbol.as_str())
+                && self.active_key.as_ref() == Some(&done.key)
             {
                 self.status = match entry {
                     CachedEntry::Ready(_) => CandleStatus::Ready,
@@ -229,33 +249,156 @@ impl LazyCandleManager {
 
     /// Return cached candles for the currently active symbol when `status == Ready`.
     pub fn active_candles(&self) -> &[Candle] {
-        let Some(sym) = self.active_symbol.as_deref() else {
+        let Some(key) = self.active_key.as_ref() else {
             return &[];
         };
-        match self.cache.get(sym) {
+        match self.cache.get(key) {
             Some(CachedEntry::Ready(c)) => c.as_slice(),
             _ => &[],
         }
     }
 
     pub fn cached_symbols(&self) -> Vec<String> {
-        self.lru.iter().cloned().collect()
+        self.lru.iter().map(|k| k.symbol.clone()).collect()
     }
 
-    fn touch_lru(&mut self, symbol: &str) {
-        if let Some(pos) = self.lru.iter().position(|s| s == symbol) {
+    fn touch_lru(&mut self, key: &CacheKey) {
+        if let Some(pos) = self.lru.iter().position(|k| k == key) {
             self.lru.remove(pos);
         }
-        self.lru.push_back(symbol.to_string());
+        self.lru.push_back(key.clone());
     }
 
-    fn insert_cache(&mut self, symbol: String, entry: CachedEntry) {
-        if !self.cache.contains_key(&symbol) && self.cache.len() >= self.cache_capacity {
-            if let Some(oldest) = self.lru.pop_front() {
-                self.cache.remove(&oldest);
+    fn insert_cache(&mut self, key: CacheKey, entry: CachedEntry) {
+        if !self.cache.contains_key(&key) && self.cache.len() >= self.cache_capacity {
+            let evict_pos = self
+                .lru
+                .iter()
+                .position(|k| self.active_key.as_ref() != Some(k));
+            match evict_pos {
+                Some(pos) => {
+                    if let Some(oldest) = self.lru.remove(pos) {
+                        self.cache.remove(&oldest);
+                    }
+                }
+                None => {
+                    // Only the active entry is cached at capacity; drop this stale completion.
+                    if self.active_key.as_ref() != Some(&key) {
+                        return;
+                    }
+                }
             }
         }
-        self.cache.insert(symbol.clone(), entry);
-        self.touch_lru(&symbol);
+        self.cache.insert(key.clone(), entry);
+        self.touch_lru(&key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct KeyedMockLoader {
+        calls: Mutex<Vec<(String, Timeframe, DateRange)>>,
+        gate_b: Option<(Mutex<Option<mpsc::Receiver<()>>>, mpsc::Sender<()>)>,
+    }
+
+    impl CandleLoader for KeyedMockLoader {
+        fn load_symbol_candles(
+            &self,
+            symbol: &str,
+            tf: Timeframe,
+            range: DateRange,
+        ) -> Result<Vec<Candle>, CandleLoadError> {
+            self.calls.lock().unwrap().push((symbol.to_string(), tf, range));
+            if symbol == "B" {
+                if let Some((rx_lock, started_tx)) = &self.gate_b {
+                    let _ = started_tx.send(());
+                    if let Some(rx) = rx_lock.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(2));
+                    }
+                }
+            }
+            let close = match (symbol, tf, range.from) {
+                ("A", _, _) => 100.0,
+                ("B", _, _) => 200.0,
+                (_, Timeframe::M1, Some(1)) => 11.0,
+                (_, Timeframe::M1, Some(2)) => 12.0,
+                (_, Timeframe::D1, _) => 99.0,
+                _ => 50.0,
+            };
+            Ok(vec![Candle {
+                timestamp: 1_735_703_340,
+                open: close,
+                high: close,
+                low: close,
+                close,
+                volume: 10.0,
+            }])
+        }
+    }
+
+    #[test]
+    fn test_cache_distinguishes_timeframe_and_range() {
+        let loader = Arc::new(KeyedMockLoader {
+            calls: Mutex::new(Vec::new()),
+            gate_b: None,
+        });
+        let mut mgr = LazyCandleManager::new(loader.clone(), 4);
+
+        let r1 = DateRange { from: Some(1), to: Some(10) };
+        let r2 = DateRange { from: Some(2), to: Some(10) };
+
+        mgr.request("RELIANCE", Timeframe::M1, r1);
+        assert!(mgr.wait_until_settled(Duration::from_secs(2)));
+        assert_eq!(mgr.active_candles()[0].close, 11.0);
+
+        mgr.request("RELIANCE", Timeframe::D1, r1);
+        assert!(mgr.wait_until_settled(Duration::from_secs(2)));
+        assert_eq!(mgr.active_candles()[0].close, 99.0);
+
+        mgr.request("RELIANCE", Timeframe::M1, r2);
+        assert!(mgr.wait_until_settled(Duration::from_secs(2)));
+        assert_eq!(mgr.active_candles()[0].close, 12.0);
+
+        assert_eq!(loader.calls.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn test_stale_completion_does_not_evict_active_symbol_when_capacity_one() {
+        let (release_tx, release_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let loader = Arc::new(KeyedMockLoader {
+            calls: Mutex::new(Vec::new()),
+            gate_b: Some((Mutex::new(Some(release_rx)), started_tx)),
+        });
+        let mut mgr = LazyCandleManager::new(loader, 1);
+        let range = DateRange { from: Some(1), to: Some(10) };
+
+        // Start slow load for B, wait until B's worker thread is inside load_symbol_candles.
+        mgr.request("B", Timeframe::M1, range);
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Switch to A and wait until A is active & Ready (occupies the sole cache slot).
+        mgr.request("A", Timeframe::M1, range);
+        assert!(mgr.wait_until_settled(Duration::from_secs(2)));
+        assert_eq!(mgr.status(), &CandleStatus::Ready);
+        assert_eq!(mgr.active_candles()[0].close, 100.0);
+
+        // Release stale B and poll until it has been drained.
+        release_tx.send(()).unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            mgr.poll();
+            if mgr.active_candles().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(mgr.status(), &CandleStatus::Ready);
+        assert_eq!(mgr.active_candles().len(), 1);
+        assert_eq!(mgr.active_candles()[0].close, 100.0);
     }
 }
