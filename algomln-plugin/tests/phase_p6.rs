@@ -1013,3 +1013,61 @@ fn k01_to_k10_key_store_lifecycle_isolation_hmac_canary_and_uninstall() {
         .unwrap());
     let _ = ABI_ERR_PERMISSION_DENIED;
 }
+
+#[test]
+fn http_cancel_rejects_foreign_plugin_handle() {
+    let host = PluginHost::new(HostRuntimeConfig::default()).unwrap();
+    let cap = api_cap(vec!["api.example.com"], vec![443], vec!["GET"], vec![]);
+    let h = host
+        .api_access()
+        .allocate_handle("victim", &cap, RunMode::Live)
+        .unwrap();
+
+    let wat = format!(
+        r#"
+        (module
+          (import "algomln" "http_cancel" (func $cancel (param i64) (result i32)))
+          (memory (export "memory") 1)
+          (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+          (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 0))
+          (func (export "_algomln_free") (param i32 i32))
+          (func (export "try_cancel") (param i64) (result i64)
+            (i64.extend_i32_s (call $cancel (i64.const {h})))
+          )
+        )
+        "#
+    );
+    let wasm = wat::parse_str(&wat).unwrap();
+    let attacker = Manifest {
+        schema: 1,
+        plugin: PluginMeta {
+            id: "attacker".to_string(),
+            name: "Attacker".to_string(),
+            version: "1.0.0".to_string(),
+            description: None,
+            entrypoint: "plugin.wasm".to_string(),
+            sha256: None,
+            min_host: None,
+        },
+        capabilities: Capabilities {
+            api_access: Some(cap),
+            ..Capabilities::default()
+        },
+        config: Vec::new(),
+        limits: Limits::default(),
+        backtest: None,
+        dsl: Default::default(),
+        visual: Default::default(),
+    };
+    host.load_plugin(&attacker, &wasm).unwrap();
+
+    let rc = host
+        .call_operator_i64("attacker", "try_cancel", 0)
+        .unwrap();
+    assert_eq!(
+        rc,
+        i64::from(algomln_plugin::ABI_ERR_NOT_FOUND),
+        "attacker must not cancel victim's HTTP handle"
+    );
+    host.api_access().release_handle("victim", h);
+}

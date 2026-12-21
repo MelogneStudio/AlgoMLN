@@ -188,7 +188,7 @@ pub struct ApiAccessService {
     runtime: tokio::runtime::Runtime,
     next_handle: AtomicU64,
     plugins: Mutex<HashMap<String, PluginNetState>>,
-    cancelled: Mutex<HashMap<u64, bool>>,
+    cancelled: Mutex<HashMap<u64, (String, bool)>>,
 }
 
 impl ApiAccessService {
@@ -261,7 +261,10 @@ impl ApiAccessService {
         entry.in_flight += 1;
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.cancelled.lock().unwrap().insert(handle, false);
+        self.cancelled
+            .lock()
+            .unwrap()
+            .insert(handle, (plugin_id.to_string(), false));
         Ok(handle)
     }
 
@@ -276,14 +279,15 @@ impl ApiAccessService {
         }
     }
 
-    pub fn cancel(&self, handle: u64) -> bool {
+    pub fn cancel(&self, plugin_id: &str, handle: u64) -> bool {
         let mut c = self.cancelled.lock().unwrap();
-        if let Some(flag) = c.get_mut(&handle) {
-            *flag = true;
-            true
-        } else {
-            false
+        if let Some((owner, flag)) = c.get_mut(&handle) {
+            if owner == plugin_id {
+                *flag = true;
+                return true;
+            }
         }
+        false
     }
 
     /// Executes a validated HTTP request synchronously on the isolated HTTP runtime,
@@ -425,7 +429,7 @@ impl ApiAccessService {
                 .cancelled
                 .lock()
                 .ok()
-                .and_then(|c| c.get(&handle).copied())
+                .and_then(|c| c.get(&handle).map(|(_, f)| *f))
                 .unwrap_or(false)
             {
                 return Err(ApiAccessError::new(

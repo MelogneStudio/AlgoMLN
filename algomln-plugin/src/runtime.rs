@@ -2254,7 +2254,8 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                         let Ok(h) = u64::try_from(handle) else {
                             return ABI_ERR_INVALID_ARG;
                         };
-                        if caller.data().api_access.cancel(h) {
+                        let d = caller.data();
+                        if d.api_access.cancel(&d.plugin_id, h) {
                             ABI_OK
                         } else {
                             ABI_ERR_NOT_FOUND
