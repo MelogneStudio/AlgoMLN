@@ -31,11 +31,7 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("data"));
 
-    let cache_dir = if opts.contains_key("--data") {
-        data_dir.join("indices")
-    } else {
-        default_indices_cache_dir()
-    };
+    let cache_dir = indices_cache_dir(opts.get("--data").map(|s| std::path::Path::new(s.as_str())));
 
     let registry = IndexRegistry::load_with_cache_dir(Some(cache_dir.clone()));
 
@@ -180,5 +176,24 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         other => Err(format!("unknown index subcommand '{other}': use list, show, or refresh").into()),
+    }
+}
+
+pub(crate) fn indices_cache_dir(explicit_data_dir: Option<&std::path::Path>) -> PathBuf {
+    match explicit_data_dir {
+        Some(dir) => dir.join("indices"),
+        None => default_indices_cache_dir(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_indices_cache_dir_matches_default_when_data_omitted() {
+        let custom = std::path::Path::new("custom-data");
+        assert_eq!(indices_cache_dir(Some(custom)), custom.join("indices"));
+        assert_eq!(indices_cache_dir(None), default_indices_cache_dir());
     }
 }

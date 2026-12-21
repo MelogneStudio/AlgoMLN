@@ -150,7 +150,7 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let allow_unresolved = opts.contains_key("--allow-unresolved");
-    let indices_cache = data.join("indices");
+    let indices_cache = index_cli::indices_cache_dir(opts.get("--data").map(std::path::Path::new));
     let registry = algomln_data::IndexRegistry::load_with_cache_dir(Some(indices_cache));
     let resolver = algomln_data::TradeInResolver::new(&registry);
 

@@ -74,7 +74,8 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             cat.refresh_instruments(&parsed.universe, Utc::now().timestamp())?;
 
             let allow_unresolved = opts.contains_key("--allow-unresolved");
-            let indices_cache = root.join("indices");
+            let indices_cache =
+                crate::index_cli::indices_cache_dir(opts.get("--data").map(std::path::Path::new));
             let registry = algomln_data::IndexRegistry::load_with_cache_dir(Some(indices_cache));
             let resolver = algomln_data::TradeInResolver::new(&registry);
 
