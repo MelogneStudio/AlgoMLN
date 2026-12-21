@@ -4,7 +4,9 @@ use sha2::{Digest, Sha256};
 
 use crate::error::Diagnostic;
 use crate::loader::emit_combination_warnings;
-use crate::manifest::{BacktestSupport, Manifest, ReadScope, SkipDefault};
+use crate::manifest::{
+    BacktestSupport, FaultAction, HostCeilings, Manifest, ReadScope, SkipDefault,
+};
 
 const QUARANTINE_WINDOW_MS: i64 = 10 * 60 * 1000;
 const QUARANTINE_THRESHOLD: usize = 3;
@@ -465,6 +467,12 @@ pub fn check_update_consent(old: &Manifest, new: &Manifest) -> Result<ConsentDec
 
     if oc.dsl_extend.is_none() && nc.dsl_extend.is_some() {
         reasons.push("added capability `dsl_extend`".to_string());
+    } else if let (Some(o), Some(n)) = (&oc.dsl_extend, &nc.dsl_extend) {
+        if n.names.iter().any(|x| !o.names.contains(x))
+            || n.aliases.iter().any(|x| !o.aliases.contains(x))
+        {
+            reasons.push("expanded `dsl_extend` names or aliases".to_string());
+        }
     }
 
     if oc.api_access.is_none() && nc.api_access.is_some() {
@@ -497,18 +505,21 @@ pub fn check_update_consent(old: &Manifest, new: &Manifest) -> Result<ConsentDec
             || n.max_open_orders > o.max_open_orders
             || (n.symbols.is_empty() && !o.symbols.is_empty())
             || n.symbols.iter().any(|s| !o.symbols.contains(s))
+            || (o.on_fault == FaultAction::AlertOnly && n.on_fault == FaultAction::Flatten)
         {
             reasons.push("raised `execute` limits".to_string());
         }
     }
 
-    // Check [limits] increases as well.
+    // Check [limits] increases, resolving omitted values to default host ceilings.
     let ol = &old.limits;
     let nl = &new.limits;
-    if nl.memory_mb > ol.memory_mb
-        || nl.op_ms > ol.op_ms
-        || nl.event_ms > ol.event_ms
-        || nl.lifecycle_ms > ol.lifecycle_ms
+    let ceilings = HostCeilings::default();
+    if nl.memory_mb.unwrap_or(ceilings.memory_mb) > ol.memory_mb.unwrap_or(ceilings.memory_mb)
+        || nl.op_ms.unwrap_or(ceilings.op_ms) > ol.op_ms.unwrap_or(ceilings.op_ms)
+        || nl.event_ms.unwrap_or(ceilings.event_ms) > ol.event_ms.unwrap_or(ceilings.event_ms)
+        || nl.lifecycle_ms.unwrap_or(ceilings.lifecycle_ms)
+            > ol.lifecycle_ms.unwrap_or(ceilings.lifecycle_ms)
     {
         reasons.push("raised resource limits".to_string());
     }
@@ -584,4 +595,116 @@ pub struct PluginStats {
     pub queue_depth: usize,
     pub memory_high_water_bytes: usize,
     pub total_time_ns: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{Capabilities, DslExtendCap, ExecuteCap, FaultAction, Limits, PluginMeta};
+
+    fn base_manifest(caps: Capabilities, limits: Limits) -> Manifest {
+        Manifest {
+            schema: 1,
+            plugin: PluginMeta {
+                id: "p1".into(),
+                name: "P1".into(),
+                version: "1.0.0".into(),
+                description: None,
+                entrypoint: "p.wasm".into(),
+                sha256: None,
+                min_host: None,
+            },
+            capabilities: caps,
+            config: Vec::new(),
+            limits,
+            backtest: None,
+            dsl: Default::default(),
+            visual: Default::default(),
+        }
+    }
+
+    #[test]
+    fn update_consent_resolves_none_limits_and_checks_on_fault_and_dsl_extend() {
+        // Tightening None (host ceiling 20) -> Some(10) must be allowed silently.
+        let m_none = base_manifest(Capabilities::default(), Limits::default());
+        let m_10 = base_manifest(
+            Capabilities::default(),
+            Limits {
+                op_ms: Some(10),
+                ..Limits::default()
+            },
+        );
+        assert_eq!(
+            check_update_consent(&m_none, &m_10),
+            Ok(ConsentDecision::AllowedSilently)
+        );
+
+        // Raising Some(5) -> None (back to host ceiling 20) must require consent.
+        let m_5 = base_manifest(
+            Capabilities::default(),
+            Limits {
+                op_ms: Some(5),
+                ..Limits::default()
+            },
+        );
+        assert_eq!(check_update_consent(&m_5, &m_none).unwrap_err().code, "PL0904");
+
+        // execute.on_fault widening AlertOnly -> Flatten must require consent.
+        let ex_alert = Capabilities {
+            execute: Some(ExecuteCap {
+                max_order_qty: 10,
+                max_notional_paise: 1_000_000,
+                max_orders_per_min: 10,
+                max_open_orders: 10,
+                symbols: vec!["INFY".into()],
+                on_fault: FaultAction::AlertOnly,
+            }),
+            ..Capabilities::default()
+        };
+        let ex_flat = Capabilities {
+            execute: Some(ExecuteCap {
+                max_order_qty: 10,
+                max_notional_paise: 1_000_000,
+                max_orders_per_min: 10,
+                max_open_orders: 10,
+                symbols: vec!["INFY".into()],
+                on_fault: FaultAction::Flatten,
+            }),
+            ..Capabilities::default()
+        };
+        assert_eq!(
+            check_update_consent(
+                &base_manifest(ex_alert, Limits::default()),
+                &base_manifest(ex_flat, Limits::default()),
+            )
+            .unwrap_err()
+            .code,
+            "PL0904"
+        );
+
+        // Adding names/aliases to existing dsl_extend must require consent.
+        let dsl_old = Capabilities {
+            dsl_extend: Some(DslExtendCap {
+                names: vec!["p1.a".into()],
+                aliases: vec![],
+            }),
+            ..Capabilities::default()
+        };
+        let dsl_new = Capabilities {
+            dsl_extend: Some(DslExtendCap {
+                names: vec!["p1.a".into(), "p1.b".into()],
+                aliases: vec![],
+            }),
+            ..Capabilities::default()
+        };
+        assert_eq!(
+            check_update_consent(
+                &base_manifest(dsl_old, Limits::default()),
+                &base_manifest(dsl_new, Limits::default()),
+            )
+            .unwrap_err()
+            .code,
+            "PL0904"
+        );
+    }
 }
