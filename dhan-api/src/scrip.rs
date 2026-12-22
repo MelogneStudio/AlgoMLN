@@ -126,6 +126,11 @@ pub fn parse_scrip_master_detailed<R: std::io::Read>(
                 .ok_or_else(|| ApiError::Malformed("missing TICK_SIZE in record".into()))?
                 .parse()
                 .map_err(|_| ApiError::Malformed("invalid TICK_SIZE".into()))?;
+            if !raw.is_finite() || raw <= 0.0 || raw > i64::MAX as f64 {
+                return Err(ApiError::Malformed(
+                    "TICK_SIZE must be finite positive paise".into(),
+                ));
+            }
             let paise = raw.round() as i64;
             let lot_raw: f64 = r
                 .get(lot)

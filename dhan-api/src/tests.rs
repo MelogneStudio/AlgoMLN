@@ -294,6 +294,20 @@ fn scrip_master_rejects_fractional_lots() {
 }
 
 #[test]
+fn scrip_master_rejects_non_finite_tick_size() {
+    for bad in ["inf", "-inf", "NaN"] {
+        let csv = format!(
+            "{DETAILED_HEADER}\
+             NSE,E,1,INE1,EQUITY,,RELIANCE,RELIANCE LTD,Reliance,ES,EQ,1.0,,,,{bad},,,,,,,,,,,,,,,\n"
+        );
+        assert!(
+            matches!(parse_scrip_master(csv.as_bytes()), Err(ApiError::Malformed(_))),
+            "expected Malformed for TICK_SIZE={bad}"
+        );
+    }
+}
+
+#[test]
 fn equity_fno_flag_set_by_futstk_or_optstk() {
     let csv = format!(
         "{DETAILED_HEADER}\

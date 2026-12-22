@@ -175,7 +175,14 @@ pub fn ltt_to_utc_seconds(ltt: i32) -> i64 {
 /// Example: 1300.8 arrives as 1300.800048828125 -> 130080 paise.
 #[inline]
 pub fn ltp_to_paise(ltp: f32) -> i64 {
-    (ltp as f64 * 100.0).round() as i64
+    if !ltp.is_finite() || ltp <= 0.0 {
+        return 0;
+    }
+    let scaled = ltp as f64 * 100.0;
+    if !scaled.is_finite() || scaled > i64::MAX as f64 {
+        return 0;
+    }
+    scaled.round() as i64
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,6 +241,10 @@ mod tests {
         assert_eq!(ltp_to_paise(1344.8), 134480);
         assert_eq!(ltp_to_paise(0.05), 5);
         assert_eq!(ltp_to_paise(10.005), 1001);
+        assert_eq!(ltp_to_paise(f32::NAN), 0);
+        assert_eq!(ltp_to_paise(f32::INFINITY), 0);
+        assert_eq!(ltp_to_paise(f32::NEG_INFINITY), 0);
+        assert_eq!(ltp_to_paise(-12.5), 0);
     }
 
     #[test]

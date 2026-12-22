@@ -45,23 +45,59 @@ impl TokenProvider for KeychainEnvTokenProvider {
                 }
             }
         }
-        env::var(&self.variable)
+        let token = env::var(&self.variable)
             .map(|s| s.trim().to_string())
             .map_err(|_| {
                 ApiError::Auth("Dhan token missing from OS keychain and DHAN_ACCESS_TOKEN".into())
-            })
+            })?;
+        if token.is_empty() {
+            return Err(ApiError::Auth(
+                "Dhan token is empty/whitespace in DHAN_ACCESS_TOKEN".into(),
+            ));
+        }
+        Ok(token)
     }
 }
 
 impl TokenProvider for EnvTokenProvider {
     fn access_token(&self) -> Result<String, ApiError> {
-        env::var(&self.variable)
+        let token = env::var(&self.variable)
             .map(|s| s.trim().to_string())
             .map_err(|_| {
                 ApiError::Auth(
                     "missing access token; set DHAN_ACCESS_TOKEN or configure an OS keychain provider"
                         .into(),
                 )
-            })
+            })?;
+        if token.is_empty() {
+            return Err(ApiError::Auth(
+                "access token is empty/whitespace; set DHAN_ACCESS_TOKEN or configure an OS keychain provider"
+                    .into(),
+            ));
+        }
+        Ok(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_token_provider_rejects_whitespace_only() {
+        let var = "ALGOMLN_TEST_EMPTY_DHAN_TOKEN";
+        env::set_var(var, "   \r\n\t  ");
+        let env_provider = EnvTokenProvider {
+            variable: var.into(),
+        };
+        assert!(matches!(env_provider.access_token(), Err(ApiError::Auth(_))));
+
+        let kc_provider = KeychainEnvTokenProvider {
+            service: "algomln-nonexistent-test-service".into(),
+            account: "nonexistent-account".into(),
+            variable: var.into(),
+        };
+        assert!(matches!(kc_provider.access_token(), Err(ApiError::Auth(_))));
+        env::remove_var(var);
     }
 }
