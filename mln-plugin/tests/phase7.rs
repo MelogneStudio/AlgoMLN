@@ -575,3 +575,96 @@ fn duplicate_names_within_single_registration_rejected_e0700() {
         .expect_err("duplicate suffix within same DslRegistration must be rejected");
     assert_eq!(err.code, "E0700");
 }
+
+#[test]
+fn recursive_plugin_expanders_hit_depth_limit() {
+    static EMPTY_PARAMS: &[ParamSpec] = &[];
+    let mut reg = PluginRegistry::new();
+    reg.install_plugin(manifest("loop", "1.0.0", "h1", &[Capability::RegisterDsl]))
+        .unwrap();
+    reg.register_dsl(
+        "loop",
+        DslRegistration {
+            suffixes: vec![PluginSuffix {
+                suffix: "rec".to_string(),
+                expander: Arc::new(|value, span| {
+                    Ok(Expr::NumSuffix {
+                        value,
+                        suffix: "rec".to_string(),
+                        span,
+                    })
+                }),
+            }],
+            comparators: vec![PluginComparator {
+                name: "self_cmp".to_string(),
+                expander: Arc::new(|lhs, rhs, _, span| {
+                    Ok(ExpandedExpr::pure(Expr::Compare {
+                        first: Box::new(lhs),
+                        rest: vec![(
+                            CompareOp::Named(Ident {
+                                name: "self_cmp".to_string(),
+                                span,
+                            }),
+                            rhs,
+                        )],
+                        span,
+                    }))
+                }),
+            }],
+            operators: vec![PluginOperator {
+                namespace: "kit".to_string(),
+                spec: OpSpec {
+                    name: "self_op",
+                    params: EMPTY_PARAMS,
+                    ret: ReturnTy::Num,
+                    warmup: WarmupRule::Fixed(0),
+                    state_bytes: 0,
+                    cost: CostClass::Constant,
+                    nan_rule: NanRule::Propagate,
+                    backtest_support: BacktestSupport::Full,
+                    doc_example: "kit.self_op()",
+                    fixture_path: "",
+                },
+                expander: Arc::new(|_, _, span| {
+                    Ok(ExpandedExpr::pure(Expr::Call {
+                        callee: Box::new(Expr::Attr {
+                            base: Box::new(Expr::Name(Ident {
+                                name: "kit".to_string(),
+                                span,
+                            })),
+                            name: Ident {
+                                name: "self_op".to_string(),
+                                span,
+                            },
+                            span,
+                        }),
+                        args: vec![],
+                        span,
+                    }))
+                }),
+            }],
+            blocks: vec![PluginBlockDef {
+                keyword: "self_blk".to_string(),
+                expander: Arc::new(|blk, _| Ok(vec![Stmt::PluginBlock(blk.clone())])),
+            }],
+        },
+    )
+    .unwrap();
+
+    let ext = reg.syntax_extensions();
+    for src in [
+        "entry = 10rec > 0\nexit = false\n",
+        "entry = close self_cmp open\nexit = false\n",
+        "entry = kit.self_op() > 0\nexit = false\n",
+        "self_blk:\n    x = 1\nentry = false\nexit = false\n",
+    ] {
+        let parsed = parse_with_extensions(src, &ext);
+        assert!(parsed.diags.is_empty(), "{src}: {:?}", parsed.diags);
+        let expanded = expand_program(&parsed.program, &reg);
+        assert!(
+            expanded.diags.iter().any(|d| d.code == "E0702"),
+            "expected E0702 for `{src}`, got {:?}",
+            expanded.diags
+        );
+    }
+}
