@@ -1,3 +1,18 @@
+[advisories]
+ignore = [
+    # Unmaintained upstream notices tracked until chrono/chrono-tz migration.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; widely used across workspace, tracked for migration" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained; tracked alongside chrono migration" },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
 [licenses]
 confidence-threshold = 0.8
 
@@ -13,4 +28,10 @@ allow = [
     "0BSD",
     "Unlicense",
     "BSL-1.0",
+    "LicenseRef-AlgoMLN-NonCommercial-2.0",
 ]
+
+[[licenses.clarify]]
+name = "algomln"
+expression = "LicenseRef-AlgoMLN-NonCommercial-2.0"
+license-files = [{ path = "LICENSE", hash = 0x15052dc3 }]
