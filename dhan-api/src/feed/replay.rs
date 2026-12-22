@@ -15,7 +15,7 @@ struct FrameLine {
 }
 
 fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    if !hex.is_ascii() || hex.len() % 2 != 0 {
         return None;
     }
     (0..hex.len())
@@ -287,5 +287,12 @@ mod tests {
         assert_eq!(source.next(), None);
         assert_eq!(source.dropped_duplicates, 1);
         assert_eq!(source.total_frames, 4);
+    }
+
+    #[test]
+    fn hex_to_bytes_rejects_multibyte_utf8_without_panicking() {
+        assert_eq!(hex_to_bytes("é"), None);
+        assert_eq!(hex_to_bytes("aé"), None);
+        assert_eq!(hex_to_bytes("0210"), Some(vec![0x02, 0x10]));
     }
 }
