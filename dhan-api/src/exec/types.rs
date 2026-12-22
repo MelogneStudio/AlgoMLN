@@ -123,12 +123,23 @@ pub const LIVE_BASE_URL: &str = "https://api.dhan.co/v2";
 pub const SANDBOX_BASE_URL: &str = "https://sandbox.dhan.co/v2";
 pub const LIVE_ORDER_UPDATE_WS: &str = "wss://api-order-update.dhan.co";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ModeConfig {
     pub mode: ExecutionMode,
     pub base_url: String,
     pub token: Option<String>,
     pub live_trading_acknowledged: bool,
+}
+
+impl std::fmt::Debug for ModeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModeConfig")
+            .field("mode", &self.mode)
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("live_trading_acknowledged", &self.live_trading_acknowledged)
+            .finish()
+    }
 }
 
 impl ModeConfig {
@@ -202,5 +213,33 @@ impl ModeConfig {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_config_debug_redacts_token() {
+        let secret = "super-secret-jwt-token-xyz";
+        let cfg = ModeConfig {
+            mode: ExecutionMode::Live,
+            base_url: LIVE_BASE_URL.to_string(),
+            token: Some(secret.to_string()),
+            live_trading_acknowledged: true,
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains(secret), "Debug leaked token: {dbg}");
+        assert!(dbg.contains("[REDACTED]"), "Debug missing [REDACTED]: {dbg}");
+
+        let dry = ModeConfig {
+            mode: ExecutionMode::Dry,
+            base_url: "dry://local".to_string(),
+            token: None,
+            live_trading_acknowledged: false,
+        };
+        let dry_dbg = format!("{dry:?}");
+        assert!(dry_dbg.contains("None"), "Expected None for absent token: {dry_dbg}");
     }
 }

@@ -1210,4 +1210,26 @@ mod tests {
             ExitLoopPhase::Reconciling
         );
     }
+
+    #[test]
+    fn port_config_debug_redacts_token() {
+        let secret = "super-secret-port-token-abc";
+        let cfg = DhanExecutionPortConfig {
+            client_id: "1000000000".into(),
+            mode_config: ModeConfig {
+                mode: ExecutionMode::Live,
+                base_url: "https://api.dhan.co/v2".into(),
+                token: Some(secret.into()),
+                live_trading_acknowledged: true,
+            },
+            risk_config: RiskRailsConfig::default(),
+            wal_path: None,
+            tick_sizes_paise: BTreeMap::new(),
+            run_tag: "REDACT".into(),
+            exit_replace_config: ExitReplaceConfig::default(),
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains(secret), "Debug leaked token: {dbg}");
+        assert!(dbg.contains("[REDACTED]"), "Debug missing [REDACTED]: {dbg}");
+    }
 }
