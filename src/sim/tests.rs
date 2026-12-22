@@ -955,3 +955,24 @@ use crate::{
         assert_eq!(src.opens.load(Ordering::SeqCst), 1);
         assert_eq!(r.fills.len(), 1);
     }
+
+    #[test]
+    fn broker_max_latency_does_not_overflow_due_tick() {
+        let mut b = SimBroker::new(vec!["ABC".into()]);
+        b.latency = u64::MAX;
+        // Advance tick to 1 so tick + u64::MAX would overflow/wrap without saturating_add.
+        b.on_candle_open(&BTreeMap::from([("ABC".into(), candle(1, 10.0, 10.0))]));
+        b.submit(&OrderRequest {
+            client_order_id: "max-lat".into(),
+            symbol: "ABC".into(),
+            side: Side::Buy,
+            qty: 1,
+            reason: OrderReason::Rule("r".into()),
+            ref_price: 10.0,
+            decided_at: 1,
+        })
+        .unwrap();
+        b.on_candle_open(&BTreeMap::from([("ABC".into(), candle(2, 10.0, 10.0))]));
+        assert!(b.drain_events().is_empty());
+        assert_eq!(b.pending_count(), 1);
+    }

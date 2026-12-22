@@ -613,9 +613,6 @@ fn run_internal(
         "git_commit": commit,
         "source_stats": source_stats
     });
-    if std::env::var_os("ALGOMLN_BENCHMARK").is_none() {
-        eprintln!("source fingerprint: {}", fp.0);
-    }
     let trades = derive_trades(&fills);
     trader_time += t_trader_end.elapsed();
     Ok(RunResult {

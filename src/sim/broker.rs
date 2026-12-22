@@ -170,7 +170,7 @@ impl ExecutionPort for SimBroker {
             PendingOrder {
                 req: r.clone(),
                 remaining: r.qty,
-                due: tick + self.latency.max(1),
+                due: tick.saturating_add(self.latency.max(1)),
                 acked: false,
                 notional_filled_paise: 0,
                 fees_charged_paise: 0,
