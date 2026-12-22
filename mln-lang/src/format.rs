@@ -2,9 +2,9 @@ use std::fmt::Write;
 
 use crate::ast::{
     BinOp, Def, EventSpec, Expr, GuardSpec, OnBlock, PluginBlock, PortfolioBlock, Program,
-    ScoreBlock, ScoreStmt, StateDecl, StateReset, Stmt, UnOp, WhileBlock,
+    ScoreBlock, ScoreStmt, StateDecl, StateReset, Stmt, Timeframe, UnOp, WhileBlock,
 };
-use crate::diag::{line_col, Diagnostic};
+use crate::diag::Diagnostic;
 use crate::ext::SyntaxExtensions;
 use crate::parser::parse_with_extensions;
 
@@ -40,8 +40,9 @@ pub fn format_source_with_extensions(
         return Err(parsed.diags);
     }
     let comments = extract_comments(src);
+    let line_starts = compute_line_starts(src);
     let mut ctx = CommentFormatter {
-        src,
+        line_starts,
         comments,
         idx: 0,
         out: String::new(),
@@ -111,14 +112,28 @@ fn extract_comments(src: &str) -> Vec<CommentEntry> {
     out
 }
 
-struct CommentFormatter<'a> {
-    src: &'a str,
+fn compute_line_starts(src: &str) -> Vec<u32> {
+    let mut starts = vec![0u32];
+    for (i, &b) in src.as_bytes().iter().enumerate() {
+        if b == b'\n' {
+            starts.push((i + 1) as u32);
+        }
+    }
+    starts
+}
+
+struct CommentFormatter {
+    line_starts: Vec<u32>,
     comments: Vec<CommentEntry>,
     idx: usize,
     out: String,
 }
 
-impl<'a> CommentFormatter<'a> {
+impl CommentFormatter {
+    fn line_of(&self, offset: u32) -> u32 {
+        self.line_starts.partition_point(|&s| s <= offset) as u32
+    }
+
     fn emit_leading_comments_before(&mut self, offset: u32, indent: usize) {
         while let Some(c) = self.comments.get(self.idx) {
             if c.offset >= offset {
@@ -152,7 +167,7 @@ impl<'a> CommentFormatter<'a> {
     fn format_stmt(&mut self, stmt: &Stmt, indent: usize) {
         let span = stmt.span();
         self.emit_leading_comments_before(span.start, indent);
-        let (start_line, _) = line_col(self.src, span.start);
+        let start_line = self.line_of(span.start);
 
         match stmt {
             Stmt::Assign { .. } => {
@@ -176,7 +191,7 @@ impl<'a> CommentFormatter<'a> {
                 self.out.push('\n');
 
                 self.emit_leading_comments_before(state.init.span().start, indent + 1);
-                let (init_line, _) = line_col(self.src, state.init.span().start);
+                let init_line = self.line_of(state.init.span().start);
                 push_indent(&mut self.out, indent + 1);
                 self.out.push_str("init = ");
                 format_expr(&state.init, 0, &mut self.out);
@@ -190,7 +205,7 @@ impl<'a> CommentFormatter<'a> {
                     match reset {
                         StateReset::Expr(e) => {
                             self.emit_leading_comments_before(e.span().start, indent + 1);
-                            let (r_line, _) = line_col(self.src, e.span().start);
+                            let r_line = self.line_of(e.span().start);
                             push_indent(&mut self.out, indent + 1);
                             self.out.push_str("reset = ");
                             format_expr(e, 0, &mut self.out);
@@ -216,8 +231,7 @@ impl<'a> CommentFormatter<'a> {
                                 StateReset::Exit => "reset = exit",
                                 StateReset::Expr(_) => unreachable!(),
                             });
-                            let (reset_line, _) =
-                                line_col(self.src, state.span.end.saturating_sub(1));
+                            let reset_line = self.line_of(state.span.end.saturating_sub(1));
                             if let Some(inline) = self.take_inline_comment_on_line(reset_line) {
                                 self.out.push_str("  ");
                                 self.out.push_str(&inline);
@@ -242,7 +256,7 @@ impl<'a> CommentFormatter<'a> {
                 ] {
                     if let Some(e) = expr_opt {
                         self.emit_leading_comments_before(e.span().start, indent + 1);
-                        let (e_line, _) = line_col(self.src, e.span().start);
+                        let e_line = self.line_of(e.span().start);
                         push_indent(&mut self.out, indent + 1);
                         self.out.push_str(kw);
                         format_expr(e, 0, &mut self.out);
@@ -288,7 +302,7 @@ impl<'a> CommentFormatter<'a> {
                     self.format_stmt(s, indent + 1);
                 }
                 self.emit_leading_comments_before(def.ret.span().start, indent + 1);
-                let (ret_line, _) = line_col(self.src, def.ret.span().start);
+                let ret_line = self.line_of(def.ret.span().start);
                 push_indent(&mut self.out, indent + 1);
                 self.out.push_str("return ");
                 format_expr(&def.ret, 0, &mut self.out);
@@ -354,7 +368,7 @@ impl<'a> CommentFormatter<'a> {
                         | ScoreStmt::Error(span) => *span,
                     };
                     self.emit_leading_comments_before(s_span.start, indent + 1);
-                    let (s_line, _) = line_col(self.src, s_span.start);
+                    let s_line = self.line_of(s_span.start);
                     format_score_stmt(s, indent + 1, &mut self.out);
                     if let Some(inline) = self.take_inline_comment_on_line(s_line) {
                         if self.out.ends_with('\n') {
@@ -610,123 +624,144 @@ fn expr_prec(expr: &Expr) -> u8 {
 }
 
 fn format_expr(expr: &Expr, min_prec: u8, out: &mut String) {
-    let prec = expr_prec(expr);
-    let need_parens = prec < min_prec;
-    if need_parens {
-        out.push('(');
+    enum FmtItem<'a> {
+        Expr(&'a Expr, u8),
+        Str(&'a str),
+        Char(char),
+        AtSuffix(&'a Timeframe),
     }
-    match expr {
-        Expr::Num { value, pct, .. } => {
-            let _ = write!(out, "{}", value.normalize());
-            if *pct {
-                out.push('%');
+
+    let mut stack = vec![FmtItem::Expr(expr, min_prec)];
+    while let Some(item) = stack.pop() {
+        match item {
+            FmtItem::Str(s) => out.push_str(s),
+            FmtItem::Char(c) => out.push(c),
+            FmtItem::AtSuffix(tf) => {
+                let _ = write!(out, "@{}{}", tf.n, tf.unit);
             }
-        }
-        Expr::NumSuffix { value, suffix, .. } => {
-            let _ = write!(out, "{}{}", value.normalize(), suffix);
-        }
-        Expr::Timeframe(tf) => {
-            let _ = write!(out, "{}{}", tf.n, tf.unit);
-        }
-        Expr::Str(s, _) => {
-            out.push('"');
-            for ch in s.chars() {
-                match ch {
-                    '\\' => out.push_str("\\\\"),
-                    '"' => out.push_str("\\\""),
-                    '\n' => out.push_str("\\n"),
-                    '\t' => out.push_str("\\t"),
-                    _ => out.push(ch),
+            FmtItem::Expr(e, mp) => {
+                let prec = expr_prec(e);
+                let need_parens = prec < mp;
+                if need_parens {
+                    out.push('(');
+                    stack.push(FmtItem::Char(')'));
+                }
+                match e {
+                    Expr::Num { value, pct, .. } => {
+                        let _ = write!(out, "{}", value.normalize());
+                        if *pct {
+                            out.push('%');
+                        }
+                    }
+                    Expr::NumSuffix { value, suffix, .. } => {
+                        let _ = write!(out, "{}{}", value.normalize(), suffix);
+                    }
+                    Expr::Timeframe(tf) => {
+                        let _ = write!(out, "{}{}", tf.n, tf.unit);
+                    }
+                    Expr::Str(s, _) => {
+                        out.push('"');
+                        for ch in s.chars() {
+                            match ch {
+                                '\\' => out.push_str("\\\\"),
+                                '"' => out.push_str("\\\""),
+                                '\n' => out.push_str("\\n"),
+                                '\t' => out.push_str("\\t"),
+                                _ => out.push(ch),
+                            }
+                        }
+                        out.push('"');
+                    }
+                    Expr::Bool(b, _) => out.push_str(if *b { "true" } else { "false" }),
+                    Expr::Name(id) => out.push_str(&id.name),
+                    Expr::Unary { op, e: inner, .. } => {
+                        match op {
+                            UnOp::Neg => out.push('-'),
+                            UnOp::Pos => out.push('+'),
+                        }
+                        stack.push(FmtItem::Expr(inner, 8));
+                    }
+                    Expr::Binary { op, l, r, .. } => {
+                        let (sym, left_p, right_p) = match op {
+                            BinOp::Add => (" + ", 6, 7),
+                            BinOp::Sub => (" - ", 6, 7),
+                            BinOp::Mul => (" * ", 7, 8),
+                            BinOp::Div => (" / ", 7, 8),
+                            BinOp::Pow => (" ** ", 10, 8),
+                        };
+                        stack.push(FmtItem::Expr(r, right_p));
+                        stack.push(FmtItem::Str(sym));
+                        stack.push(FmtItem::Expr(l, left_p));
+                    }
+                    Expr::Compare { first, rest, .. } => {
+                        for (op, rhs) in rest.iter().rev() {
+                            stack.push(FmtItem::Expr(rhs, 6));
+                            stack.push(FmtItem::Char(' '));
+                            stack.push(FmtItem::Str(op.as_str()));
+                            stack.push(FmtItem::Char(' '));
+                        }
+                        stack.push(FmtItem::Expr(first, 6));
+                    }
+                    Expr::Not(inner, _) => {
+                        out.push_str("not ");
+                        stack.push(FmtItem::Expr(inner, 4));
+                    }
+                    Expr::And(l, r, _) => {
+                        stack.push(FmtItem::Expr(r, 4));
+                        stack.push(FmtItem::Str(" and "));
+                        stack.push(FmtItem::Expr(l, 3));
+                    }
+                    Expr::Or(l, r, _) => {
+                        stack.push(FmtItem::Expr(r, 3));
+                        stack.push(FmtItem::Str(" or "));
+                        stack.push(FmtItem::Expr(l, 2));
+                    }
+                    Expr::IfElse {
+                        cond,
+                        then,
+                        otherwise,
+                        ..
+                    } => {
+                        stack.push(FmtItem::Expr(otherwise, 1));
+                        stack.push(FmtItem::Str(" else "));
+                        stack.push(FmtItem::Expr(cond, 2));
+                        stack.push(FmtItem::Str(" if "));
+                        stack.push(FmtItem::Expr(then, 2));
+                    }
+                    Expr::Call { callee, args, .. } => {
+                        stack.push(FmtItem::Char(')'));
+                        for (i, arg) in args.iter().enumerate().rev() {
+                            stack.push(FmtItem::Expr(&arg.value, 0));
+                            if let Some(name) = &arg.name {
+                                stack.push(FmtItem::Str(" = "));
+                                stack.push(FmtItem::Str(&name.name));
+                            }
+                            if i > 0 {
+                                stack.push(FmtItem::Str(", "));
+                            }
+                        }
+                        stack.push(FmtItem::Char('('));
+                        stack.push(FmtItem::Expr(callee, 10));
+                    }
+                    Expr::Index { base, index, .. } => {
+                        stack.push(FmtItem::Char(']'));
+                        stack.push(FmtItem::Expr(index, 0));
+                        stack.push(FmtItem::Char('['));
+                        stack.push(FmtItem::Expr(base, 10));
+                    }
+                    Expr::Attr { base, name, .. } => {
+                        stack.push(FmtItem::Str(&name.name));
+                        stack.push(FmtItem::Char('.'));
+                        stack.push(FmtItem::Expr(base, 10));
+                    }
+                    Expr::At { base, tf, .. } => {
+                        stack.push(FmtItem::AtSuffix(tf));
+                        stack.push(FmtItem::Expr(base, 10));
+                    }
+                    Expr::Error(_) => {}
                 }
             }
-            out.push('"');
         }
-        Expr::Bool(b, _) => out.push_str(if *b { "true" } else { "false" }),
-        Expr::Name(id) => out.push_str(&id.name),
-        Expr::Unary { op, e, .. } => {
-            match op {
-                UnOp::Neg => out.push('-'),
-                UnOp::Pos => out.push('+'),
-            }
-            format_expr(e, 8, out);
-        }
-        Expr::Binary { op, l, r, .. } => {
-            let (sym, left_p, right_p) = match op {
-                BinOp::Add => (" + ", 6, 7),
-                BinOp::Sub => (" - ", 6, 7),
-                BinOp::Mul => (" * ", 7, 8),
-                BinOp::Div => (" / ", 7, 8),
-                BinOp::Pow => (" ** ", 10, 8),
-            };
-            format_expr(l, left_p, out);
-            out.push_str(sym);
-            format_expr(r, right_p, out);
-        }
-        Expr::Compare { first, rest, .. } => {
-            format_expr(first, 6, out);
-            for (op, rhs) in rest {
-                let _ = write!(out, " {} ", op.as_str());
-                format_expr(rhs, 6, out);
-            }
-        }
-        Expr::Not(e, _) => {
-            out.push_str("not ");
-            format_expr(e, 4, out);
-        }
-        Expr::And(l, r, _) => {
-            format_expr(l, 3, out);
-            out.push_str(" and ");
-            format_expr(r, 4, out);
-        }
-        Expr::Or(l, r, _) => {
-            format_expr(l, 2, out);
-            out.push_str(" or ");
-            format_expr(r, 3, out);
-        }
-        Expr::IfElse {
-            cond,
-            then,
-            otherwise,
-            ..
-        } => {
-            format_expr(then, 2, out);
-            out.push_str(" if ");
-            format_expr(cond, 2, out);
-            out.push_str(" else ");
-            format_expr(otherwise, 1, out);
-        }
-        Expr::Call { callee, args, .. } => {
-            format_expr(callee, 10, out);
-            out.push('(');
-            for (i, arg) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                if let Some(name) = &arg.name {
-                    let _ = write!(out, "{} = ", name.name);
-                }
-                format_expr(&arg.value, 0, out);
-            }
-            out.push(')');
-        }
-        Expr::Index { base, index, .. } => {
-            format_expr(base, 10, out);
-            out.push('[');
-            format_expr(index, 0, out);
-            out.push(']');
-        }
-        Expr::Attr { base, name, .. } => {
-            format_expr(base, 10, out);
-            let _ = write!(out, ".{}", name.name);
-        }
-        Expr::At { base, tf, .. } => {
-            format_expr(base, 10, out);
-            let _ = write!(out, "@{}{}", tf.n, tf.unit);
-        }
-        Expr::Error(_) => {}
-    }
-    if need_parens {
-        out.push(')');
     }
 }
 
@@ -774,5 +809,22 @@ exit = false
         }
         let reformatted = format_source(&formatted).expect("idempotent");
         assert_eq!(formatted, reformatted);
+    }
+
+    #[test]
+    fn formats_deep_left_assoc_expr_and_many_lines_fast() {
+        let deep = format!("x = {}1\n", "1 + ".repeat(10_000));
+        let out = format_source(&deep).expect("format deep");
+        assert!(out.starts_with("x = 1 + 1"));
+
+        let many = "a = 1\n".repeat(15_000);
+        let t0 = std::time::Instant::now();
+        let out_many = format_source(&many).expect("format many");
+        assert_eq!(out_many.lines().count(), 15_000);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "format_source took {:?} (expected near-linear)",
+            t0.elapsed()
+        );
     }
 }
