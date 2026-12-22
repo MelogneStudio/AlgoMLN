@@ -588,3 +588,14 @@ exit = false
     let out_def = run_check(def_src);
     assert_has_code(&out_def, "E0300");
 }
+
+#[test]
+fn exponential_def_dag_is_rejected_with_budget_error() {
+    let mut src = String::from("def f0(x) = x + 1\n");
+    for i in 1..=16 {
+        src.push_str(&format!("def f{i}(x) = f{}(x) + f{}(x)\n", i - 1, i - 1));
+    }
+    src.push_str("entry = f16(close) > 0\nexit = false\n");
+    let out = run_check(&src);
+    assert_has_code(&out, "E0210");
+}

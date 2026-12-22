@@ -15,6 +15,7 @@ use crate::types::{
 
 const BUILTIN_SERIES: &[&str] = &["open", "high", "low", "close", "volume"];
 const MAX_CALL_DEPTH: usize = 64;
+const MAX_DEF_INSTANTIATIONS: usize = 10_000;
 
 /// Result of running [`check`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +98,8 @@ struct Checker<'a> {
     warned_local_spans: HashSet<(u32, u32)>,
     record_def_instances: bool,
     call_depth: usize,
+    def_call_count: usize,
+    def_budget_exceeded: bool,
     has_parse_error: bool,
 }
 
@@ -124,6 +127,8 @@ impl<'a> Checker<'a> {
             warned_local_spans: HashSet::new(),
             record_def_instances: true,
             call_depth: 0,
+            def_call_count: 0,
+            def_budget_exceeded: false,
             has_parse_error: false,
         }
     }
@@ -2113,11 +2118,25 @@ impl<'a> Checker<'a> {
         ambient: Tf,
         self_assign_target: Option<&str>,
     ) -> CheckedExpr {
+        if self.def_call_count >= MAX_DEF_INSTANTIATIONS {
+            if !self.def_budget_exceeded {
+                self.def_budget_exceeded = true;
+                self.emit_error(
+                    "E0210",
+                    format!(
+                        "def call expansion exceeds limit of {MAX_DEF_INSTANTIATIONS} instantiations"
+                    ),
+                    span,
+                );
+            }
+            return self.err_expr(span);
+        }
         if self.call_depth >= MAX_CALL_DEPTH {
             self.emit_error("E0210", "def call nesting exceeds limit", span);
             self.check_call_args(args, ambient, self_assign_target);
             return self.err_expr(span);
         }
+        self.def_call_count += 1;
 
         let param_count = def.params.len();
         let params: Vec<(&str, bool)> = def
