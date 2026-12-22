@@ -33,7 +33,11 @@ pub const MAX_TOKEN_BYTES: usize = 256;
 
 pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
     if source.len() > MAX_SOURCE_BYTES {
-        return Err(err("LEX_LIMIT", "source exceeds 1 MiB limit", 1, 1));
+        return Err(err(
+            "LEX_LIMIT",
+            "source exceeds 1 MiB limit",
+            Span::new(0, source.len(), 1, 1),
+        ));
     }
     let mut out = Vec::new();
     let mut i = 0;
@@ -55,8 +59,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
             return Err(err(
                 "LEX_NEWLINE",
                 "lone carriage return is not a newline; use LF or CRLF",
-                line,
-                col,
+                Span::new(i, i + 1, line, col),
             ));
         }
         if c == '\n' {
@@ -106,8 +109,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                         return Err(err(
                             "LEX_STRING",
                             "invalid escape or newline in quoted identifier",
-                            line,
-                            start_col,
+                            Span::new(start, i + ch.len_utf8(), line, start_col),
                         ));
                     }
                     value.push(ch);
@@ -117,24 +119,21 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                     return Err(err(
                         "LEX_STRING",
                         "unterminated quoted identifier",
-                        line,
-                        start_col,
+                        Span::new(start, i, line, start_col),
                     ));
                 }
                 if value.is_empty() {
                     return Err(err(
                         "LEX_EMPTY_IDENTIFIER",
                         "quoted identifier cannot be empty",
-                        line,
-                        start_col,
+                        Span::new(start, i, line, start_col),
                     ));
                 }
                 if i - start > MAX_TOKEN_BYTES {
                     return Err(err(
                         "LEX_LIMIT",
                         "quoted identifier exceeds 256-byte limit",
-                        line,
-                        start_col,
+                        Span::new(start, i, line, start_col),
                     ));
                 }
                 TokenKind::String(value)
@@ -173,7 +172,13 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                     ('>', false) => TokenKind::Gt,
                     ('=', true) => TokenKind::Eq,
                     ('!', true) => TokenKind::Ne,
-                    _ => return Err(err("LEX_OPERATOR", "invalid operator", line, start_col)),
+                    _ => {
+                        return Err(err(
+                            "LEX_OPERATOR",
+                            "invalid operator",
+                            Span::new(start, i, line, start_col),
+                        ))
+                    }
                 }
             }
             '.' if source[i..]
@@ -184,16 +189,14 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                 return Err(err(
                     "LEX_NUMBER",
                     "leading decimal point is not permitted",
-                    line,
-                    start_col,
+                    Span::new(start, i + 1, line, start_col),
                 ));
             }
             '.' => {
                 return Err(err(
                     "LEX_NUMBER",
                     "unexpected decimal point",
-                    line,
-                    start_col,
+                    Span::new(start, i + 1, line, start_col),
                 ))
             }
             x if x.is_ascii_digit() => {
@@ -225,8 +228,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                         return Err(err(
                             "LEX_TIME",
                             "time must have exactly two minute digits and a token boundary",
-                            line,
-                            start_col,
+                            Span::new(start, i, line, start_col),
                         ));
                     }
                     // Range-check at lex time so an out-of-range literal like
@@ -239,8 +241,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                         return Err(err(
                             "LEX_TIME",
                             "time must be within 00:00..=23:59",
-                            line,
-                            start_col,
+                            Span::new(start, i, line, start_col),
                         ));
                     }
                     TokenKind::Time(source[start..i].to_owned())
@@ -255,8 +256,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                             return Err(err(
                                 "LEX_NUMBER",
                                 "decimal point must be followed by digits",
-                                line,
-                                start_col,
+                                Span::new(start, i, line, start_col),
                             ));
                         }
                         while source
@@ -275,8 +275,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                         return Err(err(
                             "LEX_NUMBER",
                             "malformed or adjacent numeric literal",
-                            line,
-                            start_col,
+                            Span::new(start, i, line, start_col),
                         ));
                     }
                     TokenKind::Number(source[start..i].to_owned())
@@ -295,8 +294,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                     return Err(err(
                         "LEX_LIMIT",
                         "identifier exceeds 256-byte limit",
-                        line,
-                        start_col,
+                        Span::new(start, i, line, start_col),
                     ));
                 }
                 TokenKind::Word(source[start..i].to_owned())
@@ -305,8 +303,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                 return Err(err(
                     "LEX_CHAR",
                     format!("unexpected character {c:?}"),
-                    line,
-                    start_col,
+                    Span::new(start, i + c.len_utf8(), line, start_col),
                 ))
             }
         };
@@ -315,8 +312,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
             return Err(err(
                 "LEX_LIMIT",
                 "numeric or time literal exceeds 256-byte limit",
-                line,
-                start_col,
+                Span::new(start, i, line, start_col),
             ));
         }
         col += source[start..i].chars().count() as u32;
@@ -324,7 +320,11 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
             let tail = source.get(i..).and_then(|s| s.chars().next());
             if tail.is_some_and(|x| x.is_ascii_digit() || x == ':' || x.is_alphabetic() || x == '_')
             {
-                return Err(err("LEX_TIME", "malformed time literal", line, start_col));
+                return Err(err(
+                    "LEX_TIME",
+                    "malformed time literal",
+                    Span::new(start, i, line, start_col),
+                ));
             }
         }
         if matches!(kind, TokenKind::Number(_))
@@ -336,8 +336,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
             return Err(err(
                 "LEX_NUMBER",
                 "malformed numeric suffix",
-                line,
-                start_col,
+                Span::new(start, i, line, start_col),
             ));
         }
         out.push(Token {
@@ -345,7 +344,11 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
             span: Span::new(start, i, line, start_col),
         });
         if out.len() > MAX_TOKENS {
-            return Err(err("LEX_LIMIT", "token count exceeds 100,000", line, col));
+            return Err(err(
+                "LEX_LIMIT",
+                "token count exceeds 100,000",
+                Span::new(start, i, line, start_col),
+            ));
         }
     }
     out.push(Token {
@@ -354,13 +357,12 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
     });
     Ok(out)
 }
-fn err(code: &'static str, message: impl Into<String>, line: u32, column: u32) -> FrontendError {
-    let span = Span::new(0, 0, line, column);
+fn err(code: &'static str, message: impl Into<String>, span: Span) -> FrontendError {
     FrontendError::Lex {
         code,
         message: message.into(),
-        line,
-        column,
+        line: span.line,
+        column: span.column,
         span,
     }
 }
@@ -422,5 +424,39 @@ mod tests {
         assert_eq!(tokens[1].span.column, 3);
         assert_eq!(tokens[3].span.line, 2);
         assert!(lex(&"a".repeat(MAX_TOKEN_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn lex_errors_preserve_byte_offsets() {
+        let src = "TRADE_IN ABC\n@";
+        let err = lex(src).unwrap_err();
+        assert_eq!(err.code(), "LEX_CHAR");
+        let span = err.span().unwrap();
+        assert_eq!(&src[span.start..span.end], "@");
+        assert_eq!((span.line, span.column), (2, 1));
+
+        let time_src = "TRADE_IN ABC\nWHEN 25:99";
+        let err = lex(time_src).unwrap_err();
+        assert_eq!(err.code(), "LEX_TIME");
+        let span = err.span().unwrap();
+        assert_eq!(&time_src[span.start..span.end], "25:99");
+
+        let cr_src = "ABC\rDEF";
+        let err = lex(cr_src).unwrap_err();
+        assert_eq!(err.code(), "LEX_NEWLINE");
+        let span = err.span().unwrap();
+        assert_eq!(&cr_src[span.start..span.end], "\r");
+
+        let empty_str_src = "TRADE_IN \"\"";
+        let err = lex(empty_str_src).unwrap_err();
+        assert_eq!(err.code(), "LEX_EMPTY_IDENTIFIER");
+        let span = err.span().unwrap();
+        assert_eq!(&empty_str_src[span.start..span.end], "\"\"");
+
+        let op_src = "A = B";
+        let err = lex(op_src).unwrap_err();
+        assert_eq!(err.code(), "LEX_OPERATOR");
+        let span = err.span().unwrap();
+        assert_eq!(&op_src[span.start..span.end], "=");
     }
 }
