@@ -6,12 +6,19 @@ use crate::{
 };
 
 pub fn parse(tokens: &[Token]) -> Result<Strategy, FrontendError> {
-    Parser { t: tokens, i: 0, depth: 0 }.strategy()
+    Parser {
+        t: tokens,
+        i: 0,
+        depth: 0,
+        paren_depth: 0,
+    }
+    .strategy()
 }
 struct Parser<'a> {
     t: &'a [Token],
     i: usize,
     depth: usize,
+    paren_depth: usize,
 }
 impl<'a> Parser<'a> {
     fn k(&self) -> &TokenKind {
@@ -23,20 +30,17 @@ impl<'a> Parser<'a> {
     fn bump(&mut self) -> Token {
         let x = self.t[self.i].clone();
         if !matches!(x.kind, TokenKind::Eof) {
+            match x.kind {
+                TokenKind::LParen => self.paren_depth += 1,
+                TokenKind::RParen => self.paren_depth = self.paren_depth.saturating_sub(1),
+                _ => {}
+            }
             self.i += 1;
         }
         x
     }
     fn nesting(&self) -> usize {
-        let mut depth = 0usize;
-        for t in self.t[..self.i.min(self.t.len())].iter() {
-            match t.kind {
-                TokenKind::LParen => depth += 1,
-                TokenKind::RParen => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        depth
+        self.paren_depth
     }
     fn check_depth(&self) -> Result<(), FrontendError> {
         if self.nesting() + self.depth > 128 {
@@ -311,16 +315,19 @@ impl<'a> Parser<'a> {
         }
     }
     fn uint(&mut self) -> Result<u64, FrontendError> {
+        let num_start = self.span();
         let n = self.number()?;
+        let num_end = self.t[self.i.saturating_sub(1)].span.end;
+        let num_span = Span::new(num_start.start, num_end, num_start.line, num_start.column);
         if n.starts_with(['-', '+']) || n.contains('.') {
-            return self.fail("expected unsigned integer");
+            return self.fail_at("expected unsigned integer", num_span);
         }
         n.parse().map_err(|_| FrontendError::Parse {
             code: "PARSE_INTEGER",
             message: "integer out of range".into(),
-            line: self.span().line,
-            column: self.span().column,
-            span: self.span(),
+            line: num_span.line,
+            column: num_span.column,
+            span: num_span,
         })
     }
     fn action(&mut self) -> Result<Action, FrontendError> {
@@ -337,11 +344,13 @@ impl<'a> Parser<'a> {
             }
             return Ok(Action::SellAll);
         }
+        let num_start = self.span();
         let n = self.number()?;
         let number_end = self.t[self.i.saturating_sub(1)].span.end;
+        let num_span = Span::new(num_start.start, number_end, num_start.line, num_start.column);
         let amount = if self.take_word("WORTH") {
             if n.starts_with(['-', '+']) {
-                return self.fail("WORTH requires an unsigned decimal amount");
+                return self.fail_at("WORTH requires an unsigned decimal amount", num_span);
             }
             TradeAmount::Worth(self.decimal(n)?)
         } else if matches!(self.k(), TokenKind::Percent) {
@@ -355,12 +364,21 @@ impl<'a> Parser<'a> {
                 TradeAmount::SellPositionPercentage(self.decimal(n)?)
             }
         } else {
+            if n.starts_with(['-', '+']) {
+                return Err(FrontendError::Parse {
+                    code: "PARSE_INTEGER",
+                    message: "quantity must be a nonnegative integer".into(),
+                    line: num_span.line,
+                    column: num_span.column,
+                    span: num_span,
+                });
+            }
             let q = n.parse::<u64>().map_err(|_| FrontendError::Parse {
                 code: "PARSE_INTEGER",
                 message: "quantity must be a nonnegative integer".into(),
-                line: self.span().line,
-                column: self.span().column,
-                span: self.span(),
+                line: num_span.line,
+                column: num_span.column,
+                span: num_span,
             })?;
             TradeAmount::Quantity(q)
         };
@@ -567,12 +585,12 @@ impl<'a> Parser<'a> {
                 n.parse::<u32>().map_err(|_| FrontendError::Parse {
                     code: "PARSE_PERIOD",
                     message: "indicator period must be a positive integer".into(),
-                    line: self.span().line,
-                    column: self.span().column,
-                    span: self.span(),
+                    line: period_token.span.line,
+                    column: period_token.span.column,
+                    span: period_token.span,
                 })?
             }
-            _ => return self.fail("indicator period must be an integer"),
+            _ => return self.fail_at("indicator period must be an integer", period_token.span),
         };
         let multiplier = if matches!(self.k(), TokenKind::Comma) {
             self.bump();
@@ -703,6 +721,53 @@ mod tests {
         let src = format!("TRADE_IN ABC\nWHEN {nots}(close > 10)\nBUY 1\n");
         let t = lex(&src).unwrap();
         let err = parse(&t).unwrap_err();
+        assert_eq!(err.code(), "PARSE_DEPTH");
+    }
+
+    #[test]
+    fn buy_sell_reject_leading_plus_and_error_spans_target_offending_token() {
+        for src in [
+            "TRADE_IN ABC\nWHEN close > 1\nBUY +5\n",
+            "TRADE_IN ABC\nWHEN close > 1\nSELL +5\n",
+        ] {
+            let t = lex(src).unwrap();
+            let err = parse(&t).unwrap_err();
+            assert_eq!(err.code(), "PARSE_INTEGER", "{src}");
+            let span = err.span().unwrap();
+            assert_eq!(&src[span.start..span.end], "+5", "{src}");
+        }
+
+        let big_qty_src = "TRADE_IN ABC\nWHEN close > 1\nBUY 99999999999999999999999\n";
+        let err = parse(&lex(big_qty_src).unwrap()).unwrap_err();
+        assert_eq!(err.code(), "PARSE_INTEGER");
+        let span = err.span().unwrap();
+        assert_eq!(
+            &big_qty_src[span.start..span.end],
+            "99999999999999999999999"
+        );
+
+        let big_risk_src = "TRADE_IN ABC\nRISK MAX_ORDERS 99999999999999999999999\nWHEN close > 1\nBUY 1\n";
+        let err = parse(&lex(big_risk_src).unwrap()).unwrap_err();
+        assert_eq!(err.code(), "PARSE_INTEGER");
+        let span = err.span().unwrap();
+        assert_eq!(
+            &big_risk_src[span.start..span.end],
+            "99999999999999999999999"
+        );
+
+        let big_period_src = "TRADE_IN ABC\nWHEN sma(99999999999999) > 1\nBUY 1\n";
+        let err = parse(&lex(big_period_src).unwrap()).unwrap_err();
+        assert_eq!(err.code(), "PARSE_PERIOD");
+        let span = err.span().unwrap();
+        assert_eq!(&big_period_src[span.start..span.end], "99999999999999");
+
+        // Paren depth limit still enforced with tracked paren_depth.
+        let deep = format!(
+            "TRADE_IN ABC\nWHEN {}close > 1{}\nBUY 1\n",
+            "(".repeat(130),
+            ")".repeat(130)
+        );
+        let err = parse(&lex(&deep).unwrap()).unwrap_err();
         assert_eq!(err.code(), "PARSE_DEPTH");
     }
 }
