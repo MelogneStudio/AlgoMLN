@@ -177,7 +177,11 @@ impl TokenInfo {
                 if let Some(i) = n.as_i64() {
                     i
                 } else if let Some(f) = n.as_f64() {
-                    if f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64) {
+                    if f.is_finite()
+                        && f.fract() == 0.0
+                        && f >= (i64::MIN as f64)
+                        && f < -(i64::MIN as f64)
+                    {
                         f as i64
                     } else {
                         return Err(TokenError::ExpNotNumber);
@@ -188,6 +192,9 @@ impl TokenInfo {
             }
             _ => return Err(TokenError::ExpNotNumber),
         };
+        if DateTime::from_timestamp(expires_at_unix, 0).is_none() {
+            return Err(TokenError::ExpNotNumber);
+        }
 
         Ok(TokenInfo {
             client_id,
@@ -200,7 +207,13 @@ impl TokenInfo {
     ///
     /// Never panics, even on extreme timestamp bounds.
     pub fn expires_at(&self) -> DateTime<Utc> {
-        DateTime::from_timestamp(self.expires_at_unix, 0).unwrap_or(DateTime::<Utc>::MAX_UTC)
+        DateTime::from_timestamp(self.expires_at_unix, 0).unwrap_or_else(|| {
+            if self.expires_at_unix < 0 {
+                DateTime::<Utc>::MIN_UTC
+            } else {
+                DateTime::<Utc>::MAX_UTC
+            }
+        })
     }
 
     /// Exposes expiry converted to Indian Standard Time (IST, Asia/Kolkata, UTC+05:30).
@@ -422,6 +435,24 @@ mod tests {
             Some(serde_json::json!(1750000000.5)),
         );
         assert_eq!(TokenInfo::parse(&token_fract_float).unwrap_err(), TokenError::ExpNotNumber);
+
+        // Out-of-range timestamps must be rejected instead of silently turning into MAX_UTC.
+        for bad_exp in [serde_json::json!(i64::MIN), serde_json::json!(i64::MAX)] {
+            let tok = make_test_jwt(serde_json::json!("1000000001"), Some(bad_exp));
+            assert!(
+                TokenInfo::parse(&tok).is_err(),
+                "expected error for out-of-range exp"
+            );
+        }
+
+        // Manually constructed TokenInfo with negative out-of-range exp must be expired, not MAX_UTC.
+        let ancient = TokenInfo {
+            client_id: "1001".into(),
+            expires_at_unix: i64::MIN,
+            claims: serde_json::Map::new(),
+        };
+        assert_eq!(ancient.expires_at(), DateTime::<Utc>::MIN_UTC);
+        assert!(ancient.is_expired(Utc::now(), Duration::zero()));
     }
 
     #[test]
