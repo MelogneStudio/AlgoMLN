@@ -12,6 +12,40 @@ use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
 pub const BASE: &str = "https://api.dhan.co/v2";
+pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+pub(crate) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+pub(crate) fn cap_retry_after(raw: Option<&str>) -> Option<Duration> {
+    raw.and_then(|x| x.trim().parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
+
+async fn read_body_capped(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ApiError> {
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(ApiError::Malformed(format!(
+                "response body {len} bytes exceeds limit of {max_bytes} bytes"
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| ApiError::Transport(e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ApiError::Malformed(format!(
+                "response body exceeds limit of {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct IntradayRequest<'a> {
@@ -209,38 +243,36 @@ impl DhanClient {
     }
 
     fn post_columns<T: Serialize>(&self, url: &str, body: &T) -> Result<Vec<Candle>, ApiError> {
-        let token = self.token.access_token()?;
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static("access-token"),
-            HeaderValue::from_str(token.trim()).map_err(|e| ApiError::Auth(e.to_string()))?,
-        );
         let mut attempts = 0;
         loop {
+            let token = self.token.access_token()?;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_static("access-token"),
+                HeaderValue::from_str(token.trim()).map_err(|e| ApiError::Auth(e.to_string()))?,
+            );
             self.limiter.wait();
             let response = self.runtime.block_on(async {
                 let response = self
                     .http
                     .post(url)
-                    .headers(headers.clone())
+                    .headers(headers)
                     .json(body)
                     .send()
                     .await
                     .map_err(|e| ApiError::Transport(e.to_string()))?;
                 let status = response.status();
-                let retry = response
-                    .headers()
-                    .get("Retry-After")
-                    .and_then(|x| x.to_str().ok())
-                    .and_then(|x| x.parse::<u64>().ok())
-                    .map(Duration::from_secs);
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError::Transport(e.to_string()))?;
+                let retry = cap_retry_after(
+                    response
+                        .headers()
+                        .get("Retry-After")
+                        .and_then(|x| x.to_str().ok()),
+                );
+                let bytes = read_body_capped(response, MAX_RESPONSE_BYTES).await?;
                 Ok::<_, ApiError>((status, retry, bytes))
             });
             match response {
+                Err(e @ ApiError::Malformed(_)) => return Err(e),
                 Err(e) => {
                     attempts += 1;
                     if attempts >= 3 {
@@ -282,7 +314,9 @@ impl DhanClient {
                         }
                         attempts += 1;
                         std::thread::sleep(
-                            retry.unwrap_or(Duration::from_millis(250 * 2u64.pow(attempts.min(5)))),
+                            retry
+                                .map(|d| d.min(MAX_RETRY_AFTER))
+                                .unwrap_or(Duration::from_millis(250 * 2u64.pow(attempts.min(5)))),
                         );
                         continue;
                     }
@@ -346,5 +380,103 @@ impl DhanClient {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RotatingToken(AtomicUsize);
+    impl TokenProvider for RotatingToken {
+        fn access_token(&self) -> Result<String, ApiError> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(format!("tok-{n}"))
+        }
+    }
+
+    #[test]
+    fn cap_retry_after_clamps_extreme_values() {
+        assert_eq!(cap_retry_after(Some("5")), Some(Duration::from_secs(5)));
+        assert_eq!(cap_retry_after(Some("999999")), Some(MAX_RETRY_AFTER));
+        assert_eq!(cap_retry_after(Some("invalid")), None);
+        assert_eq!(cap_retry_after(None), None);
+    }
+
+    #[test]
+    fn post_columns_refreshes_token_on_retry_and_caps_body_size() {
+        // 1. Oversized Content-Length rejected with Malformed.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(3).flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_RESPONSE_BYTES as u64 + 10
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let client =
+            DhanClient::with_base(Arc::new(RotatingToken(AtomicUsize::new(0))), format!("http://{addr}"))
+                .unwrap();
+        let err = client
+            .daily(
+                "1",
+                "EQUITY",
+                NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Malformed(_)), "expected Malformed, got {err:?}");
+
+        // 2. Token refreshed on 500 retry.
+        let seen_tokens = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_tokens);
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for (idx, stream) in listener2.incoming().take(2).flatten().enumerate() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some(line) = req.lines().find(|l| l.to_ascii_lowercase().starts_with("access-token:")) {
+                    seen_clone.lock().unwrap().push(line.split(':').nth(1).unwrap_or("").trim().to_string());
+                }
+                let (status, body) = if idx == 0 {
+                    (500, "{}")
+                } else {
+                    (200, r#"{"open":[],"high":[],"low":[],"close":[],"volume":[],"timestamp":[]}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+        let client2 =
+            DhanClient::with_base(Arc::new(RotatingToken(AtomicUsize::new(0))), format!("http://{addr2}"))
+                .unwrap();
+        assert!(client2
+            .daily(
+                "1",
+                "EQUITY",
+                NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            )
+            .unwrap()
+            .is_empty());
+        assert_eq!(*seen_tokens.lock().unwrap(), vec!["tok-1", "tok-2"]);
     }
 }

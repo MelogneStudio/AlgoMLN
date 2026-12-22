@@ -9,6 +9,7 @@ use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 
 pub const DEFAULT_WS_ORDER_UPDATE_URL: &str = "wss://api-order-update.dhan.co";
 pub const DEFAULT_STALENESS_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub enum WsConnectionEvent {
@@ -57,8 +58,20 @@ pub fn spawn_order_update_ws(
                 break;
             }
 
-            // Attempt connection
-            match connect_async(&config.url).await {
+            // Attempt connection with timeout
+            let connect_res = match tokio::time::timeout(
+                DEFAULT_CONNECT_TIMEOUT,
+                connect_async(&config.url),
+            )
+            .await
+            {
+                Ok(res) => res.map_err(|e| e.to_string()),
+                Err(_) => Err(format!(
+                    "connect timeout after {}s",
+                    DEFAULT_CONNECT_TIMEOUT.as_secs()
+                )),
+            };
+            match connect_res {
                 Ok((mut ws_stream, _)) => {
                     // Send authentication handshake frame
                     let auth_msg = serde_json::json!({

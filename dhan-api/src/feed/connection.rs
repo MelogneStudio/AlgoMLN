@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::protocol::Message;
 
 pub const DEFAULT_FEED_URL: &str = "wss://api-feed.dhan.co";
 pub const DEFAULT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(40);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub const DEFAULT_FEED_CHANNEL_CAPACITY: usize = 10_000;
@@ -250,7 +251,18 @@ async fn run_feed_loop(
     while !shutdown.load(Ordering::SeqCst) {
         let url = build_feed_url(&config.base_url, &config.token, &client_id);
 
-        let connect_res = connect_async(&url).await;
+        let connect_res = match tokio::time::timeout(
+            DEFAULT_CONNECT_TIMEOUT,
+            connect_async(&url),
+        )
+        .await
+        {
+            Ok(res) => res.map_err(|e| e.to_string()),
+            Err(_) => Err(format!(
+                "connect timeout after {}s",
+                DEFAULT_CONNECT_TIMEOUT.as_secs()
+            )),
+        };
         let (ws_stream, _) = match connect_res {
             Ok(stream) => {
                 reconnect_attempt = 0;
