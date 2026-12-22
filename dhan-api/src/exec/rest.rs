@@ -94,21 +94,23 @@ impl DhanTradingClient {
         &self.client_id
     }
 
-    fn headers(&self) -> HeaderMap {
+    fn headers(&self) -> Result<HeaderMap, ExecRestError> {
         let mut map = HeaderMap::new();
         if let Some(ref token) = self.mode_config.token {
-            if let Ok(v) = HeaderValue::from_str(token) {
-                map.insert(HeaderName::from_static("access-token"), v);
-            }
+            let v = HeaderValue::from_str(token).map_err(|_| {
+                ExecRestError::Auth("invalid access-token header value".into())
+            })?;
+            map.insert(HeaderName::from_static("access-token"), v);
         }
-        if let Ok(v) = HeaderValue::from_str(&self.client_id) {
-            map.insert(HeaderName::from_static("client-id"), v);
-        }
+        let cid = HeaderValue::from_str(&self.client_id).map_err(|_| {
+            ExecRestError::Auth("invalid client-id header value".into())
+        })?;
+        map.insert(HeaderName::from_static("client-id"), cid);
         map.insert(
             HeaderName::from_static("content-type"),
             HeaderValue::from_static("application/json"),
         );
-        map
+        Ok(map)
     }
 
     /// Startup check per Section 2:
@@ -124,7 +126,7 @@ impl DhanTradingClient {
                 let resp = self
                     .http
                     .get(&url)
-                    .headers(self.headers())
+                    .headers(self.headers()?)
                     .send()
                     .await
                     .map_err(|e| ExecRestError::Transport(e.to_string()))?;
@@ -147,7 +149,7 @@ impl DhanTradingClient {
                 let resp = self
                     .http
                     .get(&url)
-                    .headers(self.headers())
+                    .headers(self.headers()?)
                     .send()
                     .await
                     .map_err(|e| ExecRestError::Transport(e.to_string()))?;
@@ -224,7 +226,7 @@ impl DhanTradingClient {
         let resp = self
             .http
             .post(&url)
-            .headers(self.headers())
+            .headers(self.headers()?)
             .json(&body)
             .send()
             .await
@@ -325,11 +327,15 @@ impl DhanTradingClient {
             return Ok(());
         }
 
-        let url = format!("{}/orders/{}", self.mode_config.base_url, dhan_order_id);
+        let url = format!(
+            "{}/orders/{}",
+            self.mode_config.base_url,
+            encode_path_segment(dhan_order_id)
+        );
         let resp = self
             .http
             .delete(&url)
-            .headers(self.headers())
+            .headers(self.headers()?)
             .send()
             .await
             .map_err(|e| {
@@ -401,7 +407,7 @@ impl DhanTradingClient {
         let resp = self
             .http
             .get(&url)
-            .headers(self.headers())
+            .headers(self.headers()?)
             .send()
             .await
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
@@ -445,12 +451,13 @@ impl DhanTradingClient {
 
         let url = format!(
             "{}/orders/external/{}",
-            self.mode_config.base_url, correlation_id
+            self.mode_config.base_url,
+            encode_path_segment(correlation_id)
         );
         let resp = self
             .http
             .get(&url)
-            .headers(self.headers())
+            .headers(self.headers()?)
             .send()
             .await
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
@@ -507,11 +514,15 @@ impl DhanTradingClient {
             return Ok(Vec::new());
         }
 
-        let url = format!("{}/trades/{}", self.mode_config.base_url, dhan_order_id);
+        let url = format!(
+            "{}/trades/{}",
+            self.mode_config.base_url,
+            encode_path_segment(dhan_order_id)
+        );
         let resp = self
             .http
             .get(&url)
-            .headers(self.headers())
+            .headers(self.headers()?)
             .send()
             .await
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
@@ -584,7 +595,7 @@ impl DhanTradingClient {
         let resp = self
             .http
             .get(&url)
-            .headers(self.headers())
+            .headers(self.headers()?)
             .send()
             .await
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
@@ -657,7 +668,7 @@ impl DhanTradingClient {
         let resp = self
             .http
             .get(&url)
-            .headers(self.headers())
+            .headers(self.headers()?)
             .send()
             .await
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
@@ -698,7 +709,7 @@ impl DhanTradingClient {
         let resp = self
             .http
             .post(&url)
-            .headers(self.headers())
+            .headers(self.headers()?)
             .send()
             .await
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
@@ -739,7 +750,7 @@ impl DhanTradingClient {
         let resp = self
             .http
             .post(&url)
-            .headers(self.headers())
+            .headers(self.headers()?)
             .json(&body)
             .send()
             .await
@@ -767,7 +778,7 @@ impl DhanTradingClient {
         let resp = self
             .http
             .get(&url)
-            .headers(self.headers())
+            .headers(self.headers()?)
             .send()
             .await
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
@@ -821,7 +832,7 @@ impl DhanTradingClient {
         let resp = self
             .http
             .delete(&url)
-            .headers(self.headers())
+            .headers(self.headers()?)
             .send()
             .await
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
@@ -843,6 +854,22 @@ impl DhanTradingClient {
 pub fn round_to_nearest_tick(price_paise: i64, tick_paise: i64) -> i64 {
     let tick = tick_paise.max(1);
     ((price_paise + tick / 2) / tick) * tick
+}
+
+/// Percent-encode a URL path segment (RFC 3986 unreserved characters kept verbatim).
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let hex = b"0123456789ABCDEF";
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -921,5 +948,80 @@ mod tests {
         let c_500 = make_client(spawn_one_shot(500, r#"{"errorMessage":"down"}"#));
         assert!(c_500.get_kill_switch_status().await.is_err());
         assert!(c_500.get_pnl_exit().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_headers_reject_invalid_values_and_urls_encode_path_segments() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let bad_tok_client = DhanTradingClient::new(
+            ModeConfig {
+                mode: ExecutionMode::Sandbox,
+                base_url: "http://127.0.0.1:9/v2".into(),
+                token: Some("bad\r\ntoken".into()),
+                live_trading_acknowledged: false,
+            },
+            "1000".into(),
+        );
+        assert!(matches!(
+            bad_tok_client.get_orders().await,
+            Err(ExecRestError::Auth(_))
+        ));
+
+        let bad_cid_client = DhanTradingClient::new(
+            ModeConfig {
+                mode: ExecutionMode::Sandbox,
+                base_url: "http://127.0.0.1:9/v2".into(),
+                token: Some("goodtok".into()),
+                live_trading_acknowledged: false,
+            },
+            "1000\nBAD".into(),
+        );
+        assert!(matches!(
+            bad_cid_client.get_orders().await,
+            Err(ExecRestError::Auth(_))
+        ));
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(3).flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                seen_clone.lock().unwrap().push(first_line);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let c = DhanTradingClient::new(
+            ModeConfig {
+                mode: ExecutionMode::Sandbox,
+                base_url: format!("http://{addr}/v2"),
+                token: Some("goodtok".into()),
+                live_trading_acknowledged: false,
+            },
+            "1000".into(),
+        );
+        let _ = c.cancel_order("12/34?x#y").await;
+        let _ = c.get_order_by_correlation("AMLN/../x").await;
+        let _ = c.get_trades_for_order("56/78").await;
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].contains("/v2/orders/12%2F34%3Fx%23y "), "got {}", reqs[0]);
+        assert!(reqs[1].contains("/v2/orders/external/AMLN%2F..%2Fx "), "got {}", reqs[1]);
+        assert!(reqs[2].contains("/v2/trades/56%2F78 "), "got {}", reqs[2]);
     }
 }
