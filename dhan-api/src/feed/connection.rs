@@ -259,7 +259,10 @@ async fn run_feed_loop(
             }
             Err(e) => {
                 metrics.reconnects += 1;
-                eprintln!("feed connection failed: {e}");
+                eprintln!(
+                    "feed connection failed: {}",
+                    redact_token_in_message(&e.to_string(), &config.token)
+                );
 
                 // Check fatal auth/refusal vs retry
                 reconnect_attempt += 1;
@@ -564,5 +567,46 @@ fn send_event_with_backpressure(
             true
         }
         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+    }
+}
+
+pub(crate) fn redact_token_in_message(msg: &str, token: &str) -> String {
+    let mut result = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(pos) = rest.find("token=") {
+        result.push_str(&rest[..pos + 6]);
+        result.push_str("[REDACTED]");
+        let after = &rest[pos + 6..];
+        let end = after
+            .find(|c: char| c == '&' || c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>'))
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    result.push_str(rest);
+    if !token.is_empty() {
+        result.replace(token, "[REDACTED]")
+    } else {
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_token_strips_query_param_and_raw_secret() {
+        let secret = "eyJSECRET.PAYLOAD.SIG";
+        let err = format!(
+            "HTTP error connecting to wss://api-feed.dhan.co/?version=2&token={secret}&clientId=123&authType=2"
+        );
+        let redacted = redact_token_in_message(&err, secret);
+        assert!(!redacted.contains(secret), "leaked secret: {redacted}");
+        assert!(redacted.contains("token=[REDACTED]&clientId=123"), "got: {redacted}");
+
+        let err2 = "bad redirect wss://example.com/?token=other_tok_123)";
+        let redacted2 = redact_token_in_message(err2, secret);
+        assert!(!redacted2.contains("other_tok_123"), "leaked param: {redacted2}");
+        assert!(redacted2.contains("token=[REDACTED])"), "got: {redacted2}");
     }
 }
