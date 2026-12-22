@@ -47,11 +47,11 @@ Formats `<file.mln>` using `mln_lang::format_source` and writes the formatted so
 
 ## 2. Language Server (`mln-lsp`)
 
-`mln-lsp` speaks JSON-RPC 2.0 over `stdin`/`stdout` (`Content-Length` framed) using `std_registry()` and `CheckConfig::default()`.
+`mln-lsp` speaks JSON-RPC 2.0 over `stdin`/`stdout` (`Content-Length` framed; case-insensitive header required, capped at 16 MiB message body and 8 KiB header line) using `std_registry()` and `CheckConfig::default()`.
 
 ### Supported Capabilities & Methods
 - `initialize`: Advertises `textDocumentSync: 1` (Full document sync), `hoverProvider: true`, and `completionProvider: {}`.
-- `textDocument/didOpen` & `textDocument/didChange`: Re-checks the document and publishes `textDocument/publishDiagnostics` (0-based line/column ranges, severity `1` = Error, `2` = Warning).
+- `textDocument/didOpen`, `textDocument/didChange` & `textDocument/didClose`: Re-checks the document on open/change and publishes `textDocument/publishDiagnostics` (0-based line/column ranges, severity `1` = Error, `2` = Warning); frees stored document state on `didClose`.
 - `textDocument/hover`: Resolves the identifier under the cursor against `OpRegistry` and returns Markdown documentation containing signature (`name(params) -> Ret`), `warmup`, `cost`, `nan`, `backtest` support, and `doc_example`.
 - `textDocument/completion`: Suggests:
   - Keywords (`def`, `return`, `and`, `or`, `not`, `if`, `else`, `true`, `false`, `state`, `on`, `while`, `score`, `portfolio`)

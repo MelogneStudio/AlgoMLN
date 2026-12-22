@@ -60,8 +60,9 @@ algomln <command> [options]
 
 ### Synopsis
 ```text
-algomln run <strategy> [--data DIR] [--tf 1m] [--from DATE] [--to DATE] [--update --master CSV] [--allow-gaps] [--replay FILE] [--live] [--record FILE] [--show] [options]
+algomln run <strategy> [--data DIR] [--tf 1m] [--from DATE] [--to DATE] [--update --master CSV] [--allow-gaps] [--allow-unresolved] [--replay FILE] [--live] [--record FILE] [--mode ticker|quote] [--exec dry] [--show]
 algomln data <status|verify|update|import|bulk> [options]
+algomln index <list|show|refresh> [options]
 algomln chart [RUN_DIR] [--data DIR] [--symbol SYM] [--source trades|fills] [--out DIR] [--chartmelogne PATH] [--screenshot FILE] [--no-launch]
 algomln view [RUN_DIR] [--data DIR]
 algomln --help | -h
@@ -87,7 +88,7 @@ cargo run -p algomln-cli -- run <strategy.algomln> [options]
 | `--symbols <A,B,...>` | Strategy | Comma-separated symbols override. If omitted, uses the symbols from the strategy's `TRADE_IN` block. |
 | `--from <YYYY-MM-DD>` | Auto | Start date for backtest (IST). |
 | `--to <YYYY-MM-DD>` | Auto | End date for backtest (inclusive up to 23:59:59 IST). |
-| `--cash <AMOUNT>` | `100000.0` | Initial capital balance. |
+| `--cash <AMOUNT>` | `100000.0` | Initial capital balance (must be finite and `> 0`). |
 | `--warmup-bars <N>` | Auto | Number of leading bars fed to warm up indicators before trade rules evaluate. Defaults to strategy requirements. |
 | `--latency <N>` | `1` | Order fill latency in candles (minimum `1`). |
 | `--slippage-bps <N>` | `0.0` | Slippage applied to fills in basis points (`1 bps = 0.01%`). Range: `[0, 10000)`. |
@@ -95,6 +96,7 @@ cargo run -p algomln-cli -- run <strategy.algomln> [options]
 | `--partial-fills <PCT>`| None | Percentage of requested quantity filled per order in `(0, 100]`. |
 | `--gap-policy <POLICY>`| `none` | Policy for missing intraday candles: `none` or `fill` (flat forward-fill within session). |
 | `--allow-gaps` | Flag | Permit missing ranges in catalog data without halting execution. |
+| `--allow-unresolved` | Flag | Warn and continue when symbols cannot be resolved against the catalog. |
 | `--debug-invariants` | Flag | Enables internal simulation invariant checks during the run. |
 | `--timings` | Flag | Prints per-stage wall-clock times at completion (`load/merge`, `engine+indicators`, `trader`, `output writing`). |
 | `--out <DIR>` | `run-output` | Directory where run outputs (`manifest.json`, `trades.csv`, `equity.csv`, `summary.txt`) are written. |
@@ -102,6 +104,8 @@ cargo run -p algomln-cli -- run <strategy.algomln> [options]
 | `--master <CSV>` | Required if `--update` | Path to detailed Dhan scrip master CSV. |
 | `--reference <SYMBOL>` | `RELIANCE` | Symbol used as trading session & calendar anchor. |
 | `--live` | Flag | Connects to Dhan WebSocket live market feed. Requires `DHAN_ACCESS_TOKEN`. |
+| `--mode <MODE>` | `ticker` | Live feed mode: `ticker` or `quote`. |
+| `--exec <MODE>` | `dry` | Execution mode: `dry` only (`sandbox` and `live` are currently rejected until live order routing is wired). |
 | `--record <FILE>` | None | Records incoming raw live feed packets to a file when running in `--live` mode. |
 | `--replay <FILE>` | None | Replays recorded tick stream through the live candle builder and simulation engine. |
 | `--csv-tz <TZ>` | None | Timezone for legacy CSV timestamps (e.g. `Asia/Kolkata`). |
@@ -316,7 +320,7 @@ cargo run -p algomln-cli -- data bulk \
 ```
 
 > [!TIP]
-> **Interruption & Resumption:** `Ctrl-C` is intercepted safely. In-flight requests finish, SQLite catalog updates and Parquet writes commit, and progress is preserved. Running the same command again will seamlessly resume where it left off because the planner derives work from catalog gaps.
+> **Interruption & Resumption:** `Ctrl-C` is intercepted safely. In-flight requests finish, SQLite catalog updates and Parquet writes commit, and progress is preserved. The command exits non-zero when any symbol fails or the run is interrupted; running it again resumes from remaining catalog gaps (skipping backed-off failures).
 
 ---
 
@@ -384,8 +388,8 @@ You can also pass `--show` to `algomln run` when built with `--features viewer` 
 
 ---
 
-### 5.2. `algomln chart` (Standalone `chartmelogne.exe` Export & Launcher)
-Exports a single symbol's candles and trade/fill markers from a multi-symbol run-output folder into `<RUN_DIR>/charts/<SYMBOL>/` (`candles.csv`, `markers.csv`, `chart.toml`) and launches `chartmelogne.exe`.
+### 5.2. `algomln chart` (Standalone ChartMelogne Export & Launcher)
+Exports a single symbol's candles and trade/fill markers from a multi-symbol run-output folder into `<RUN_DIR>/charts/<SYMBOL>/` (`candles.csv`, `markers.csv`, `chart.toml`) and launches `chartmelogne` (`chartmelogne.exe` on Windows). Symbol names are validated as a single safe path component, TOML/CSV fields are escaped/quoted, and invalid marker sides are rejected instead of coerced to `buy`.
 
 ```bash
 cargo run -p algomln-cli -- chart [RUN_DIR] [--data <DIR>] [--symbol <SYM>] [--source trades|fills] [--out <DIR>] [--chartmelogne <PATH>] [--screenshot <FILE>] [--no-launch]
@@ -398,9 +402,21 @@ cargo run -p algomln-cli -- chart [RUN_DIR] [--data <DIR>] [--symbol <SYM>] [--s
 | `--symbol <SYM>` | First symbol | Symbol to export and display (case-insensitive). |
 | `--source <trades\|fills>` | `trades` | Marker source (`trades.csv` entry/exit pairs or `fills.csv` individual fills). |
 | `--out <DIR>` | `<RUN_DIR>/charts` | Base directory for exported per-symbol chart bundles. |
-| `--chartmelogne <PATH>` | Auto-detected | Explicit path to `chartmelogne.exe` (falls back to `CHARTMELOGNE_BIN`, executable directory, or working directory). |
-| `--screenshot <FILE>` | None | Forward `--screenshot <FILE>` to `chartmelogne.exe` for headless PNG rendering. |
-| `--no-launch` | Flag | Export `candles.csv`, `markers.csv`, and `chart.toml` without launching `chartmelogne.exe`. |
+| `--chartmelogne <PATH>` | Auto-detected | Explicit path to `chartmelogne` binary (falls back to `CHARTMELOGNE_BIN`, executable directory, and absolute `PATH` entries; no CWD fallback). |
+| `--screenshot <FILE>` | None | Forward `--screenshot <FILE>` to `chartmelogne` for headless PNG rendering. |
+| `--no-launch` | Flag | Export `candles.csv`, `markers.csv`, and `chart.toml` without launching `chartmelogne`. |
+
+---
+
+## 5.3. Index Management (`algomln index`)
+
+Lists, inspects, or refreshes NSE index constituent lists used by `TRADE_IN INDEX <alias>`. All subcommands (`index`, `run`, and `data update`) share the same cache directory resolution (`--data/indices` when `--data` is specified; otherwise `ALGOMLN_INDICES_DIR` / default cache dir). `index refresh` returns a non-zero exit code when any refresh fails.
+
+```bash
+cargo run -p algomln-cli -- index list [--data <DIR>]
+cargo run -p algomln-cli -- index show <ALIAS> [--data <DIR>]
+cargo run -p algomln-cli -- index refresh [ALIAS] [--data <DIR>]
+```
 
 ---
 
@@ -413,7 +429,8 @@ Connecting to the Dhan API requires access credentials. These can be set via env
 | `DHAN_ACCESS_TOKEN` | Dhan API Bearer token (JWT). Required for `--live` feed and REST endpoints when not in keychain. |
 | `DHAN_CLIENT_ID` | Dhan 10-digit Client ID. |
 | `DHAN_API_BASE` | API base URL (default: `https://api.dhan.co/v2`). |
-| `CHARTMELOGNE_BIN` | Optional path to `chartmelogne.exe` used by `algomln chart`. |
+| `CHARTMELOGNE_BIN` | Optional path to `chartmelogne` binary used by `algomln chart`. |
+| `ALGOMLN_INDICES_DIR` | Optional override for the default NSE index constituent cache directory. |
 
 ### Keyring Alternative
 AlgoMLN also checks the OS keychain for credentials under:

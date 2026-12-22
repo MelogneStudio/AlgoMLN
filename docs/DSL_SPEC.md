@@ -1,6 +1,6 @@
 # AlgoMLN DSL Specification (frontend v0.1)
 
-This file defines the language accepted by this crate. The supplied requirements list constructs, but no complete legacy grammar or sample program; syntax choices below are explicit frontend decisions. No market data, evaluation, order routing, or engine behavior is implemented.
+This file defines the v0.1 frontend grammar and semantic contract accepted by `algomln`'s legacy strategy compiler (`src/lexer/`, `src/parser/`, `src/validator.rs`). For runtime architecture (streaming engine, trader, simulation harness, data catalog, and Dhan broker integration), see [ARCHITECTURE.md](../ARCHITECTURE.md); for the newer `.mln` language, see [docs/mln/README.md](mln/README.md).
 
 ## Lexical contract
 
@@ -56,7 +56,7 @@ Actions distinguish integer quantity, decimal `WORTH`, BUY capital percentage, S
 
 ## Diagnostics and limits
 
-The lexer/parser stop at the first unrecoverable error and return a structured stage/code/location/span; no partial AST is successful. Error spans cover offending tokens; missing-token errors use a zero-width span at the insertion point (EOF included). The parser requires EOF. Duplicate global settings are parse errors at the second declaration. Validation errors carry stable codes and spans. Unsupported names, punctuation, malformed numbers, trailing tokens and invalid UTF-8 character positions cannot be silently ignored. Fuzzing and property-based tests remain separate follow-up work.
+The lexer/parser stop at the first unrecoverable error and return a structured stage/code/location/span; no partial AST is successful. Error spans cover offending tokens; missing-token errors use a zero-width span at the insertion point (EOF included). The parser requires EOF. Duplicate global settings are parse errors at the second declaration. Validation errors carry stable codes and spans. Unsupported names, punctuation, malformed numbers, trailing tokens and invalid UTF-8 character positions cannot be silently ignored. `BUY`/`SELL` quantities reject leading `+`/`-` signs and whitespace before `%`. Session-anchored `vwap(period)` reports `0` warmup bars in `Program::warmup_bars()`. Property-based tests (`proptest`) and a standalone lexer fuzz target (`fuzz/`) live alongside the frontend.
 
 ## Known limitations / unresolved source ambiguities
 

@@ -1,6 +1,6 @@
 # AlgoMLN Architecture Map
 
-AlgoMLN is an end-to-end algorithmic trading and quantitative backtesting system designed for high performance, strict determinism, and seamless market data ingestion for Indian equities and derivatives (NSE).
+AlgoMLN is a local, deterministic algorithmic trading, strategy-language, and quantitative backtesting platform focused on Indian equities and derivatives (NSE).
 
 ---
 
@@ -8,179 +8,148 @@ AlgoMLN is an end-to-end algorithmic trading and quantitative backtesting system
 
 ```mermaid
 graph TD
-    CLI["CLI (algomln-cli)<br/><code>run</code>, <code>validate</code>, <code>data</code>"]
-    
-    subgraph Core ["algomln (Core Engine & DSL Frontend)"]
-        Compiler["Compiler Pipeline<br/>(Lexer &rarr; Parser &rarr; Validator &rarr; AST)"]
-        Engine["Streaming Engine &<br/>Indicator Engine"]
+    CLI["algomln-cli<br/>run, data, index, chart, view"]
+    MLNCLI["mln-cli / mln-lsp<br/>check, dump-ir, run, fmt, LSP"]
+    Viewer["algomln-viewer<br/>Slint + wgpu Backtest UI"]
+
+    subgraph Core ["algomln (Core Engine & Legacy DSL)"]
+        Frontend["Frontend<br/>(Lexer → Parser → Validator → AST)"]
+        Engine["Streaming Engine &<br/>Indicators"]
         Trader["Portfolio Trader &<br/>Order State Machine"]
-        Sim["Deterministic Simulation Harness<br/>(SimBroker, Fee Model, Slippage)"]
+        Sim["Deterministic Sim Harness<br/>(SimBroker, Fees, Slippage)"]
+    end
+
+    subgraph MLN ["LangMelogne (.mln) Pipeline"]
+        MLNLang["mln-lang (Lexer/Parser/Formatter)"]
+        MLNStd["mln-std (Operators & Eval)"]
+        MLNCheck["mln-check (Types/Clocks/Warmup)"]
+        MLNIR["mln-ir (SSA DAG & Optimizer)"]
+        MLNExec["mln-exec (Incremental Exec & Oracle)"]
+    end
+
+    subgraph Plugins ["Plugin System"]
+        MLNPlugin["mln-plugin (DSL Extensions)"]
+        HostPlugin["algomln-plugin (WASM Host & Services)"]
     end
 
     subgraph Data ["algomln-data (Storage & Ingestion)"]
-        Catalog["Catalog (SQLite)<br/>Instruments, Series, Coverage, Quality"]
-        Store["Store (Parquet)<br/>Partitioned OHLCV Files"]
-        Updater["Updater & Planner<br/>Chunking, Overlap & Revision Checks"]
-        Bulk["Bulk Downloader<br/>Multithreaded Universe Sync"]
-        CatSource["CatalogSource<br/>Lazy Parquet Streamer (CandleSource)"]
+        Catalog["Catalog (SQLite WAL)"]
+        Store["Store (Partitioned Parquet)"]
+        Updater["Updater, Planner & Indices"]
+        Bulk["Bulk Downloader"]
+        Sources["CatalogSource & LiveCandleSource"]
     end
 
-    subgraph MarketEdge ["dhan-api (Broker Interface)"]
-        Client["Dhan Client<br/>HTTP REST API"]
-        Limiter["Token Bucket Rate Limiter<br/>&ge;250ms spacing, DH-904 backoff"]
-        Auth["Token Provider<br/>OS Keychain + Environment"]
+    subgraph MarketEdge ["Broker Interface"]
+        DhanAPI["dhan-api (REST, WS Feed, Exec Port, WAL)"]
+        DhanToken["dhan-token (Offline JWT Inspector)"]
     end
 
-    CLI --> Compiler
-    CLI --> Sim
+    subgraph Vendor ["vendor/chartmelogne-rs (v1.2.1)"]
+        CM["chartmelogne-{core,render,slint}"]
+    end
+
+    CLI --> Core
+    CLI --> Sources
     CLI --> Bulk
     CLI --> Updater
+    CLI --> Viewer
+    Viewer --> CM
 
-    Compiler --> Engine
-    Engine --> Sim
-    Trader --> Sim
+    MLNCLI --> MLNLang
+    MLNLang --> MLNCheck
+    MLNStd --> MLNCheck
+    MLNCheck --> MLNIR
+    MLNIR --> MLNExec
+    MLNPlugin --> MLNLang
 
-    Updater --> Client
+    Updater --> DhanAPI
     Bulk --> Updater
     Updater --> Catalog
     Updater --> Store
-
-    CatSource --> Catalog
-    CatSource --> Store
-    CatSource --> Sim
-
-    Client --> Limiter
-    Limiter --> Auth
+    Sources --> Catalog
+    Sources --> Store
+    Sources --> Sim
+    DhanAPI --> DhanToken
 ```
 
 ---
 
-## 2. Workspace Crate Breakdown
+## 2. Workspace Layout
 
-The workspace consists of 4 main crates:
+The Cargo workspace contains **15 AlgoMLN crates** plus **3 vendored ChartMelogne crates** (`vendor/chartmelogne-rs/`), with `fuzz/` excluded as a standalone fuzzing crate:
 
-```
+```text
 AlgoMLN/
-├── src/            # algomln (Core Library)
-├── data/           # algomln-data (Data Management & Simulation Source)
-├── dhan-api/       # dhan-api (Dhan Broker REST Client & Limiter)
-└── cli/            # algomln-cli (Unified Binary)
-```
-
-### 2.1. `algomln` (Core Engine)
-The core library containing the Domain Specific Language (DSL) compiler, the streaming indicator calculation engine, the portfolio trader state machine, and the simulation runner.
-
-- **`ast.rs`**: AST definitions for rules, actions (`BUY`, `SELL`, `EXIT`), indicators, expressions, and condition trees.
-- **`lexer.rs`**: Hand-written lexical scanner with exact span reporting and Unicode support.
-- **`parser.rs`**: Predictive recursive descent parser building validated syntax trees from tokens.
-- **`validator.rs`**: Semantic analysis, indicator parameter bounds validation, rule consistency checks, and type checks.
-- **`diagnostics.rs`**: Structured compiler error reporting with source line/column visual annotations.
-- **`engine.rs`**: The strategy evaluation engine ([`Engine`](src/engine.rs)). Evaluates indicator values against rule conditions tick-by-tick.
-- **`indicators/`**: Streaming, stateful technical indicators (`SMA`, `EMA`, `RSI`, `MACD`, `Bollinger Bands`, `ATR`, `Supertrend`, etc.) optimized for zero heap allocations per bar.
-- **`trader/`**: Portfolio state machine ([`Trader`](src/trader.rs)). Manages cash reserves, order queues, fill tracking, stop-loss / take-profit conditions, and maximum daily drawdown halts.
-- **`sim/`**: Deterministic simulation runtime ([`sim::run`](src/sim.rs)). Replays candle streams against an simulated exchange broker with realistic latency, half-even integer fee models, tick rounding, and adverse slippage.
-
----
-
-### 2.2. `algomln-data` (Catalog, Store & Backfill)
-A structured storage and cataloging layer for market historical data:
-
-- **`types.rs`**: Timeframe definition (`1m`, `5m`, `15m`, `25m`, `60m`, `1d`), [`Bar`](data/src/types.rs), [`Instrument`](data/src/types.rs), [`Quality`](data/src/types.rs), and OHLCV sanity validators.
-- **`catalog.rs`**: SQLite-backed metadata catalog tracking instrument master lists, series coverage ranges, session bar counts, trading calendar holidays, and data quality metrics.
-- **`store.rs`**: Parquet file partitioner writing data partitioned by `candles/{security_id}/{tf}/{YYYY-MM}.parquet` using atomic file replacement and SHA-256 checksums.
-- **`session.rs`**: Indian Standard Time (IST) calendar calculations, session duration classification (375-minute equity sessions vs 360-minute F&O sessions), regime shift detection, and overlap revision checks.
-- **`history.rs`**: [`HistoryApi`](data/src/history.rs) trait decoupling network fetchers from catalog and storage logic.
-- **`updater.rs`**: Incremental backfill updater ([`Updater`](data/src/updater.rs)). Calculates missing gaps via [`plan_requests`](data/src/updater.rs), splits requests into 89-day chunks, handles corporate action / split detection, and enforces daily API budgets.
-- **`bulk.rs`**: High-throughput universe downloader ([`BulkDownloader`](data/src/bulk.rs)) supporting serial or worker-pool downloads with live ETA progress output and pause/resume capability.
-- **`source.rs`**: [`CatalogSource`](data/src/source.rs), implementing [`CandleSource`](src/sim.rs). Streams verified Parquet partitions through a K-way heap merge for multi-symbol simulation with lazy single-partition resident memory bounds.
-
----
-
-### 2.3. `dhan-api` (Broker Integration Edge)
-HTTP interface to the Dhan Trading Open API:
-
-- **Client (`DhanClient`)**: Low-level client for fetching intraday / daily historical OHLCV data and instrument scrip masters.
-- **Authentication**: Pluggable [`TokenProvider`](dhan-api/src/lib.rs) querying the OS keychain (`keyring`) with fallback to `DHAN_ACCESS_TOKEN`.
-- **Global Rate Limiter**: Shared client-side token bucket ensuring strict &ge;250ms spacing between request starts and automatic exponential backoff on `DH-904` rate limit responses.
-
----
-
-### 2.4. `algomln-cli` (Command Line Tool)
-The user-facing CLI binary:
-
-- **`algomln run`**: Compiles strategy scripts, connects to data sources (CSV files or `CatalogSource`), runs deterministic backtests, and reports trade statistics, metrics, and wall timings.
-- **`algomln validate`**: Statically analyzes strategy DSL code for syntax and semantic correctness.
-- **`algomln data`**: Dispatches subcommands (`status`, `verify`, `update`, `import`, `bulk`) to maintain local historical market data caches.
-
----
-
-## 3. Data Flow & Execution Lifecycles
-
-### 3.1. Backtest Execution Flow
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant CLI as CLI (main.rs)
-    participant Compiler as Compiler (lexer, parser, validator)
-    participant Source as CatalogSource
-    participant Sim as SimRunner (sim.rs)
-    participant Engine as Engine (indicators)
-    participant Trader as Trader (portfolio)
-
-    User->>CLI: algomln run strategy.mln --data data/
-    CLI->>Compiler: compile(strategy_code)
-    Compiler-->>CLI: Program (AST + Bytecode)
-    CLI->>Source: open(symbols, timeframe, range)
-    Source-->>Sim: CandleStream (K-way merge iterator)
-    
-    loop Each Candle in Stream
-        Sim->>Engine: step(candle)
-        Engine->>Engine: update_indicators()
-        Engine-->>Sim: FrameOutput (Signals)
-        Sim->>Trader: step(candle, signals)
-        Trader->>Trader: execute_orders_and_risk_checks()
-    end
-
-    Sim-->>CLI: SimulationReport (PnL, Trades, Drawdown, Timings)
-    CLI-->>User: Display summary table & metrics
-```
-
-### 3.2. Data Ingestion & Backfill Flow
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant CLI as CLI (data_cli.rs)
-    participant Bulk as BulkDownloader
-    participant Updater as Updater
-    participant Catalog as Catalog (SQLite)
-    participant Dhan as DhanClient
-    participant Store as Store (Parquet)
-
-    User->>CLI: algomln data update / bulk
-    CLI->>Bulk: run()
-    Bulk->>Catalog: check_budget_and_due_failures()
-    Bulk->>Updater: update(security_id, tf, from, to)
-    Updater->>Catalog: missing_date_ranges()
-    Updater->>Dhan: intraday() / daily() [Chunked <=89 days]
-    Dhan-->>Updater: Raw Candles
-    Updater->>Updater: check_overlap() [detect split/corporate action]
-    Updater->>Store: write_partitions() [Atomic .tmp write & rename]
-    Updater->>Catalog: record_partition() & record_coverage()
-    Updater-->>Bulk: Done
-    Bulk-->>CLI: Progress update
+├── src/                  # algomln (Core DSL frontend, indicators, trader, sim)
+├── data/                 # algomln-data (SQLite catalog, Parquet store, backfill, indices, live candles)
+├── dhan-api/             # dhan-api (Dhan REST, WS feed/replay, exec port, risk rails, WAL)
+├── dhan-token/           # dhan-token (Offline JWT claim & expiry inspector)
+├── cli/                  # algomln-cli (Unified CLI: run, data, index, chart, view)
+├── viewer/               # algomln-viewer (Slint + wgpu interactive backtest viewer)
+├── mln-lang/             # mln-lang (.mln lexer, parser, AST, formatter, diagnostics)
+├── mln-std/              # mln-std (.mln operator registry and reference evaluators)
+├── mln-check/            # mln-check (.mln static checker: names, types, clocks, warmup)
+├── mln-ir/               # mln-ir (.mln stream DAG lowering, CSE, constant folding)
+├── mln-exec/             # mln-exec (.mln incremental executor, oracle, scoring, portfolio)
+├── mln-plugin/           # mln-plugin (.mln hygienic AST expansion & extension points)
+├── mln-lsp/              # mln-lsp (JSON-RPC 2.0 Language Server for .mln)
+├── mln-cli/              # mln-cli (`mln` binary: check, dump-ir, run, fmt)
+├── algomln-plugin/       # algomln-plugin (WASMtime sandboxed host & capability services)
+├── vendor/
+│   └── chartmelogne-rs/  # Vendored ChartMelogne v1.2.1 crates (core, render, slint) + LICENSE
+└── fuzz/                 # Standalone cargo-fuzz target (excluded from workspace)
 ```
 
 ---
 
-## 4. Key Architectural Invariants
+## 3. Crate Breakdown
 
-1. **Bit-Identical Determinism**:
-   Two simulation runs with the same strategy code, data source, and configuration produce identical trade sequences, fee calculations, and PnL metrics down to the integer paise.
-2. **Crash-Safe Atomic Storage**:
-   Parquet partitions are staged into temporary files (`*.parquet.tmp-*`) and committed via OS atomic renames (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` on Windows; `rename` on POSIX).
-3. **Lazy Memory Footprint**:
-   `CatalogSource` guarantees that at most one Parquet partition per symbol is loaded into memory at any given time, preventing OOM when simulating multi-year universes.
-4. **Resilient Rate Limiting**:
-   The Dhan client rate limiter enforces &ge;250ms spacing between HTTP requests across all worker threads globally, while SQLite writes run under WAL mode with `busy_timeout` and `IMMEDIATE` transaction locking.
+### 3.1. Core Simulation & Legacy DSL (`algomln`)
+- **`src/lexer/`, `src/parser/`, `src/validator.rs`, `src/ast.rs`, `src/diagnostics.rs`**: Hand-written strategy DSL frontend with exact byte/line/column spans, `u64`/`DecimalValue` parsing, O(1) tracked nesting depth, and semantic validation.
+- **`src/engine.rs` & `src/indicators/`**: Streaming technical indicators (`sma`, `ema`, `rsi`, `rel_vol`, `atr`, `vwap`, `bb_*`) with session-anchored `vwap` (`warmup_bars() == 0`), cancellation/non-finite recovery in sliding windows, and overflow-safe EMA warmup.
+- **`src/trader/`**: Portfolio state machine (`Trader`) managing exact base-10 decimal risk/sizing (`cmp_percent_of`, `floor_mul_decimal_div`), exact lot cost/fee tracking (`position_lots`), unreserved-share SL/TP during partial exits, fee proration on cash-capped buys, invalid-fill rejection, and daily drawdown halts.
+- **`src/sim/`**: Deterministic replay harness (`sim::run`, `run_precomputed`, `SimBroker`, `FileSource`, `GapCursor`, `export`). `FileSource::open_with_warmup` preserves pre-`range.from` warmup bars and stops past `range.to`; `GapCursor` fills in-session gaps after pre-market bars; `runner::fills` derives from `TraderEvent::Fill`; `metrics.json` carries forward `position_qty` for `exposure_pct`.
+
+### 3.2. Data Storage & Ingestion (`algomln-data`)
+- **`catalog.rs`**: SQLite WAL metadata catalog for instruments (`is_fno`, widened `nse-eq` series including `EQ`/`BE`/`BZ`/`SM`/`ST`/`RR`/`IV`), coverage, sessions, quality flags, and `failures` (`TEXT` `security_id` with backoff lookup `backed_off_failures()`). `open_read_only` strictly stays read-only.
+- **`store.rs` & `source.rs`**: Monthly Parquet partitions (`candles/{security_id}/{tf}/{YYYY-MM}.parquet`) written via atomic temp-file + OS replace (`MoveFileExW` on Windows / `rename` on POSIX), validated on read for column count, names, and NULLs, and streamed lazily via K-way heap merge (`CatalogSource`).
+- **`updater.rs`, `bulk.rs`, `session.rs`**: Incremental gap planner (89-day chunks), D1 completion cutoff & 5-year fallback, atomic corporate-action rebuild across union of existing + requested ranges (writing `partitions` + `coverage` + `sessions`), and concurrent universe downloader with backoff and resumability.
+- **`indices/`**: Bundled/refreshed NSE index constituents with unified cache-dir resolution.
+- **`live.rs`**: `LiveCandleSource` building 1-minute candles deterministically (`BTreeMap`), rejecting non-1m timeframes and unmapped/duplicate symbols, and advancing illiquid symbol clocks.
+
+### 3.3. Broker Edge (`dhan-api`, `dhan-token`)
+- **`client.rs`, `limiter.rs`, `token.rs`, `scrip.rs`**: Dhan v2 REST client with global ≥250 ms token-bucket limiter, per-attempt token refresh, capped `Retry-After` (60s) and streaming response body size (32 MiB), non-finite `TICK_SIZE`/`ltp_to_paise` checks, and OS keyring / env token providers.
+- **`feed/`**: Binary WebSocket feed client (15s connect timeout, token query redaction in error logs), candle builder, tick recorder, and deterministic replay reader (ASCII-guarded hex decoding).
+- **`exec/`**: Order execution REST/WS clients, `DhanExecutionPort`, `RiskRailsConfig` (including market-order notional cap when ref price is provided), `wal.rs` (persisting `seen_trade_ids`, `last_avg_price_paise`, `cum_notional_paise`, restoring `seq_counter`), `reconciler.rs` (non-optimistic cancels on live/sandbox, collision-free breach exits, surfaced halt/unknown events), redacted `Debug` on `ModeConfig`/`DhanExecutionPortConfig`, RFC 3986 URL path encoding, and `drain_safety_events()`.
+- **`dhan-token`**: Offline JWT claim parser rejecting unrepresentable/out-of-range `exp` claims.
+
+### 3.4. CLI & Interactive Viewer (`algomln-cli`, `algomln-viewer`)
+- **`cli/`**: Subcommands `run` (dry simulation; `--exec sandbox|live` rejected until live routing is wired, `--cash` validated finite and `> 0`, catalog `is_fno` used in `--live`/`--replay`), `data` (`update`, `status`, `verify`, `import`, `bulk` with non-zero exit on failures/interrupts), `index` (`list`, `show`, `refresh` sharing `indices_cache_dir` and returning non-zero on failures), `chart` (safe symbol path validation, TOML/CSV escaping, strict marker side validation, platform `chartmelogne{EXE_SUFFIX}` lookup with no CWD fallback), and `view`.
+- **`viewer/`**: Interactive Slint + `wgpu` backtest viewer built against vendored `vendor/chartmelogne-rs/` (`scripts/update_chartmelogne.py` updates it from GitHub releases and auto-commits). `LazyCandleManager` keys caches by `(symbol, tf, range)` and protects the active symbol from eviction; `ui_app.rs` tracks `Option<f64>` price bounds so axis ticks refresh across dataset switches, and gates `windows-sys`/DWM calls behind `#[cfg(windows)]`.
+
+### 3.5. LangMelogne (`.mln`) Compiler & Runtime (`mln-*`)
+All 9 MLN/plugin crates carry `#![forbid(unsafe_code)]`.
+- **`mln-lang`**: Indentation-aware lexer/parser (plugin block header error-break and nesting depth cap), AST, diagnostics, and O(N) line-indexed iterative formatter.
+- **`mln-std`**: Operator registry and reference evaluators (`op_vwap` slice-bounded, `floored_mod` overflow-safe, magnitude-relative `zigzag`).
+- **`mln-check`**: Type/clock/Kleene-logic checker with lexically scoped `multi_output` bindings, transitive state-mutator warmup propagation, total `def`-instantiation budget (prevents exponential DAG DoS), and iterative `check_expr` / `collect_calls_in_expr`.
+- **`mln-ir`**: Stream DAG lowering (eager lexical `multi_calls`, `pct`/`@tf` capture, rejecting runtime `IfElse`/`Lag` on `Tf`/`Str`) and optimizer (`try_simplify_alias` local/global separation, unscheduled higher-TF `StateRead` CSE guard).
+- **`mln-exec`**: Incremental executor with zero-alloc steady-state stepping, magnitude-relative `ZigzagState`, `floored_mod`, scoring, portfolio allocation, and single-session oracle.
+- **`mln-plugin`**: Hygienic AST expansion with recursion depth/step limits.
+- **`mln-lsp`**: JSON-RPC 2.0 server with case-insensitive required `Content-Length`, 16 MiB body / 8 KiB header caps, and `didClose` document cleanup.
+- **`mln-cli`**: Standalone `mln` binary (`check`, `dump-ir`, `run`, `fmt`).
+
+### 3.6. Sandboxed WASM Plugin Host (`algomln-plugin`)
+- `wasmtime`-based sandbox (`sandbox.rs`, `scanner.rs`, `runtime.rs`) with deduplicated `EpochTicker`, per-store isolated `kill_switch`/deadline callbacks via `epoch_deadline_callback`, shared `EventPayload` fault/quarantine accounting, reversible `disable_plugin`/`enable_plugin` pause (leaving explicit `kill_switch` latched), and `uninstall_full` stopping scheduler threads before clearing state/keys.
+- Capability-gated services: `api_access` (handle ownership in `http_cancel`, `FORBIDDEN_HEADERS` enforcement on `auth_header`, redirect host+port auth stripping, cancel notify, JSON size cap), `market_data` (`allowed_tfs`/`max_symbols` enforcement in `market_history`, sorted history insertion, wrap-safe handles), `execution` (priced market orders, fill status checks, modify/flatten events), `state_store` (reload on restart), `key_store` (delete-after-backend cleanup), and `observability` (update-consent ceiling resolution for `None` limits plus `on_fault`/`dsl_extend` widening).
+
+---
+
+## 4. Build, CI & Key Invariants
+
+1. **Bit-Identical Determinism**: Replaying identical strategy source, data, and config yields identical trades, fees, and integer-paise PnL.
+2. **Crash-Safe Storage**: Parquet partitions and plugin state files write to temp files and commit via atomic OS rename; SQLite uses WAL mode with `busy_timeout`.
+3. **Memory-Bounded Streaming**: `CatalogSource` keeps at most one Parquet partition per symbol resident at a time.
+4. **Resilient Rate Limiting & Safety**: Global ≥250 ms Dhan spacing, redacted tokens in `Debug` and WS error logs, non-optimistic live cancels, and `#![forbid(unsafe_code)]` across all MLN/plugin crates.
+5. **Supply Chain & CI**: `.github/workflows/ci.yml` runs `cargo check`, `cargo clippy`, `cargo test` (excluding the 2 vendored ChartMelogne test targets that reference upstream `bench/fixtures/`), and `cargo deny check` against `deny.toml` (`[advisories]`, `[bans]`, `[sources]`, `[licenses]`).
+6. **Licensing**: All 15 AlgoMLN crates + `algomln-fuzz` reference the root `LICENSE` (AlgoMLN Non-Commercial Software License v2.0); vendored `vendor/chartmelogne-rs/` retains its upstream `LICENSE` (WTRMLN Non-Commercial Software License v1.0).
