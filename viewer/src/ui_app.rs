@@ -15,6 +15,7 @@ use chartmelogne_core::types::{CandleData, ChartMarker, ChartType, ViewportMode}
 use chartmelogne_core::viewport::{Viewport, ViewportOptions};
 use chartmelogne_render::{ChartRenderer, ViewParams};
 use i_slint_backend_winit::WinitWindowAccessor;
+#[cfg(windows)]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 use slint::wgpu_30::wgpu;
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -23,11 +24,14 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows_sys::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
 };
+#[cfg(windows)]
 use windows_sys::Win32::UI::Controls::MARGINS;
 use winit::window::ResizeDirection;
 
@@ -309,6 +313,7 @@ fn select_and_configure_backend() -> GraphicsBackendChoice {
     choice
 }
 
+#[cfg(windows)]
 fn win32_hwnd(win: &slint::Window) -> Option<HWND> {
     let wh = win.window_handle();
     let handle = wh.window_handle().ok()?;
@@ -319,6 +324,7 @@ fn win32_hwnd(win: &slint::Window) -> Option<HWND> {
     }
 }
 
+#[cfg(windows)]
 fn apply_win11_mica_and_corners(win: &slint::Window) -> bool {
     let Some(hwnd) = win32_hwnd(win) else {
         return false;
@@ -356,6 +362,12 @@ fn apply_win11_mica_and_corners(win: &slint::Window) -> bool {
     }
 }
 
+#[cfg(not(windows))]
+fn apply_win11_mica_and_corners(_win: &slint::Window) -> bool {
+    false
+}
+
+#[cfg(windows)]
 fn apply_win11_corners_only(win: &slint::Window) {
     let Some(hwnd) = win32_hwnd(win) else {
         return;
@@ -370,6 +382,9 @@ fn apply_win11_corners_only(win: &slint::Window) {
         );
     }
 }
+
+#[cfg(not(windows))]
+fn apply_win11_corners_only(_win: &slint::Window) {}
 
 fn sync_sidebar_ui(
     ui: &BacktestViewerWindow,

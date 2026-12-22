@@ -47,6 +47,8 @@ pollster = { version = "0.4", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 i-slint-backend-winit = { version = "~1.18", optional = true }
 winit = { version = "0.30", optional = true }
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
