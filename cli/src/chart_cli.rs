@@ -322,6 +322,60 @@ pub fn write_candles_csv(path: &Path, candles: &[Candle]) -> Result<(), std::io:
     Ok(())
 }
 
+fn validate_price_field<'a>(s: &'a str, field: &str) -> Result<&'a str, String> {
+    if s.is_empty()
+        || s.contains(',')
+        || s.contains('"')
+        || s.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("invalid {field} value in CSV: {s:?}"));
+    }
+    let parsed: f64 = s
+        .parse()
+        .map_err(|_| format!("invalid numeric {field} value in CSV: {s:?}"))?;
+    if !parsed.is_finite() {
+        return Err(format!("non-finite {field} value in CSV: {s:?}"));
+    }
+    Ok(s)
+}
+
+fn sanitize_marker_label(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c == ',' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn escape_toml_basic_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{0008}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xFFFF {
+                    out.push_str(&format!("\\u{code:04x}"));
+                } else {
+                    out.push_str(&format!("\\U{code:08x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Filter `trades.csv` for `symbol` and write ChartMelogne entry/exit markers CSV.
 pub fn export_trade_markers_csv(
     trades_csv: &Path,
@@ -330,8 +384,8 @@ pub fn export_trade_markers_csv(
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let mut rdr = csv::Reader::from_path(trades_csv)
         .map_err(|e| format!("failed to open {}: {e}", trades_csv.display()))?;
-    let mut w = BufWriter::new(File::create(out_csv)?);
-    writeln!(w, "entry_time,exit_time,entry_price,exit_price,side,id")?;
+    let mut w = csv::Writer::from_writer(BufWriter::new(File::create(out_csv)?));
+    w.write_record(["entry_time", "exit_time", "entry_price", "exit_price", "side", "id"])?;
     let mut count = 0usize;
     for row in rdr.deserialize::<TradeCsvRow>() {
         let r = row?;
@@ -342,13 +396,18 @@ pub fn export_trade_markers_csv(
             Some(s) => parse_marker_side(s)?,
             None => "buy",
         };
-        // ChartMelogne splits CSV lines by ',', so keep labels comma-free.
-        let label = format!("q{} {:+.2}", r.qty, r.net_pnl);
-        writeln!(
-            w,
-            "{},{},{},{},{},{}",
-            r.entry_ts, r.exit_ts, r.avg_entry, r.avg_exit, side, label
-        )?;
+        let avg_entry = validate_price_field(&r.avg_entry, "avg_entry")?;
+        let avg_exit = validate_price_field(&r.avg_exit, "avg_exit")?;
+        // ChartMelogne splits CSV lines by ',', so keep labels comma- and control-free.
+        let label = sanitize_marker_label(&format!("q{} {:+.2}", r.qty, r.net_pnl));
+        w.write_record([
+            r.entry_ts.to_string(),
+            r.exit_ts.to_string(),
+            avg_entry.to_string(),
+            avg_exit.to_string(),
+            side.to_string(),
+            label,
+        ])?;
         count += 1;
     }
     w.flush()?;
@@ -363,8 +422,8 @@ pub fn export_fill_markers_csv(
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let mut rdr = csv::Reader::from_path(fills_csv)
         .map_err(|e| format!("failed to open {}: {e}", fills_csv.display()))?;
-    let mut w = BufWriter::new(File::create(out_csv)?);
-    writeln!(w, "time,kind,price,id")?;
+    let mut w = csv::Writer::from_writer(BufWriter::new(File::create(out_csv)?));
+    w.write_record(["time", "kind", "price", "id"])?;
     let mut count = 0usize;
     for row in rdr.deserialize::<FillCsvRow>() {
         let r = row?;
@@ -372,8 +431,10 @@ pub fn export_fill_markers_csv(
             continue;
         }
         let kind = parse_marker_side(&r.side)?;
-        let clean_id = r.order_id.replace(',', "_");
-        writeln!(w, "{},{},{},{} q{}", r.ts, kind, r.price, clean_id, r.qty)?;
+        let price = validate_price_field(&r.price, "price")?;
+        let clean_id = sanitize_marker_label(&r.order_id);
+        let label = format!("{clean_id} q{}", r.qty);
+        w.write_record([r.ts.to_string(), kind.to_string(), price.to_string(), label])?;
         count += 1;
     }
     w.flush()?;
@@ -387,11 +448,10 @@ pub fn write_chart_manifest(
     tf: Timeframe,
     has_markers: bool,
 ) -> Result<(), std::io::Error> {
+    let title = escape_toml_basic_string(&format!("AlgoMLN - {} ({})", symbol, tf.as_str()));
+    let sym = escape_toml_basic_string(symbol);
     let mut content = format!(
-        "title = \"AlgoMLN - {} ({})\"\nsymbol = \"{}\"\n\n[candles]\npath = \"candles.csv\"\n",
-        symbol,
-        tf.as_str(),
-        symbol
+        "title = \"{title}\"\nsymbol = \"{sym}\"\n\n[candles]\npath = \"candles.csv\"\n"
     );
     if has_markers {
         content.push_str("\n[[markers]]\npath = \"markers.csv\"\n");
@@ -642,5 +702,86 @@ mod tests {
                 "expected symbol {bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn test_write_chart_manifest_escapes_toml_string() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_chart_test_toml_escape_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let toml_path = dir.join("chart.toml");
+
+        let tricky = "SYM\"\\\n[injected]\t\r\u{0007}";
+        write_chart_manifest(&toml_path, tricky, Timeframe::M1, true).unwrap();
+        let written = fs::read_to_string(&toml_path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(!written.contains("\n[injected]"), "raw newline injected TOML section: {written}");
+        assert!(
+            written.contains(r#"symbol = "SYM\"\\\n[injected]\t\r\u0007""#),
+            "unexpected escaped symbol line in: {written}"
+        );
+    }
+
+    #[test]
+    fn test_export_fill_markers_escapes_quotes_and_blocks_line_injection() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_chart_test_csv_escape_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fills_csv = dir.join("fills.csv");
+        let out_csv = dir.join("markers.csv");
+
+        fs::write(
+            &fills_csv,
+            concat!(
+                "ts,symbol,order_id,side,qty,price,price_paise,fees,fees_paise,reason\n",
+                "1735703340,RELIANCE,\"ord\"\"1,evil\n999\",Buy,1,1215.6,121560,0.0,0,\"Rule(\"\"r1\"\")\"\n"
+            ),
+        )
+        .unwrap();
+
+        let count = export_fill_markers_csv(&fills_csv, &out_csv, "RELIANCE").unwrap();
+        let written = fs::read_to_string(&out_csv).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(count, 1);
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 2, "must not inject extra lines: {written:?}");
+        assert!(
+            lines[1].contains("\"ord\"\"1_evil_999 q1\""),
+            "quotes must be RFC-4180 escaped and commas/newlines sanitized: {:?}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn test_export_trade_markers_rejects_injected_price_field() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_chart_test_price_inject_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let trades_csv = dir.join("trades.csv");
+        let out_csv = dir.join("markers.csv");
+
+        fs::write(
+            &trades_csv,
+            concat!(
+                "symbol,entry_ts,exit_ts,qty,avg_entry,avg_entry_paise,avg_exit,avg_exit_paise,fees,fees_paise,net_pnl,net_pnl_paise,exit_reason\n",
+                "TCS,1735704720,1735704780,1,\"4101.0\n999,buy\",410100,4095.7,409570,0.0,0,-5.3,-530,\"Rule(\"\"r2\"\")\"\n"
+            ),
+        )
+        .unwrap();
+
+        let res = export_trade_markers_csv(&trades_csv, &out_csv, "TCS");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(res.is_err());
     }
 }
