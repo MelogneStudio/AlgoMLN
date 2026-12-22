@@ -459,37 +459,57 @@ pub fn write_chart_manifest(
     fs::write(path, content)
 }
 
+fn chartmelogne_bin_name() -> String {
+    format!("chartmelogne{}", std::env::consts::EXE_SUFFIX)
+}
+
 fn find_chartmelogne_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    let env_bin = std::env::var_os("CHARTMELOGNE_BIN").map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(PathBuf::from));
+    let path_var = std::env::var_os("PATH");
+    find_chartmelogne_bin_with(explicit, env_bin.as_deref(), exe_dir.as_deref(), path_var.as_deref())
+}
+
+fn find_chartmelogne_bin_with(
+    explicit: Option<&Path>,
+    env_bin: Option<&Path>,
+    exe_dir: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    let bin_name = chartmelogne_bin_name();
     if let Some(p) = explicit {
         if p.exists() {
             return Ok(p.to_path_buf());
         }
         return Err(format!("chartmelogne binary not found at {}", p.display()));
     }
-    if let Ok(env_path) = std::env::var("CHARTMELOGNE_BIN") {
-        let p = PathBuf::from(&env_path);
+    if let Some(p) = env_bin {
         if p.exists() {
-            return Ok(p);
+            return Ok(p.to_path_buf());
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join("chartmelogne.exe");
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join(&bin_name);
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    if let Some(paths) = path_var {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join(&bin_name);
             if candidate.exists() {
                 return Ok(candidate);
             }
         }
     }
-    let cwd_candidate = PathBuf::from("chartmelogne.exe");
-    if cwd_candidate.exists() {
-        return Ok(std::env::current_dir()
-            .map(|d| d.join("chartmelogne.exe"))
-            .unwrap_or(cwd_candidate));
-    }
-    Err(
-        "chartmelogne.exe not found (pass --chartmelogne <PATH>, set CHARTMELOGNE_BIN, or place chartmelogne.exe in the working directory)"
-            .to_string(),
-    )
+    Err(format!(
+        "{bin_name} not found (pass --chartmelogne <PATH>, set CHARTMELOGNE_BIN, place it next to the algomln binary, or add it to PATH)"
+    ))
 }
 
 fn chart_output_dir(out_base: &Path, symbol: &str) -> Result<PathBuf, String> {
@@ -783,5 +803,35 @@ mod tests {
         let res = export_trade_markers_csv(&trades_csv, &out_csv, "TCS");
         let _ = fs::remove_dir_all(&dir);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_find_chartmelogne_bin_uses_exe_suffix_path_and_skips_cwd() {
+        let root = std::env::temp_dir().join(format!(
+            "algomln_chart_test_bin_lookup_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let path_dir = root.join("bin");
+        let exe_dir = root.join("exe");
+        fs::create_dir_all(&path_dir).unwrap();
+        fs::create_dir_all(&exe_dir).unwrap();
+
+        let bin_name = chartmelogne_bin_name();
+        let path_bin = path_dir.join(&bin_name);
+        fs::write(&path_bin, b"stub").unwrap();
+
+        // Must NOT pick up repo-root ./chartmelogne.exe when no explicit/env/exe_dir/PATH match exists.
+        let none_res = find_chartmelogne_bin_with(None, None, Some(&exe_dir), None);
+        assert!(
+            none_res.is_err(),
+            "must not fall back to CWD binary, got: {none_res:?}"
+        );
+
+        // Must find binary via PATH (and skip empty PATH segments).
+        let joined_path = std::env::join_paths([PathBuf::new(), path_dir.clone()]).unwrap();
+        let found = find_chartmelogne_bin_with(None, None, Some(&exe_dir), Some(joined_path.as_os_str()));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(found.unwrap(), path_bin);
     }
 }
