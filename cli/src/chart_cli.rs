@@ -154,7 +154,7 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .get("--out")
         .map(PathBuf::from)
         .unwrap_or_else(|| run_dir.join("charts"));
-    let chart_dir = out_base.join(&symbol);
+    let chart_dir = chart_output_dir(&out_base, &symbol)?;
     fs::create_dir_all(&chart_dir)?;
 
     let candles = load_symbol_candles(&data_dir, &symbol, manifest.timeframe, manifest.range)?;
@@ -432,6 +432,31 @@ fn find_chartmelogne_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
     )
 }
 
+fn chart_output_dir(out_base: &Path, symbol: &str) -> Result<PathBuf, String> {
+    if symbol.trim().is_empty() {
+        return Err("invalid symbol for chart export: cannot be empty".to_string());
+    }
+    if symbol == "."
+        || symbol == ".."
+        || symbol.contains('/')
+        || symbol.contains('\\')
+        || symbol.contains(':')
+        || symbol.contains("..")
+        || symbol.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "invalid symbol for chart export (unsafe path component): {symbol:?}"
+        ));
+    }
+    let mut comps = Path::new(symbol).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(out_base.join(symbol)),
+        _ => Err(format!(
+            "invalid symbol for chart export (unsafe path component): {symbol:?}"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,5 +612,35 @@ mod tests {
         let bad = export_trade_markers_csv(&trades_csv, &out_csv, "TCS");
         let _ = fs::remove_dir_all(&dir);
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn test_chart_output_dir_rejects_path_traversal_and_separators() {
+        let base = Path::new("run-output/charts");
+        assert_eq!(chart_output_dir(base, "RELIANCE").unwrap(), base.join("RELIANCE"));
+        assert_eq!(chart_output_dir(base, "M&M").unwrap(), base.join("M&M"));
+        assert_eq!(chart_output_dir(base, "BAJAJ-AUTO").unwrap(), base.join("BAJAJ-AUTO"));
+
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../outside",
+            "../../etc/passwd",
+            "foo/bar",
+            "foo\\bar",
+            "/abs/path",
+            "\\abs\\path",
+            "C:\\temp\\x",
+            "C:evil",
+            "SYM\0EVIL",
+            "SYM\nEVIL",
+        ] {
+            assert!(
+                chart_output_dir(base, bad).is_err(),
+                "expected symbol {bad:?} to be rejected"
+            );
+        }
     }
 }
