@@ -979,3 +979,35 @@ fn realized_pnl_avoids_per_share_fee_rounding_drift() {
     assert_eq!(t.realized_loss_today_paise(), 600);
     assert_eq!(t.cash_paise() - 20_000_000, -600);
 }
+
+#[test]
+fn invalid_fill_price_or_fees_rejects_and_closes_order() {
+    for (price, fees) in [
+        (f64::NAN, 0.0),
+        (f64::INFINITY, 0.0),
+        (0.0, 0.0),
+        (-5.0, 0.0),
+        (10.0, f64::NAN),
+        (10.0, -1.0),
+    ] {
+        let mut t = trader("TRADE_IN ABC\nWHEN close > 1\nBUY 5\n", 100.0);
+        let order = t
+            .on_frame(&frame(1, &[("rule_1", true)], &[]), &candle(1, 10.0), Mode::Act)
+            .orders
+            .remove(0);
+        let events = t.on_order_event(OrderEvent::Filled {
+            id: order.client_order_id.clone(),
+            qty: 5,
+            price,
+            fees,
+        });
+        assert_eq!(t.order_state(&order.client_order_id), Some(OrderState::Rejected));
+        assert_eq!(t.pending_order_count(), 0);
+        assert_eq!(t.reserved_cash_paise(), 0);
+        assert!(events.iter().any(|e| matches!(e, TraderEvent::OrderRejected { .. })));
+        assert!(events.iter().any(|e| matches!(e, TraderEvent::OrderClosed { .. })));
+        assert_eq!(t.cash_paise(), 10_000);
+        assert_eq!(t.net_position("ABC"), 0);
+        assert_eq!(t.accepted_buys_today(), 0);
+    }
+}

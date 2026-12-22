@@ -173,56 +173,61 @@ impl Trader {
                     ) {
                         return events;
                     }
-                    if o.state == OrderState::Submitted && o.req.side == Side::Buy {
-                        self.accepted_buys_today += 1;
-                    }
                     if !price.is_finite() || price <= 0.0 || !fees.is_finite() || fees < 0.0 {
-                        return events;
-                    }
-                    let booked_price_paise = rupees_to_paise(price);
-                    let mut booked_fees_paise = rupees_to_paise(fees);
-                    let remaining_before = o.remaining();
-                    let mut q = qty.min(remaining_before);
-                    if o.req.side == Side::Buy && booked_price_paise > 0 {
-                        let max_affordable = ((self.cash_paise.saturating_sub(booked_fees_paise)).max(0)
-                            / booked_price_paise) as u64;
-                        q = q.min(max_affordable);
-                    }
-                    if q > 0 && q < qty {
-                        booked_fees_paise = round_half_even_ratio(
-                            booked_fees_paise as i128 * q as i128,
-                            qty as i128,
-                        )
-                        .clamp(0, i64::MAX as i128) as i64;
-                    }
-                    let booked_price = paise_to_rupees(booked_price_paise);
-                    let booked_fees = paise_to_rupees(booked_fees_paise);
-                    if q > 0 {
-                        o.filled += q;
-                        fill = Some((
-                            o.req.symbol.clone(),
-                            o.req.side,
-                            q,
-                            booked_price,
-                            booked_fees,
-                        ));
-                        events.push(TraderEvent::Fill {
+                        o.state = OrderState::Rejected;
+                        events.push(TraderEvent::OrderRejected {
                             id: id.clone(),
-                            qty: q,
-                            price: booked_price,
-                            fees: booked_fees,
-                        })
-                    }
-                    if matches!(ev, OrderEvent::Filled { .. }) || o.remaining() == 0 {
-                        debug_assert!(
-                            !matches!(ev, OrderEvent::Filled { .. }) || qty >= remaining_before,
-                            "terminal Filled booked {q} of {remaining_before} remaining for {}; \
-                             a broker adapter must report incremental fills or handle early close",
-                            o.req.client_order_id
-                        );
-                        o.state = OrderState::Filled
+                            reason: "invalid fill price or fees".into(),
+                        });
                     } else {
-                        o.state = OrderState::PartialFill
+                        if o.state == OrderState::Submitted && o.req.side == Side::Buy {
+                            self.accepted_buys_today += 1;
+                        }
+                        let booked_price_paise = rupees_to_paise(price);
+                        let mut booked_fees_paise = rupees_to_paise(fees);
+                        let remaining_before = o.remaining();
+                        let mut q = qty.min(remaining_before);
+                        if o.req.side == Side::Buy && booked_price_paise > 0 {
+                            let max_affordable = ((self.cash_paise.saturating_sub(booked_fees_paise)).max(0)
+                                / booked_price_paise) as u64;
+                            q = q.min(max_affordable);
+                        }
+                        if q > 0 && q < qty {
+                            booked_fees_paise = round_half_even_ratio(
+                                booked_fees_paise as i128 * q as i128,
+                                qty as i128,
+                            )
+                            .clamp(0, i64::MAX as i128) as i64;
+                        }
+                        let booked_price = paise_to_rupees(booked_price_paise);
+                        let booked_fees = paise_to_rupees(booked_fees_paise);
+                        if q > 0 {
+                            o.filled += q;
+                            fill = Some((
+                                o.req.symbol.clone(),
+                                o.req.side,
+                                q,
+                                booked_price,
+                                booked_fees,
+                            ));
+                            events.push(TraderEvent::Fill {
+                                id: id.clone(),
+                                qty: q,
+                                price: booked_price,
+                                fees: booked_fees,
+                            })
+                        }
+                        if matches!(ev, OrderEvent::Filled { .. }) || o.remaining() == 0 {
+                            debug_assert!(
+                                !matches!(ev, OrderEvent::Filled { .. }) || qty >= remaining_before,
+                                "terminal Filled booked {q} of {remaining_before} remaining for {}; \
+                                 a broker adapter must report incremental fills or handle early close",
+                                o.req.client_order_id
+                            );
+                            o.state = OrderState::Filled
+                        } else {
+                            o.state = OrderState::PartialFill
+                        }
                     }
                 }
                 OrderEvent::Rejected { reason, .. } => {
