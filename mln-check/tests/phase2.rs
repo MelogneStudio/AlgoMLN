@@ -599,3 +599,21 @@ fn exponential_def_dag_is_rejected_with_budget_error() {
     let out = run_check(&src);
     assert_has_code(&out, "E0210");
 }
+
+#[test]
+fn deep_left_assoc_expr_in_top_level_and_def_does_not_stack_overflow() {
+    let deep_add = format!("x = {}1\nentry = x > 0\nexit = false\n", "1 + ".repeat(15_000));
+    let out = run_check(&deep_add);
+    assert!(out.is_ok(), "unexpected errors: {:?}", out.diags);
+
+    let deep_def = format!(
+        "def f() = {}1\nentry = f() > 0\nexit = false\n",
+        "1 + ".repeat(15_000)
+    );
+    let out_def = run_check(&deep_def);
+    assert!(out_def.is_ok(), "unexpected errors: {:?}", out_def.diags);
+
+    let deep_attr = format!("def g() = close{}\nentry = false\nexit = false\n", ".a".repeat(15_000));
+    let out_attr = run_check(&deep_attr);
+    assert_has_code(&out_attr, "E0300");
+}

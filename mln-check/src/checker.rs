@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use mln_lang::{
-    Arg, CmpOp, CompareOp, Def, Diagnostic, EventSpec, Expr, GuardSpec, Program, ScoreStmt,
-    Severity, Span, StateReset, Stmt,
+    Arg, BinOp, CmpOp, CompareOp, Def, Diagnostic, EventSpec, Expr, GuardSpec, Ident, Program,
+    ScoreStmt, Severity, Span, StateReset, Stmt, UnOp,
 };
 use mln_std::{std_registry, OpRegistry, OpSpec, ParamTy, ReturnTy};
 
@@ -1145,587 +1145,791 @@ impl<'a> Checker<'a> {
 
     fn check_expr(
         &mut self,
-        expr: &'a Expr,
-        ambient: Tf,
+        root: &'a Expr,
+        root_ambient: Tf,
         self_assign_target: Option<&str>,
     ) -> CheckedExpr {
-        match expr {
-            Expr::Num { value, pct, span } => CheckedExpr {
-                ty: Ty::Dec,
-                clock: Clock::Constant,
-                const_val: Some(ConstVal::Dec(*value, *pct)),
-                warmups: BTreeMap::new(),
-                span: *span,
+        enum Task<'a> {
+            Eval {
+                expr: &'a Expr,
+                ambient: Tf,
             },
-            Expr::Timeframe(tf) => CheckedExpr {
-                ty: Ty::Tf,
-                clock: Clock::Constant,
-                const_val: Some(ConstVal::Tf((*tf).into())),
-                warmups: BTreeMap::new(),
-                span: tf.span,
+            FinishUnary {
+                op: UnOp,
+                span: Span,
             },
-            Expr::Str(s, span) => CheckedExpr {
-                ty: Ty::Str,
-                clock: Clock::Constant,
-                const_val: Some(ConstVal::Str(s.clone())),
-                warmups: BTreeMap::new(),
-                span: *span,
+            FinishBinary {
+                op: BinOp,
+                span: Span,
             },
-            Expr::Bool(b, span) => CheckedExpr {
-                ty: Ty::Bool,
-                clock: Clock::Constant,
-                const_val: Some(ConstVal::Bool(*b)),
-                warmups: BTreeMap::new(),
-                span: *span,
+            FinishCompare {
+                rest: &'a [(CompareOp, Expr)],
+                span: Span,
             },
-            Expr::Error(span) => self.err_expr(*span),
-            Expr::Name(id) => {
-                if let Some(b) = self.lookup_local(&id.name) {
-                    return CheckedExpr {
-                        ty: b.ty,
-                        clock: b.clock,
-                        const_val: b.const_val,
-                        warmups: b.warmups,
-                        span: id.span,
-                    };
-                }
-                if self.is_declared_later_local(&id.name) {
-                    self.emit_error(
-                        "E0202",
-                        format!("use of `{}` before definition", id.name),
-                        id.span,
-                    );
-                    return self.err_expr(id.span);
-                }
-                if let Some(b) = self.lookup_global(&id.name) {
-                    return CheckedExpr {
-                        ty: b.ty,
-                        clock: b.clock,
-                        const_val: b.const_val,
-                        warmups: b.warmups,
-                        span: id.span,
-                    };
-                }
-                if id.name == "position" {
-                    return CheckedExpr {
-                        ty: Ty::Position,
-                        clock: Clock::Tf(ambient),
-                        const_val: None,
-                        warmups: BTreeMap::new(),
-                        span: id.span,
-                    };
-                }
-                if BUILTIN_SERIES.contains(&id.name.as_str()) {
-                    return CheckedExpr {
-                        ty: Ty::Num,
-                        clock: Clock::Tf(ambient),
-                        const_val: None,
-                        warmups: BTreeMap::new(),
-                        span: id.span,
-                    };
-                }
-                if id.name == "symbol"
-                    || self.defs.contains_key(&id.name)
-                    || self.registry.get(&id.name).is_some()
-                {
-                    self.emit_error(
-                        "E0300",
-                        format!("function `{}` must be called with `(...)`", id.name),
-                        id.span,
-                    );
-                    return self.err_expr(id.span);
-                }
-                if self_assign_target == Some(id.name.as_str())
-                    || self.declared_top.contains_key(&id.name)
-                {
-                    self.emit_error(
-                        "E0202",
-                        format!("use of `{}` before definition", id.name),
-                        id.span,
-                    );
-                } else {
-                    self.emit_error(
-                        "E0200",
-                        format!("unknown identifier `{}`", id.name),
-                        id.span,
-                    );
-                }
-                self.err_expr(id.span)
-            }
-            Expr::Unary { op, e, span } => {
-                let inner = self.check_expr(e, ambient, self_assign_target);
-                if inner.ty == Ty::Error {
-                    return self.err_expr(*span);
-                }
-                if !matches!(inner.ty, Ty::Num | Ty::Dec) {
-                    self.emit_error(
-                        "E0300",
-                        format!(
-                            "unary operator requires numeric operand, found {}",
-                            inner.ty
-                        ),
-                        *span,
-                    );
-                    return self.err_expr(*span);
-                }
-                let const_val = inner.const_val.as_ref().and_then(|v| fold_unary(*op, v));
-                CheckedExpr {
-                    ty: inner.ty,
-                    clock: inner.clock,
-                    const_val,
-                    warmups: inner.warmups,
-                    span: *span,
-                }
-            }
-            Expr::Binary { op, l, r, span } => {
-                let cl = self.check_expr(l, ambient, self_assign_target);
-                let cr = self.check_expr(r, ambient, self_assign_target);
-                if cl.ty == Ty::Error || cr.ty == Ty::Error {
-                    return self.err_expr(*span);
-                }
-                if !matches!(cl.ty, Ty::Num | Ty::Dec) || !matches!(cr.ty, Ty::Num | Ty::Dec) {
-                    self.emit_error(
-                        "E0300",
-                        format!(
-                            "binary arithmetic requires numeric operands, found {} and {}",
-                            cl.ty, cr.ty
-                        ),
-                        *span,
-                    );
-                    return self.err_expr(*span);
-                }
-                let ty = if cl.ty == Ty::Dec && cr.ty == Ty::Dec {
-                    Ty::Dec
-                } else {
-                    Ty::Num
-                };
-                let const_val = if ty == Ty::Dec {
-                    cl.const_val
-                        .as_ref()
-                        .zip(cr.const_val.as_ref())
-                        .and_then(|(a, b)| fold_binary(*op, a, b))
-                } else {
-                    None
-                };
-                let clock = combine_clocks(&[cl.clock, cr.clock]);
-                let warmups = merge_warmups(&[&cl.warmups, &cr.warmups]);
-                CheckedExpr {
-                    ty,
-                    clock,
-                    const_val,
-                    warmups,
-                    span: *span,
-                }
-            }
-            Expr::NumSuffix { suffix, span, .. } => {
-                self.emit_error(
-                    "E0300",
-                    format!("unexpanded number suffix `{suffix}` reached checker"),
-                    *span,
-                );
-                self.err_expr(*span)
-            }
-            Expr::Compare { first, rest, span } => {
-                let c0 = self.check_expr(first, ambient, self_assign_target);
-                let mut checked_rest = Vec::with_capacity(rest.len());
-                let mut any_err = c0.ty == Ty::Error;
-                for (op, rhs) in rest {
-                    let cr = self.check_expr(rhs, ambient, self_assign_target);
-                    if cr.ty == Ty::Error {
-                        any_err = true;
-                    }
-                    checked_rest.push((op, cr));
-                }
-                if any_err {
-                    return self.err_expr(*span);
-                }
+            FinishNot {
+                span: Span,
+            },
+            FinishBoolBin {
+                is_and: bool,
+                span: Span,
+            },
+            FinishIfElse {
+                span: Span,
+            },
+            FinishIndex {
+                span: Span,
+            },
+            FinishAttr {
+                base: &'a Expr,
+                name: &'a Ident,
+                span: Span,
+            },
+            FinishAt {
+                target_tf: Tf,
+                span: Span,
+            },
+            FinishBadCallee {
+                callee_span: Span,
+            },
+            DropVal,
+            PushErr(Span),
+        }
 
-                let mut prev = &c0;
-                let mut all_const = c0.const_val.is_some();
-                let mut const_acc = true;
-                for (op, cr) in &checked_rest {
-                    let CompareOp::Builtin(cmp_op) = op else {
-                        self.emit_error(
-                            "E0300",
-                            format!("unexpanded comparator `{}` reached checker", op.as_str()),
-                            *span,
-                        );
-                        return self.err_expr(*span);
-                    };
-                    if !types_comparable(*cmp_op, prev.ty, cr.ty) {
-                        self.emit_error(
-                            "E0300",
-                            format!("cannot compare {} and {}", prev.ty, cr.ty),
-                            *span,
-                        );
-                        return self.err_expr(*span);
-                    }
-                    if all_const {
-                        if let (Some(lv), Some(rv)) = (&prev.const_val, &cr.const_val) {
-                            if let Some(b) = fold_compare_pair(*cmp_op, lv, rv) {
-                                const_acc = const_acc && b;
-                            } else {
-                                all_const = false;
-                            }
-                        } else {
-                            all_const = false;
-                        }
-                    }
-                    prev = cr;
-                }
+        let mut work = vec![Task::Eval {
+            expr: root,
+            ambient: root_ambient,
+        }];
+        let mut vals: Vec<CheckedExpr> = Vec::new();
 
-                let mut clocks = Vec::with_capacity(1 + checked_rest.len());
-                clocks.push(c0.clock);
-                let mut warmup_refs: Vec<&BTreeMap<Tf, u64>> = Vec::with_capacity(1 + rest.len());
-                warmup_refs.push(&c0.warmups);
-                for (_, cr) in &checked_rest {
-                    clocks.push(cr.clock);
-                    warmup_refs.push(&cr.warmups);
+        while let Some(task) = work.pop() {
+            match task {
+                Task::DropVal => {
+                    let _ = vals.pop();
                 }
-                CheckedExpr {
-                    ty: Ty::Bool,
-                    clock: combine_clocks(&clocks),
-                    const_val: all_const.then_some(ConstVal::Bool(const_acc)),
-                    warmups: merge_warmups(&warmup_refs),
-                    span: *span,
+                Task::PushErr(span) => {
+                    vals.push(self.err_expr(span));
                 }
-            }
-            Expr::Not(inner, span) => {
-                let ci = self.check_expr(inner, ambient, self_assign_target);
-                if ci.ty == Ty::Error {
-                    return self.err_expr(*span);
-                }
-                if ci.ty != Ty::Bool {
-                    self.emit_error(
-                        "E0300",
-                        format!("`not` requires Bool operand, found {}", ci.ty),
-                        *span,
-                    );
-                    return self.err_expr(*span);
-                }
-                let const_val = ci.const_val.as_ref().and_then(fold_not);
-                CheckedExpr {
-                    ty: Ty::Bool,
-                    clock: ci.clock,
-                    const_val,
-                    warmups: ci.warmups,
-                    span: *span,
-                }
-            }
-            Expr::And(l, r, span) | Expr::Or(l, r, span) => {
-                let is_and = matches!(expr, Expr::And(_, _, _));
-                let cl = self.check_expr(l, ambient, self_assign_target);
-                let cr = self.check_expr(r, ambient, self_assign_target);
-                if cl.ty == Ty::Error || cr.ty == Ty::Error {
-                    return self.err_expr(*span);
-                }
-                if cl.ty != Ty::Bool || cr.ty != Ty::Bool {
-                    let op_name = if is_and { "and" } else { "or" };
-                    self.emit_error(
-                        "E0300",
-                        format!(
-                            "`{op_name}` requires Bool operands, found {} and {}",
-                            cl.ty, cr.ty
-                        ),
-                        *span,
-                    );
-                    return self.err_expr(*span);
-                }
-                let const_val =
-                    cl.const_val
-                        .as_ref()
-                        .zip(cr.const_val.as_ref())
-                        .and_then(|(a, b)| {
-                            if is_and {
-                                fold_and(a, b)
-                            } else {
-                                fold_or(a, b)
-                            }
-                        });
-                CheckedExpr {
-                    ty: Ty::Bool,
-                    clock: combine_clocks(&[cl.clock, cr.clock]),
-                    const_val,
-                    warmups: merge_warmups(&[&cl.warmups, &cr.warmups]),
-                    span: *span,
-                }
-            }
-            Expr::IfElse {
-                cond,
-                then,
-                otherwise,
-                span,
-            } => {
-                let cc = self.check_expr(cond, ambient, self_assign_target);
-                let ct = self.check_expr(then, ambient, self_assign_target);
-                let co = self.check_expr(otherwise, ambient, self_assign_target);
-                if cc.ty == Ty::Error || ct.ty == Ty::Error || co.ty == Ty::Error {
-                    return self.err_expr(*span);
-                }
-                if cc.ty != Ty::Bool {
-                    self.emit_error(
-                        "E0300",
-                        format!("`if` condition must be Bool, found {}", cc.ty),
-                        cc.span,
-                    );
-                    return self.err_expr(*span);
-                }
-                let cond_is_const = cc.const_val.is_some();
-                let ty = match (ct.ty, co.ty) {
-                    (Ty::Num | Ty::Dec, Ty::Num | Ty::Dec) => {
-                        if cond_is_const && ct.ty == Ty::Dec && co.ty == Ty::Dec {
-                            Ty::Dec
-                        } else {
-                            Ty::Num
-                        }
+                Task::FinishBadCallee { callee_span } => {
+                    let c = vals.pop().expect("callee checked expr");
+                    if c.ty != Ty::Error {
+                        self.emit_error("E0301", "expression is not callable", callee_span);
                     }
-                    (Ty::Bool, Ty::Bool) => Ty::Bool,
-                    (Ty::Tf, Ty::Tf) if cond_is_const => Ty::Tf,
-                    (Ty::Str, Ty::Str) if cond_is_const => Ty::Str,
-                    _ => {
-                        self.emit_error(
-                            "E0300",
-                            format!(
-                                "incompatible `if`/`else` branch types {} and {}",
-                                ct.ty, co.ty
-                            ),
-                            *span,
-                        );
-                        return self.err_expr(*span);
-                    }
-                };
-                let clock = combine_clocks(&[cc.clock, ct.clock, co.clock]);
-                let const_val = if clock == Clock::Constant
-                    && matches!(ty, Ty::Dec | Ty::Bool | Ty::Tf | Ty::Str)
-                {
-                    match &cc.const_val {
-                        Some(ConstVal::Bool(true)) => ct.const_val.clone(),
-                        Some(ConstVal::Bool(false)) => co.const_val.clone(),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                CheckedExpr {
-                    ty,
-                    clock,
-                    const_val,
-                    warmups: merge_warmups(&[&cc.warmups, &ct.warmups, &co.warmups]),
-                    span: *span,
                 }
-            }
-            Expr::Index { base, index, span } => {
-                let cb = self.check_expr(base, ambient, self_assign_target);
-                let ci = self.check_expr(index, ambient, self_assign_target);
-                if cb.ty == Ty::Error || ci.ty == Ty::Error {
-                    return self.err_expr(*span);
-                }
-                if !matches!(cb.ty, Ty::Num | Ty::Bool | Ty::Dec) {
-                    self.emit_error(
-                        "E0300",
-                        format!("cannot index expression of type {}", cb.ty),
-                        *span,
-                    );
-                    return self.err_expr(*span);
-                }
-                let k = if ci.ty == Ty::Dec && ci.clock == Clock::Constant {
-                    ci.const_val.as_ref().and_then(ConstVal::as_exact_int)
-                } else {
-                    None
-                };
-                let Some(k) = k else {
-                    self.emit_error("E0311", "index must be a constant integer", ci.span);
-                    return self.err_expr(*span);
-                };
-                if k < 0 {
-                    self.emit_error(
-                        "E0310",
-                        format!("negative index `{k}` would read the future"),
-                        ci.span,
-                    );
-                    return self.err_expr(*span);
-                }
-                let mut warmups = cb.warmups;
-                if let Clock::Tf(tf) = cb.clock {
-                    let entry = warmups.entry(tf).or_insert(0);
-                    *entry = entry.saturating_add(k as u64);
-                }
-                CheckedExpr {
-                    ty: cb.ty,
-                    clock: cb.clock,
-                    const_val: if cb.clock == Clock::Constant {
-                        cb.const_val
-                    } else {
-                        None
-                    },
-                    warmups,
-                    span: *span,
-                }
-            }
-            Expr::Attr { base, name, span } => {
-                let cb = self.check_expr(base, ambient, self_assign_target);
-                match cb.ty {
-                    Ty::Error => self.err_expr(*span),
-                    Ty::Position => {
-                        let ty = match name.name.as_str() {
-                            "side" => Ty::Str,
-                            "entry_price" | "bars_held" | "pnl" => Ty::Num,
-                            _ => {
-                                self.emit_error(
-                                    "E0300",
-                                    format!("unknown `position` attribute `.{}`", name.name),
-                                    *span,
-                                );
-                                return self.err_expr(*span);
+                Task::Eval { expr, ambient } => match expr {
+                    Expr::Num { value, pct, span } => vals.push(CheckedExpr {
+                        ty: Ty::Dec,
+                        clock: Clock::Constant,
+                        const_val: Some(ConstVal::Dec(*value, *pct)),
+                        warmups: BTreeMap::new(),
+                        span: *span,
+                    }),
+                    Expr::Timeframe(tf) => vals.push(CheckedExpr {
+                        ty: Ty::Tf,
+                        clock: Clock::Constant,
+                        const_val: Some(ConstVal::Tf((*tf).into())),
+                        warmups: BTreeMap::new(),
+                        span: tf.span,
+                    }),
+                    Expr::Str(s, span) => vals.push(CheckedExpr {
+                        ty: Ty::Str,
+                        clock: Clock::Constant,
+                        const_val: Some(ConstVal::Str(s.clone())),
+                        warmups: BTreeMap::new(),
+                        span: *span,
+                    }),
+                    Expr::Bool(b, span) => vals.push(CheckedExpr {
+                        ty: Ty::Bool,
+                        clock: Clock::Constant,
+                        const_val: Some(ConstVal::Bool(*b)),
+                        warmups: BTreeMap::new(),
+                        span: *span,
+                    }),
+                    Expr::Error(span) => vals.push(self.err_expr(*span)),
+                    Expr::Name(id) => {
+                        let ce = if let Some(b) = self.lookup_local(&id.name) {
+                            CheckedExpr {
+                                ty: b.ty,
+                                clock: b.clock,
+                                const_val: b.const_val,
+                                warmups: b.warmups,
+                                span: id.span,
                             }
-                        };
-                        CheckedExpr {
-                            ty,
-                            clock: cb.clock,
-                            const_val: None,
-                            warmups: BTreeMap::new(),
-                            span: *span,
-                        }
-                    }
-                    Ty::Symbol => {
-                        let ty = match name.name.as_str() {
-                            "open" | "high" | "low" | "close" | "volume" => Ty::Num,
-                            "stale" => Ty::Bool,
-                            _ => {
-                                self.emit_error(
-                                    "E0300",
-                                    format!("unknown `symbol` attribute `.{}`", name.name),
-                                    *span,
-                                );
-                                return self.err_expr(*span);
+                        } else if self.is_declared_later_local(&id.name) {
+                            self.emit_error(
+                                "E0202",
+                                format!("use of `{}` before definition", id.name),
+                                id.span,
+                            );
+                            self.err_expr(id.span)
+                        } else if let Some(b) = self.lookup_global(&id.name) {
+                            CheckedExpr {
+                                ty: b.ty,
+                                clock: b.clock,
+                                const_val: b.const_val,
+                                warmups: b.warmups,
+                                span: id.span,
                             }
-                        };
-                        CheckedExpr {
-                            ty,
-                            clock: cb.clock,
-                            const_val: None,
-                            warmups: BTreeMap::new(),
-                            span: *span,
-                        }
-                    }
-                    Ty::Num => {
-                        let kind = detect_multi_output_kind(base).or_else(|| {
-                            if let Expr::Name(v) = base.as_ref() {
-                                self.scopes
-                                    .last()
-                                    .and_then(|s| s.get(&v.name))
-                                    .or_else(|| self.globals.get(&v.name))
-                                    .and_then(|b| b.multi_output)
-                            } else {
-                                None
+                        } else if id.name == "position" {
+                            CheckedExpr {
+                                ty: Ty::Position,
+                                clock: Clock::Tf(ambient),
+                                const_val: None,
+                                warmups: BTreeMap::new(),
+                                span: id.span,
                             }
-                        });
-                        let valid = match kind {
-                            Some("bollinger") => {
-                                matches!(name.name.as_str(), "upper" | "mid" | "lower")
-                            }
-                            Some("macd") => matches!(name.name.as_str(), "line" | "signal" | "hist"),
-                            _ => false,
-                        };
-                        if valid {
+                        } else if BUILTIN_SERIES.contains(&id.name.as_str()) {
                             CheckedExpr {
                                 ty: Ty::Num,
-                                clock: cb.clock,
+                                clock: Clock::Tf(ambient),
                                 const_val: None,
-                                warmups: cb.warmups,
-                                span: *span,
+                                warmups: BTreeMap::new(),
+                                span: id.span,
                             }
-                        } else {
+                        } else if id.name == "symbol"
+                            || self.defs.contains_key(&id.name)
+                            || self.registry.get(&id.name).is_some()
+                        {
                             self.emit_error(
                                 "E0300",
-                                format!("attribute `.{}` is not supported on {}", name.name, cb.ty),
-                                *span,
+                                format!("function `{}` must be called with `(...)`", id.name),
+                                id.span,
                             );
-                            self.err_expr(*span)
-                        }
+                            self.err_expr(id.span)
+                        } else if self_assign_target == Some(id.name.as_str())
+                            || self.declared_top.contains_key(&id.name)
+                        {
+                            self.emit_error(
+                                "E0202",
+                                format!("use of `{}` before definition", id.name),
+                                id.span,
+                            );
+                            self.err_expr(id.span)
+                        } else {
+                            self.emit_error(
+                                "E0200",
+                                format!("unknown identifier `{}`", id.name),
+                                id.span,
+                            );
+                            self.err_expr(id.span)
+                        };
+                        vals.push(ce);
                     }
-                    _ => {
+                    Expr::Unary { op, e, span } => {
+                        work.push(Task::FinishUnary {
+                            op: *op,
+                            span: *span,
+                        });
+                        work.push(Task::Eval { expr: e, ambient });
+                    }
+                    Expr::Binary { op, l, r, span } => {
+                        work.push(Task::FinishBinary {
+                            op: *op,
+                            span: *span,
+                        });
+                        work.push(Task::Eval { expr: r, ambient });
+                        work.push(Task::Eval { expr: l, ambient });
+                    }
+                    Expr::NumSuffix { suffix, span, .. } => {
                         self.emit_error(
                             "E0300",
-                            format!("attribute `.{}` is not supported on {}", name.name, cb.ty),
+                            format!("unexpanded number suffix `{suffix}` reached checker"),
                             *span,
                         );
-                        self.err_expr(*span)
+                        vals.push(self.err_expr(*span));
                     }
-                }
-            }
-            Expr::At { base, tf, span } => {
-                let target_tf = Tf::from(*tf);
-                if target_tf.minutes() < ambient.minutes() {
-                    self.emit_error(
-                        "E0401",
-                        format!(
-                            "finer clock `{target_tf}` cannot be used inside coarser clock `{ambient}`"
-                        ),
-                        tf.span,
-                    );
-                    return self.err_expr(*span);
-                }
-                let cb = self.check_expr(base, target_tf, self_assign_target);
-                if cb.ty == Ty::Error {
-                    return self.err_expr(*span);
-                }
-                if matches!(cb.ty, Ty::Position | Ty::Symbol) {
-                    self.emit_error("E0300", format!("cannot apply `@` to `{}`", cb.ty), *span);
-                    return self.err_expr(*span);
-                }
-                match cb.clock {
-                    Clock::Constant => {
-                        self.emit_error(
-                            "E0402",
-                            "cannot apply `@` to a constant expression",
-                            *span,
-                        );
-                        self.err_expr(*span)
+                    Expr::Compare { first, rest, span } => {
+                        work.push(Task::FinishCompare { rest, span: *span });
+                        for (_, rhs) in rest.iter().rev() {
+                            work.push(Task::Eval { expr: rhs, ambient });
+                        }
+                        work.push(Task::Eval {
+                            expr: first,
+                            ambient,
+                        });
                     }
-                    Clock::Tf(c) => {
-                        if c.minutes() < target_tf.minutes() {
+                    Expr::Not(inner, span) => {
+                        work.push(Task::FinishNot { span: *span });
+                        work.push(Task::Eval {
+                            expr: inner,
+                            ambient,
+                        });
+                    }
+                    Expr::And(l, r, span) | Expr::Or(l, r, span) => {
+                        let is_and = matches!(expr, Expr::And(_, _, _));
+                        work.push(Task::FinishBoolBin {
+                            is_and,
+                            span: *span,
+                        });
+                        work.push(Task::Eval { expr: r, ambient });
+                        work.push(Task::Eval { expr: l, ambient });
+                    }
+                    Expr::IfElse {
+                        cond,
+                        then,
+                        otherwise,
+                        span,
+                    } => {
+                        work.push(Task::FinishIfElse { span: *span });
+                        work.push(Task::Eval {
+                            expr: otherwise,
+                            ambient,
+                        });
+                        work.push(Task::Eval {
+                            expr: then,
+                            ambient,
+                        });
+                        work.push(Task::Eval {
+                            expr: cond,
+                            ambient,
+                        });
+                    }
+                    Expr::Index { base, index, span } => {
+                        work.push(Task::FinishIndex { span: *span });
+                        work.push(Task::Eval {
+                            expr: index,
+                            ambient,
+                        });
+                        work.push(Task::Eval {
+                            expr: base,
+                            ambient,
+                        });
+                    }
+                    Expr::Attr { base, name, span } => {
+                        work.push(Task::FinishAttr {
+                            base,
+                            name,
+                            span: *span,
+                        });
+                        work.push(Task::Eval {
+                            expr: base,
+                            ambient,
+                        });
+                    }
+                    Expr::At { base, tf, span } => {
+                        let target_tf = Tf::from(*tf);
+                        if target_tf.minutes() < ambient.minutes() {
                             self.emit_error(
                                 "E0401",
                                 format!(
-                                    "finer clock `{c}` cannot be aligned to coarser clock `{target_tf}`"
+                                    "finer clock `{target_tf}` cannot be used inside coarser clock `{ambient}`"
                                 ),
-                                *span,
+                                tf.span,
                             );
-                            return self.err_expr(*span);
-                        }
-                        CheckedExpr {
-                            ty: cb.ty,
-                            clock: Clock::Tf(target_tf),
-                            const_val: None,
-                            warmups: cb.warmups,
-                            span: *span,
+                            vals.push(self.err_expr(*span));
+                        } else {
+                            work.push(Task::FinishAt {
+                                target_tf,
+                                span: *span,
+                            });
+                            work.push(Task::Eval {
+                                expr: base,
+                                ambient: target_tf,
+                            });
                         }
                     }
+                    Expr::Call { callee, args, span } => {
+                        if let Expr::Name(id) = callee.as_ref() {
+                            let ce =
+                                self.check_named_call(id, args, *span, ambient, self_assign_target);
+                            vals.push(ce);
+                        } else {
+                            work.push(Task::PushErr(*span));
+                            for arg in args.iter().rev() {
+                                work.push(Task::DropVal);
+                                work.push(Task::Eval {
+                                    expr: &arg.value,
+                                    ambient,
+                                });
+                            }
+                            work.push(Task::FinishBadCallee {
+                                callee_span: callee.span(),
+                            });
+                            work.push(Task::Eval {
+                                expr: callee,
+                                ambient,
+                            });
+                        }
+                    }
+                },
+                Task::FinishUnary { op, span } => {
+                    let inner = vals.pop().expect("unary operand");
+                    if inner.ty == Ty::Error {
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    if !matches!(inner.ty, Ty::Num | Ty::Dec) {
+                        self.emit_error(
+                            "E0300",
+                            format!(
+                                "unary operator requires numeric operand, found {}",
+                                inner.ty
+                            ),
+                            span,
+                        );
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    let const_val = inner.const_val.as_ref().and_then(|v| fold_unary(op, v));
+                    vals.push(CheckedExpr {
+                        ty: inner.ty,
+                        clock: inner.clock,
+                        const_val,
+                        warmups: inner.warmups,
+                        span,
+                    });
+                }
+                Task::FinishBinary { op, span } => {
+                    let cr = vals.pop().expect("binary rhs");
+                    let cl = vals.pop().expect("binary lhs");
+                    if cl.ty == Ty::Error || cr.ty == Ty::Error {
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    if !matches!(cl.ty, Ty::Num | Ty::Dec) || !matches!(cr.ty, Ty::Num | Ty::Dec) {
+                        self.emit_error(
+                            "E0300",
+                            format!(
+                                "binary arithmetic requires numeric operands, found {} and {}",
+                                cl.ty, cr.ty
+                            ),
+                            span,
+                        );
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    let ty = if cl.ty == Ty::Dec && cr.ty == Ty::Dec {
+                        Ty::Dec
+                    } else {
+                        Ty::Num
+                    };
+                    let const_val = if ty == Ty::Dec {
+                        cl.const_val
+                            .as_ref()
+                            .zip(cr.const_val.as_ref())
+                            .and_then(|(a, b)| fold_binary(op, a, b))
+                    } else {
+                        None
+                    };
+                    let clock = combine_clocks(&[cl.clock, cr.clock]);
+                    let warmups = merge_warmups(&[&cl.warmups, &cr.warmups]);
+                    vals.push(CheckedExpr {
+                        ty,
+                        clock,
+                        const_val,
+                        warmups,
+                        span,
+                    });
+                }
+                Task::FinishCompare { rest, span } => {
+                    let split = vals.len() - rest.len();
+                    let rhs_vals: Vec<CheckedExpr> = vals.drain(split..).collect();
+                    let c0 = vals.pop().expect("compare lhs");
+                    let mut checked_rest = Vec::with_capacity(rest.len());
+                    let mut any_err = c0.ty == Ty::Error;
+                    for ((op, _), cr) in rest.iter().zip(rhs_vals) {
+                        if cr.ty == Ty::Error {
+                            any_err = true;
+                        }
+                        checked_rest.push((op, cr));
+                    }
+                    if any_err {
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+
+                    let mut prev = &c0;
+                    let mut all_const = c0.const_val.is_some();
+                    let mut const_acc = true;
+                    let mut failed = false;
+                    for (op, cr) in &checked_rest {
+                        let CompareOp::Builtin(cmp_op) = op else {
+                            self.emit_error(
+                                "E0300",
+                                format!("unexpanded comparator `{}` reached checker", op.as_str()),
+                                span,
+                            );
+                            failed = true;
+                            break;
+                        };
+                        if !types_comparable(*cmp_op, prev.ty, cr.ty) {
+                            self.emit_error(
+                                "E0300",
+                                format!("cannot compare {} and {}", prev.ty, cr.ty),
+                                span,
+                            );
+                            failed = true;
+                            break;
+                        }
+                        if all_const {
+                            if let (Some(lv), Some(rv)) = (&prev.const_val, &cr.const_val) {
+                                if let Some(b) = fold_compare_pair(*cmp_op, lv, rv) {
+                                    const_acc = const_acc && b;
+                                } else {
+                                    all_const = false;
+                                }
+                            } else {
+                                all_const = false;
+                            }
+                        }
+                        prev = cr;
+                    }
+                    if failed {
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+
+                    let mut clocks = Vec::with_capacity(1 + checked_rest.len());
+                    clocks.push(c0.clock);
+                    let mut warmup_refs: Vec<&BTreeMap<Tf, u64>> =
+                        Vec::with_capacity(1 + rest.len());
+                    warmup_refs.push(&c0.warmups);
+                    for (_, cr) in &checked_rest {
+                        clocks.push(cr.clock);
+                        warmup_refs.push(&cr.warmups);
+                    }
+                    vals.push(CheckedExpr {
+                        ty: Ty::Bool,
+                        clock: combine_clocks(&clocks),
+                        const_val: all_const.then_some(ConstVal::Bool(const_acc)),
+                        warmups: merge_warmups(&warmup_refs),
+                        span,
+                    });
+                }
+                Task::FinishNot { span } => {
+                    let ci = vals.pop().expect("not operand");
+                    if ci.ty == Ty::Error {
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    if ci.ty != Ty::Bool {
+                        self.emit_error(
+                            "E0300",
+                            format!("`not` requires Bool operand, found {}", ci.ty),
+                            span,
+                        );
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    let const_val = ci.const_val.as_ref().and_then(fold_not);
+                    vals.push(CheckedExpr {
+                        ty: Ty::Bool,
+                        clock: ci.clock,
+                        const_val,
+                        warmups: ci.warmups,
+                        span,
+                    });
+                }
+                Task::FinishBoolBin { is_and, span } => {
+                    let cr = vals.pop().expect("bool binary rhs");
+                    let cl = vals.pop().expect("bool binary lhs");
+                    if cl.ty == Ty::Error || cr.ty == Ty::Error {
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    if cl.ty != Ty::Bool || cr.ty != Ty::Bool {
+                        let op_name = if is_and { "and" } else { "or" };
+                        self.emit_error(
+                            "E0300",
+                            format!(
+                                "`{op_name}` requires Bool operands, found {} and {}",
+                                cl.ty, cr.ty
+                            ),
+                            span,
+                        );
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    let const_val =
+                        cl.const_val
+                            .as_ref()
+                            .zip(cr.const_val.as_ref())
+                            .and_then(|(a, b)| {
+                                if is_and {
+                                    fold_and(a, b)
+                                } else {
+                                    fold_or(a, b)
+                                }
+                            });
+                    vals.push(CheckedExpr {
+                        ty: Ty::Bool,
+                        clock: combine_clocks(&[cl.clock, cr.clock]),
+                        const_val,
+                        warmups: merge_warmups(&[&cl.warmups, &cr.warmups]),
+                        span,
+                    });
+                }
+                Task::FinishIfElse { span } => {
+                    let co = vals.pop().expect("if else branch");
+                    let ct = vals.pop().expect("if then branch");
+                    let cc = vals.pop().expect("if condition");
+                    if cc.ty == Ty::Error || ct.ty == Ty::Error || co.ty == Ty::Error {
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    if cc.ty != Ty::Bool {
+                        self.emit_error(
+                            "E0300",
+                            format!("`if` condition must be Bool, found {}", cc.ty),
+                            cc.span,
+                        );
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    let cond_is_const = cc.const_val.is_some();
+                    let ty = match (ct.ty, co.ty) {
+                        (Ty::Num | Ty::Dec, Ty::Num | Ty::Dec) => {
+                            if cond_is_const && ct.ty == Ty::Dec && co.ty == Ty::Dec {
+                                Ty::Dec
+                            } else {
+                                Ty::Num
+                            }
+                        }
+                        (Ty::Bool, Ty::Bool) => Ty::Bool,
+                        (Ty::Tf, Ty::Tf) if cond_is_const => Ty::Tf,
+                        (Ty::Str, Ty::Str) if cond_is_const => Ty::Str,
+                        _ => {
+                            self.emit_error(
+                                "E0300",
+                                format!(
+                                    "incompatible `if`/`else` branch types {} and {}",
+                                    ct.ty, co.ty
+                                ),
+                                span,
+                            );
+                            vals.push(self.err_expr(span));
+                            continue;
+                        }
+                    };
+                    let clock = combine_clocks(&[cc.clock, ct.clock, co.clock]);
+                    let const_val = if clock == Clock::Constant
+                        && matches!(ty, Ty::Dec | Ty::Bool | Ty::Tf | Ty::Str)
+                    {
+                        match &cc.const_val {
+                            Some(ConstVal::Bool(true)) => ct.const_val.clone(),
+                            Some(ConstVal::Bool(false)) => co.const_val.clone(),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    vals.push(CheckedExpr {
+                        ty,
+                        clock,
+                        const_val,
+                        warmups: merge_warmups(&[&cc.warmups, &ct.warmups, &co.warmups]),
+                        span,
+                    });
+                }
+                Task::FinishIndex { span } => {
+                    let ci = vals.pop().expect("index expr");
+                    let cb = vals.pop().expect("index base");
+                    if cb.ty == Ty::Error || ci.ty == Ty::Error {
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    if !matches!(cb.ty, Ty::Num | Ty::Bool | Ty::Dec) {
+                        self.emit_error(
+                            "E0300",
+                            format!("cannot index expression of type {}", cb.ty),
+                            span,
+                        );
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    let k = if ci.ty == Ty::Dec && ci.clock == Clock::Constant {
+                        ci.const_val.as_ref().and_then(ConstVal::as_exact_int)
+                    } else {
+                        None
+                    };
+                    let Some(k) = k else {
+                        self.emit_error("E0311", "index must be a constant integer", ci.span);
+                        vals.push(self.err_expr(span));
+                        continue;
+                    };
+                    if k < 0 {
+                        self.emit_error(
+                            "E0310",
+                            format!("negative index `{k}` would read the future"),
+                            ci.span,
+                        );
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    let mut warmups = cb.warmups;
+                    if let Clock::Tf(tf) = cb.clock {
+                        let entry = warmups.entry(tf).or_insert(0);
+                        *entry = entry.saturating_add(k as u64);
+                    }
+                    vals.push(CheckedExpr {
+                        ty: cb.ty,
+                        clock: cb.clock,
+                        const_val: if cb.clock == Clock::Constant {
+                            cb.const_val
+                        } else {
+                            None
+                        },
+                        warmups,
+                        span,
+                    });
+                }
+                Task::FinishAttr { base, name, span } => {
+                    let cb = vals.pop().expect("attr base");
+                    let ce = match cb.ty {
+                        Ty::Error => self.err_expr(span),
+                        Ty::Position => {
+                            let ty = match name.name.as_str() {
+                                "side" => Ty::Str,
+                                "entry_price" | "bars_held" | "pnl" => Ty::Num,
+                                _ => {
+                                    self.emit_error(
+                                        "E0300",
+                                        format!("unknown `position` attribute `.{}`", name.name),
+                                        span,
+                                    );
+                                    vals.push(self.err_expr(span));
+                                    continue;
+                                }
+                            };
+                            CheckedExpr {
+                                ty,
+                                clock: cb.clock,
+                                const_val: None,
+                                warmups: BTreeMap::new(),
+                                span,
+                            }
+                        }
+                        Ty::Symbol => {
+                            let ty = match name.name.as_str() {
+                                "open" | "high" | "low" | "close" | "volume" => Ty::Num,
+                                "stale" => Ty::Bool,
+                                _ => {
+                                    self.emit_error(
+                                        "E0300",
+                                        format!("unknown `symbol` attribute `.{}`", name.name),
+                                        span,
+                                    );
+                                    vals.push(self.err_expr(span));
+                                    continue;
+                                }
+                            };
+                            CheckedExpr {
+                                ty,
+                                clock: cb.clock,
+                                const_val: None,
+                                warmups: BTreeMap::new(),
+                                span,
+                            }
+                        }
+                        Ty::Num => {
+                            let kind = detect_multi_output_kind(base).or_else(|| {
+                                if let Expr::Name(v) = base {
+                                    self.scopes
+                                        .last()
+                                        .and_then(|s| s.get(&v.name))
+                                        .or_else(|| self.globals.get(&v.name))
+                                        .and_then(|b| b.multi_output)
+                                } else {
+                                    None
+                                }
+                            });
+                            let valid = match kind {
+                                Some("bollinger") => {
+                                    matches!(name.name.as_str(), "upper" | "mid" | "lower")
+                                }
+                                Some("macd") => {
+                                    matches!(name.name.as_str(), "line" | "signal" | "hist")
+                                }
+                                _ => false,
+                            };
+                            if valid {
+                                CheckedExpr {
+                                    ty: Ty::Num,
+                                    clock: cb.clock,
+                                    const_val: None,
+                                    warmups: cb.warmups,
+                                    span,
+                                }
+                            } else {
+                                self.emit_error(
+                                    "E0300",
+                                    format!(
+                                        "attribute `.{}` is not supported on {}",
+                                        name.name, cb.ty
+                                    ),
+                                    span,
+                                );
+                                self.err_expr(span)
+                            }
+                        }
+                        _ => {
+                            self.emit_error(
+                                "E0300",
+                                format!("attribute `.{}` is not supported on {}", name.name, cb.ty),
+                                span,
+                            );
+                            self.err_expr(span)
+                        }
+                    };
+                    vals.push(ce);
+                }
+                Task::FinishAt { target_tf, span } => {
+                    let cb = vals.pop().expect("at base");
+                    if cb.ty == Ty::Error {
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    if matches!(cb.ty, Ty::Position | Ty::Symbol) {
+                        self.emit_error("E0300", format!("cannot apply `@` to `{}`", cb.ty), span);
+                        vals.push(self.err_expr(span));
+                        continue;
+                    }
+                    let ce = match cb.clock {
+                        Clock::Constant => {
+                            self.emit_error(
+                                "E0402",
+                                "cannot apply `@` to a constant expression",
+                                span,
+                            );
+                            self.err_expr(span)
+                        }
+                        Clock::Tf(c) => {
+                            if c.minutes() < target_tf.minutes() {
+                                self.emit_error(
+                                    "E0401",
+                                    format!(
+                                        "finer clock `{c}` cannot be aligned to coarser clock `{target_tf}`"
+                                    ),
+                                    span,
+                                );
+                                self.err_expr(span)
+                            } else {
+                                CheckedExpr {
+                                    ty: cb.ty,
+                                    clock: Clock::Tf(target_tf),
+                                    const_val: None,
+                                    warmups: cb.warmups,
+                                    span,
+                                }
+                            }
+                        }
+                    };
+                    vals.push(ce);
                 }
             }
-            Expr::Call { callee, args, span } => {
-                self.check_call(callee, args, *span, ambient, self_assign_target)
-            }
         }
+
+        debug_assert_eq!(vals.len(), 1);
+        vals.pop().expect("checked expr result")
     }
 
-    fn check_call(
+    fn check_named_call(
         &mut self,
-        callee: &'a Expr,
+        id: &'a Ident,
         args: &'a [Arg],
         span: Span,
         ambient: Tf,
         self_assign_target: Option<&str>,
     ) -> CheckedExpr {
-        let Expr::Name(id) = callee else {
-            let c = self.check_expr(callee, ambient, self_assign_target);
-            if c.ty != Ty::Error {
-                self.emit_error("E0301", "expression is not callable", callee.span());
-            }
-            self.check_call_args(args, ambient, self_assign_target);
-            return self.err_expr(span);
-        };
 
         if id.name == "symbol" {
             let Some(bound) = self.bind_call_args(
@@ -2371,53 +2575,56 @@ impl<'a> Checker<'a> {
     }
 }
 
-fn collect_calls_in_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
-    match expr {
-        Expr::Unary { e, .. } | Expr::Not(e, _) | Expr::At { base: e, .. } => {
-            collect_calls_in_expr(e, out)
-        }
-        Expr::Attr { base, .. } => collect_calls_in_expr(base, out),
-        Expr::Binary { l, r, .. } | Expr::And(l, r, _) | Expr::Or(l, r, _) => {
-            collect_calls_in_expr(l, out);
-            collect_calls_in_expr(r, out);
-        }
-        Expr::Compare { first, rest, .. } => {
-            collect_calls_in_expr(first, out);
-            for (_, rhs) in rest {
-                collect_calls_in_expr(rhs, out);
+fn collect_calls_in_expr(root: &Expr, out: &mut Vec<(String, Span)>) {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::Unary { e, .. }
+            | Expr::Not(e, _)
+            | Expr::At { base: e, .. }
+            | Expr::Attr { base: e, .. } => stack.push(e),
+            Expr::Binary { l, r, .. } | Expr::And(l, r, _) | Expr::Or(l, r, _) => {
+                stack.push(r);
+                stack.push(l);
             }
-        }
-        Expr::IfElse {
-            cond,
-            then,
-            otherwise,
-            ..
-        } => {
-            collect_calls_in_expr(cond, out);
-            collect_calls_in_expr(then, out);
-            collect_calls_in_expr(otherwise, out);
-        }
-        Expr::Call { callee, args, span } => {
-            if let Expr::Name(id) = callee.as_ref() {
-                out.push((id.name.clone(), *span));
-            } else {
-                collect_calls_in_expr(callee, out);
+            Expr::Compare { first, rest, .. } => {
+                for (_, rhs) in rest.iter().rev() {
+                    stack.push(rhs);
+                }
+                stack.push(first);
             }
-            for arg in args {
-                collect_calls_in_expr(&arg.value, out);
+            Expr::IfElse {
+                cond,
+                then,
+                otherwise,
+                ..
+            } => {
+                stack.push(otherwise);
+                stack.push(then);
+                stack.push(cond);
             }
+            Expr::Call { callee, args, span } => {
+                for arg in args.iter().rev() {
+                    stack.push(&arg.value);
+                }
+                if let Expr::Name(id) = callee.as_ref() {
+                    out.push((id.name.clone(), *span));
+                } else {
+                    stack.push(callee);
+                }
+            }
+            Expr::Index { base, index, .. } => {
+                stack.push(index);
+                stack.push(base);
+            }
+            Expr::Num { .. }
+            | Expr::NumSuffix { .. }
+            | Expr::Timeframe(_)
+            | Expr::Str(_, _)
+            | Expr::Bool(_, _)
+            | Expr::Name(_)
+            | Expr::Error(_) => {}
         }
-        Expr::Index { base, index, .. } => {
-            collect_calls_in_expr(base, out);
-            collect_calls_in_expr(index, out);
-        }
-        Expr::Num { .. }
-        | Expr::NumSuffix { .. }
-        | Expr::Timeframe(_)
-        | Expr::Str(_, _)
-        | Expr::Bool(_, _)
-        | Expr::Name(_)
-        | Expr::Error(_) => {}
     }
 }
 
