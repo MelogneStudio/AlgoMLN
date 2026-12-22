@@ -1169,6 +1169,21 @@ impl<'a> Parser<'a> {
 
     fn parse_plugin_block(&mut self) -> Stmt {
         let kw_tok = self.bump();
+        if self.depth >= MAX_EXPR_DEPTH {
+            self.emit_stmt_error(Diagnostic::error(
+                "E0120",
+                "nesting exceeds maximum depth",
+                kw_tok.span,
+            ));
+            while !matches!(self.peek_kind(), TokenKind::Nl | TokenKind::Eof | TokenKind::Ded) {
+                self.bump();
+            }
+            if matches!(self.peek_kind(), TokenKind::Nl) {
+                self.bump();
+            }
+            self.skip_indented_block();
+            return Stmt::Error(kw_tok.span);
+        }
         let kw_name = match kw_tok.kind {
             TokenKind::Ident(s) => s,
             _ => unreachable!(),
@@ -1184,7 +1199,11 @@ impl<'a> Parser<'a> {
                 TokenKind::Colon | TokenKind::Nl | TokenKind::Eof | TokenKind::Ded
             )
         {
+            let before = self.pos;
             let expr = self.parse_expr();
+            if matches!(expr, Expr::Error(_)) || self.pos == before {
+                break;
+            }
             header.push(expr);
             if matches!(self.peek_kind(), TokenKind::Comma) {
                 self.bump();
@@ -1195,6 +1214,7 @@ impl<'a> Parser<'a> {
             return Stmt::Error(kw_tok.span);
         };
         self.bump(); // `IND`
+        self.depth += 1;
         let mut body = Vec::new();
         let mut end_span = colon_span;
         loop {
@@ -1216,6 +1236,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        self.depth -= 1;
         Stmt::PluginBlock(PluginBlock {
             keyword,
             header,

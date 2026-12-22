@@ -122,3 +122,27 @@ exit = close < ma
     assert!(p_fmt.diags.is_empty());
     assert_eq!(dump(&p_orig.program), dump(&p_fmt.program));
 }
+
+#[test]
+fn plugin_block_header_error_terminates_and_nesting_is_capped() {
+    let mut ext = SyntaxExtensions::new();
+    ext.add_block_keyword("risk");
+
+    // Previously looped forever until OOM because `%` skipped left `else` unconsumed with Expr::Error.
+    let bad = parse_with_extensions("risk % else:\n    x = 1\n", &ext);
+    assert!(!bad.diags.is_empty());
+
+    let mut nested = String::new();
+    for i in 0..80 {
+        nested.push_str(&"    ".repeat(i));
+        nested.push_str("risk:\n");
+    }
+    nested.push_str(&"    ".repeat(80));
+    nested.push_str("x = 1\n");
+    let deep = parse_with_extensions(&nested, &ext);
+    assert!(
+        deep.diags.iter().any(|d| d.code == "E0120"),
+        "expected E0120 depth limit diagnostic, got {:?}",
+        deep.diags
+    );
+}
