@@ -480,8 +480,8 @@ use crate::{
         write_results(&dir, &r).unwrap();
         let actual = std::fs::read_to_string(dir.join("trades.csv")).unwrap();
         assert_eq!(
-            actual,
-            include_str!("../../tests/golden/simulation.trades.csv")
+            actual.replace("\r\n", "\n"),
+            include_str!("../../tests/golden/simulation.trades.csv").replace("\r\n", "\n")
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

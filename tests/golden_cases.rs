@@ -3,7 +3,9 @@ use std::{fs, path::Path};
 #[test]
 fn golden_strategy_samples_match_serialized_ast() {
     for name in ["trend_momentum", "mean_reversion"] {
-        let source = fs::read_to_string(format!("samples/{name}.algomln")).unwrap();
+        let source = fs::read_to_string(format!("samples/{name}.algomln"))
+            .unwrap()
+            .replace("\r\n", "\n");
         let expected: serde_json::Value = serde_json::from_str(
             &fs::read_to_string(format!("tests/golden/{name}.ast.json")).unwrap(),
         )
