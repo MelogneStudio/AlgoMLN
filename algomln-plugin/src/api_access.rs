@@ -291,6 +291,14 @@ impl ApiAccessService {
         }
     }
 
+    fn is_cancelled(&self, handle: u64) -> bool {
+        self.cancelled
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&handle).map(|st| st.cancelled))
+            .unwrap_or(false)
+    }
+
     pub fn cancel(&self, plugin_id: &str, handle: u64) -> bool {
         let notify = {
             let mut c = self.cancelled.lock().unwrap();
@@ -528,9 +536,19 @@ impl ApiAccessService {
             let response = self.runtime.block_on(async {
                 let send_fut = tokio::time::timeout(remaining, rb.send());
                 let res = if let Some(ref notify) = cancel_notify {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.is_cancelled(handle) {
+                        return Err(ApiAccessError::new(
+                            "PL0711",
+                            crate::abi::ABI_ERR_INVALID_ARG,
+                            "request cancelled",
+                        ));
+                    }
                     tokio::select! {
                         r = send_fut => r,
-                        _ = notify.notified() => {
+                        _ = &mut notified => {
                             return Err(ApiAccessError::new(
                                 "PL0711",
                                 crate::abi::ABI_ERR_INVALID_ARG,
@@ -681,7 +699,7 @@ impl ApiAccessService {
                 response,
                 started,
                 total_timeout,
-                cancel_notify.as_deref(),
+                cancel_notify.as_deref().map(|n| (handle, n)),
             )?;
             let body = if is_gzip {
                 decompress_gzip_bounded(&raw_bytes, self.config.max_decompressed_bytes)?
@@ -754,7 +772,7 @@ impl ApiAccessService {
         mut response: reqwest::Response,
         started: Instant,
         total_timeout: Duration,
-        cancel_notify: Option<&tokio::sync::Notify>,
+        cancel_notify: Option<(u64, &tokio::sync::Notify)>,
     ) -> Result<Vec<u8>, ApiAccessError> {
         let max_bytes = self.config.max_response_bytes;
         self.runtime.block_on(async {
@@ -777,10 +795,20 @@ impl ApiAccessService {
                     ));
                 }
                 let chunk_fut = tokio::time::timeout(remaining, response.chunk());
-                let chunk_res = if let Some(notify) = cancel_notify {
+                let chunk_res = if let Some((handle, notify)) = cancel_notify {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.is_cancelled(handle) {
+                        return Err(ApiAccessError::new(
+                            "PL0711",
+                            crate::abi::ABI_ERR_INVALID_ARG,
+                            "request cancelled",
+                        ));
+                    }
                     tokio::select! {
                         r = chunk_fut => r,
-                        _ = notify.notified() => {
+                        _ = &mut notified => {
                             return Err(ApiAccessError::new(
                                 "PL0711",
                                 crate::abi::ABI_ERR_INVALID_ARG,

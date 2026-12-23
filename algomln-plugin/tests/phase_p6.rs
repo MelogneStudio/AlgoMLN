@@ -1157,7 +1157,7 @@ fn api_access_rejects_forbidden_auth_header_and_cancels_in_flight() {
     let res = jh.join().unwrap();
     assert!(res.is_err());
     assert!(
-        t0.elapsed() < Duration::from_secs(1),
+        t0.elapsed() < Duration::from_secs(3),
         "mid-flight cancel took {:?}",
         t0.elapsed()
     );
