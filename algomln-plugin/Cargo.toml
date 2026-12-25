@@ -7,6 +7,7 @@ description = "Sandboxed WebAssembly plugin system host for AlgoMLN2 (manifest, 
 license-file.workspace = true
 
 [dependencies]
+crc32fast = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 idna = "1"
 keyring = { version = "3.6.3", features = ["windows-native"] }
@@ -17,6 +18,7 @@ mln-lang = { path = "../mln-lang" }
 mln-plugin = { path = "../mln-plugin" }
 mln-std = { path = "../mln-std" }
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+ring = "0.17"
 rust_decimal = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"

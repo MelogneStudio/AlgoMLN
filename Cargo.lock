@@ -117,6 +117,7 @@ dependencies = [
 name = "algomln-plugin"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "flate2",
  "idna",
  "keyring",
@@ -128,6 +129,7 @@ dependencies = [
  "mln-std",
  "proptest",
  "reqwest",
+ "ring",
  "rust_decimal",
  "rustls",
  "rustls-pki-types",

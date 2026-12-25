@@ -137,12 +137,11 @@ pub fn load_manifest_with(
     load_manifest_from_str(&src, dir, opts)
 }
 
-/// Parses and validates a manifest TOML string against `dir` (useful for property tests).
-pub fn load_manifest_from_str(
+/// Parses and validates a manifest TOML string without accessing the filesystem.
+pub fn parse_manifest_from_str(
     src: &str,
-    dir: &Path,
     opts: &LoaderOptions,
-) -> Result<LoadedManifest, Vec<Diagnostic>> {
+) -> Result<(Manifest, Vec<Diagnostic>), Vec<Diagnostic>> {
     if src.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(vec![Diagnostic::error(
             "PL0101",
@@ -215,10 +214,38 @@ pub fn load_manifest_from_str(
 
     emit_combination_warnings(&capabilities, &mut warnings);
 
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    Ok((
+        Manifest {
+            schema: raw.schema,
+            plugin: raw.plugin,
+            capabilities,
+            config: raw.config,
+            limits: raw.limits,
+            backtest,
+            dsl: raw.dsl,
+            visual: raw.visual,
+        },
+        warnings,
+    ))
+}
+
+/// Parses and validates a manifest TOML string against `dir` (useful for property tests).
+pub fn load_manifest_from_str(
+    src: &str,
+    dir: &Path,
+    opts: &LoaderOptions,
+) -> Result<LoadedManifest, Vec<Diagnostic>> {
+    let (manifest, mut warnings) = parse_manifest_from_str(src, opts)?;
+    let mut errors = Vec::new();
+
     let module_sha256 = verify_entrypoint_and_hash(
         dir,
-        &raw.plugin.entrypoint,
-        raw.plugin.sha256.as_deref(),
+        &manifest.plugin.entrypoint,
+        manifest.plugin.sha256.as_deref(),
         opts.dev_mode,
         &mut errors,
         &mut warnings,
@@ -229,16 +256,7 @@ pub fn load_manifest_from_str(
     }
 
     Ok(LoadedManifest {
-        manifest: Manifest {
-            schema: raw.schema,
-            plugin: raw.plugin,
-            capabilities,
-            config: raw.config,
-            limits: raw.limits,
-            backtest,
-            dsl: raw.dsl,
-            visual: raw.visual,
-        },
+        manifest,
         module_sha256: module_sha256.unwrap_or_default(),
         warnings,
     })

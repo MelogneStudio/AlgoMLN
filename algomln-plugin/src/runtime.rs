@@ -14,6 +14,7 @@ use crate::abi::{
 use crate::api_access::{
     ApiAccessConfig, ApiAccessService, HttpAuthRef, HttpRequest, SystemDnsResolver,
 };
+use crate::distribution::{sha256_hex, RevocationList};
 use crate::error::Diagnostic;
 use crate::execution::{ExecutionService, RawOrderIntent, RawOrderModify, TraderStateHandle};
 use crate::key_store::KeyStoreService;
@@ -151,6 +152,8 @@ struct QueueState {
 
 /// Handle to a single sandboxed plugin instance and its dedicated scheduler thread.
 struct PluginSlot {
+    version: String,
+    sha256: String,
     state: Mutex<PluginState>,
     consecutive_timeouts: Mutex<u32>,
     killed: Arc<AtomicBool>,
@@ -192,6 +195,7 @@ pub struct PluginHost {
     strategy_deps: Mutex<HashMap<String, Vec<String>>>,
     halted_strategies: Mutex<HashSet<String>>,
     quarantine: Arc<Mutex<QuarantineTracker>>,
+    revocations: Mutex<RevocationList>,
 }
 
 impl PluginHost {
@@ -243,6 +247,7 @@ impl PluginHost {
             strategy_deps: Mutex::new(HashMap::new()),
             halted_strategies: Mutex::new(HashSet::new()),
             quarantine: Arc::new(Mutex::new(QuarantineTracker::default())),
+            revocations: Mutex::new(RevocationList::new()),
         })
     }
 
@@ -360,6 +365,19 @@ impl PluginHost {
         wasm_bytes: &[u8],
     ) -> Result<(), Vec<Diagnostic>> {
         let id = manifest.plugin.id.clone();
+        let version = manifest.plugin.version.clone();
+        let sha256 = sha256_hex(wasm_bytes);
+        if let Some(rev) = self
+            .revocations
+            .lock()
+            .unwrap()
+            .is_revoked(&id, Some(&version), Some(&sha256))
+        {
+            return Err(vec![Diagnostic::error(
+                "PL1008",
+                format!("plugin `{id}` v{version} is revoked: {}", rev.reason),
+            )]);
+        }
         if self.quarantine.lock().unwrap().is_quarantined(&id) {
             return Err(vec![Diagnostic::error(
                 "PL0906",
@@ -570,6 +588,8 @@ impl PluginHost {
         }
 
         let slot = Arc::new(PluginSlot {
+            version,
+            sha256,
             state: Mutex::new(PluginState::Loaded),
             consecutive_timeouts: Mutex::new(0),
             killed,
@@ -634,8 +654,53 @@ impl PluginHost {
         Ok(())
     }
 
+    /// Replaces the host revocation list used to block enabling and disable running plugins (`S06`).
+    pub fn set_revocation_list(&self, list: RevocationList) {
+        *self.revocations.lock().unwrap() = list;
+    }
+
+    /// Checks all loaded/enabled plugins against the revocation list and disables any matches (`S06`).
+    pub fn check_revocations(&self) -> Vec<Diagnostic> {
+        let mut to_disable: Vec<(String, String)> = Vec::new();
+        {
+            let rev_list = self.revocations.lock().unwrap();
+            let plugins = self.plugins.lock().unwrap();
+            for (id, slot) in plugins.iter() {
+                let st = *slot.state.lock().unwrap();
+                if matches!(st, PluginState::Loaded | PluginState::Enabled) {
+                    if let Some(entry) =
+                        rev_list.is_revoked(id, Some(&slot.version), Some(&slot.sha256))
+                    {
+                        to_disable.push((id.clone(), entry.reason.clone()));
+                    }
+                }
+            }
+        }
+        let mut diags = Vec::with_capacity(to_disable.len());
+        for (id, reason) in to_disable {
+            let _ = self.disable_plugin(&id);
+            diags.push(Diagnostic::error(
+                "PL1008",
+                format!("running plugin `{id}` disabled due to revocation: {reason}"),
+            ));
+        }
+        diags
+    }
+
     /// Transitions a `Loaded` or `Disabled` plugin to `Enabled` and invokes `_algomln_on_enable` if exported.
     pub fn enable_plugin(&self, id: &str) -> Result<(), Diagnostic> {
+        if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
+            if let Some(entry) = self.revocations.lock().unwrap().is_revoked(
+                id,
+                Some(&slot.version),
+                Some(&slot.sha256),
+            ) {
+                return Err(Diagnostic::error(
+                    "PL1008",
+                    format!("cannot enable revoked plugin `{id}`: {}", entry.reason),
+                ));
+            }
+        }
         self.call_if_exported(id, "_algomln_on_enable", CallKind::Lifecycle)?;
         let mut resumed = false;
         if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {

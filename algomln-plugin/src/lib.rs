@@ -5,6 +5,7 @@
 
 pub mod abi;
 pub mod api_access;
+pub mod distribution;
 pub mod dsl_bridge;
 pub mod dsl_runtime;
 pub mod error;
@@ -35,6 +36,16 @@ pub use api_access::{
     MAX_DECOMPRESSED_BYTES, MAX_IN_FLIGHT_PER_PLUGIN, MAX_REDIRECTS, MAX_REQUEST_BODY_BYTES,
     MAX_RESPONSE_BODY_BYTES,
 };
+pub use distribution::{
+    build_plugin_archive, build_plugin_archive_with_options, canonical_signing_message,
+    check_for_update, ed25519_public_key_from_pkcs8, format_checksums_file,
+    install_plugin_archive, read_and_validate_archive, sha256_hex, sign_plugin_payload,
+    verify_plugin_signature, ArchiveEntryInput, ArchiveLimits, ConsentProvider, DowngradePolicy,
+    InstallConsentDecision, InstallConsentPrompt, InstallOptions, InstallOutcome,
+    InstalledPluginInfo, PluginSignatureEnvelope, RevocationEntry, RevocationList,
+    TrustedKeyStore, UpdateInfo, ARCHIVE_SIG_SCHEMA, CHECKSUM_ENTRY_NAME, MANIFEST_ENTRY_NAME,
+    README_ENTRY_NAME, REVOCATION_LIST_SCHEMA, SIGNATURE_ENTRY_NAME,
+};
 pub use dsl_bridge::{
     check_no_chained_comparators, compute_plugin_run_fingerprint, register_manifest_dsl,
     visual_descriptor, VisualDescriptor,
@@ -54,7 +65,8 @@ pub use key_store::{
     MAX_KEY_NAME_LEN, MAX_KEY_SECRET_BYTES,
 };
 pub use loader::{
-    load_manifest, load_manifest_from_str, load_manifest_with, LoadedManifest, LoaderOptions,
+    load_manifest, load_manifest_from_str, load_manifest_with, parse_manifest_from_str,
+    LoadedManifest, LoaderOptions,
 };
 pub use manifest::{
     ApiAccessCap, BacktestSection, BacktestSupport, Capabilities, Capability, ConfigEntry,
