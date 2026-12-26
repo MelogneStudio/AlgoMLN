@@ -30,7 +30,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets
       - name: Test workspace
-        run: cargo test --workspace --no-fail-fast --exclude chartmelogne-core --exclude chartmelogne-render
+        run: cargo test --workspace --no-fail-fast
 
   deny:
     name: Dependency audit (cargo-deny)

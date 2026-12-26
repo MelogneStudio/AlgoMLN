@@ -45,7 +45,7 @@ graph TD
         DhanToken["dhan-token (Offline JWT Inspector)"]
     end
 
-    subgraph Vendor ["vendor/chartmelogne-rs (v1.2.1)"]
+    subgraph ChartMelogne ["crates.io: ChartMelogne"]
         CM["chartmelogne-{core,render,slint}"]
     end
 
@@ -77,7 +77,7 @@ graph TD
 
 ## 2. Workspace Layout
 
-The Cargo workspace contains **15 AlgoMLN crates** plus **3 vendored ChartMelogne crates** (`vendor/chartmelogne-rs/`), with `fuzz/` excluded as a standalone fuzzing crate:
+The Cargo workspace contains **15 AlgoMLN crates**, with `fuzz/` excluded as a standalone fuzzing crate:
 
 ```text
 AlgoMLN/
@@ -96,8 +96,6 @@ AlgoMLN/
 ├── mln-lsp/              # mln-lsp (JSON-RPC 2.0 Language Server for .mln)
 ├── mln-cli/              # mln-cli (`mln` binary: check, dump-ir, run, fmt)
 ├── algomln-plugin/       # algomln-plugin (WASMtime sandboxed host & capability services)
-├── vendor/
-│   └── chartmelogne-rs/  # Vendored ChartMelogne v1.2.1 crates (core, render, slint) + LICENSE
 └── fuzz/                 # Standalone cargo-fuzz target (excluded from workspace)
 ```
 
@@ -126,7 +124,7 @@ AlgoMLN/
 
 ### 3.4. CLI & Interactive Viewer (`algomln-cli`, `algomln-viewer`)
 - **`cli/`**: Subcommands `run` (dry simulation; `--exec sandbox|live` rejected until live routing is wired, `--cash` validated finite and `> 0`, catalog `is_fno` used in `--live`/`--replay`), `data` (`update`, `status`, `verify`, `import`, `bulk` with non-zero exit on failures/interrupts), `index` (`list`, `show`, `refresh` sharing `indices_cache_dir` and returning non-zero on failures), `chart` (safe symbol path validation, TOML/CSV escaping, strict marker side validation, platform `chartmelogne{EXE_SUFFIX}` lookup with no CWD fallback), and `view`.
-- **`viewer/`**: Interactive Slint + `wgpu` backtest viewer built against vendored `vendor/chartmelogne-rs/` (`scripts/update_chartmelogne.py` updates it from GitHub releases and auto-commits). `LazyCandleManager` keys caches by `(symbol, tf, range)` and protects the active symbol from eviction; `ui_app.rs` tracks `Option<f64>` price bounds so axis ticks refresh across dataset switches, and gates `windows-sys`/DWM calls behind `#[cfg(windows)]`.
+- **`viewer/`**: Interactive Slint + `wgpu` backtest viewer built against `chartmelogne-core`, `chartmelogne-render`, and `chartmelogne-slint` from crates.io (`chartmelogne-slint` exports its `ui/` path via `DEP_CHARTMELOGNE_SLINT_UI_DIR`). `LazyCandleManager` keys caches by `(symbol, tf, range)` and protects the active symbol from eviction; `ui_app.rs` tracks `Option<f64>` price bounds so axis ticks refresh across dataset switches, and gates `windows-sys`/DWM calls behind `#[cfg(windows)]`.
 
 ### 3.5. LangMelogne (`.mln`) Compiler & Runtime (`mln-*`)
 All 9 MLN/plugin crates carry `#![forbid(unsafe_code)]`.
@@ -151,5 +149,5 @@ All 9 MLN/plugin crates carry `#![forbid(unsafe_code)]`.
 2. **Crash-Safe Storage**: Parquet partitions and plugin state files write to temp files and commit via atomic OS rename; SQLite uses WAL mode with `busy_timeout`.
 3. **Memory-Bounded Streaming**: `CatalogSource` keeps at most one Parquet partition per symbol resident at a time.
 4. **Resilient Rate Limiting & Safety**: Global ≥250 ms Dhan spacing, redacted tokens in `Debug` and WS error logs, non-optimistic live cancels, and `#![forbid(unsafe_code)]` across all MLN/plugin crates.
-5. **Supply Chain & CI**: `.github/workflows/ci.yml` runs `cargo check`, `cargo clippy`, `cargo test` (excluding the 2 vendored ChartMelogne test targets that reference upstream `bench/fixtures/`), and `cargo deny check` against `deny.toml` (`[advisories]`, `[bans]`, `[sources]`, `[licenses]`).
-6. **Licensing**: All 15 AlgoMLN crates + `algomln-fuzz` reference the root `LICENSE` (AlgoMLN Non-Commercial Software License v2.0); vendored `vendor/chartmelogne-rs/` retains its upstream `LICENSE` (WTRMLN Non-Commercial Software License v1.0).
+5. **Supply Chain & CI**: `.github/workflows/ci.yml` runs `cargo check`, `cargo clippy`, `cargo test`, and `cargo deny check` against `deny.toml` (`[advisories]`, `[bans]`, `[sources]`, `[licenses]`).
+6. **Licensing**: All 15 AlgoMLN crates + `algomln-fuzz` reference the root `LICENSE` (AlgoMLN Non-Commercial Software License v2.0); `chartmelogne-{core,render,slint}` use the WTRMLN Non-Commercial Software License v1.0 (clarified in `deny.toml`).

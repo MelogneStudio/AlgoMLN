@@ -7,9 +7,9 @@ AlgoMLN is a fast, local, deterministic platform for algorithmic trading, strate
 ## Quick Start
 
 ```bash
-# Check and test the workspace (excluding 2 vendored fixture tests)
+# Check and test the workspace
 cargo check --workspace --all-targets
-cargo test --workspace --exclude chartmelogne-core --exclude chartmelogne-render
+cargo test --workspace
 
 # Run the unified CLI
 cargo run -p algomln-cli -- --help
@@ -25,11 +25,11 @@ cargo run -p mln-cli -- dump-ir strategy.mln
 cargo deny check
 ```
 
-> **Note:** `viewer/` uses vendored ChartMelogne `v1.2.1` crates in `vendor/chartmelogne-rs/`. Run `python scripts/update_chartmelogne.py` to replace them with the latest GitHub release and commit the update.
+> **Note:** `viewer/` depends on ChartMelogne crates from crates.io (`chartmelogne-core`, `chartmelogne-render`, `chartmelogne-slint`).
 
 ## Documentation
 
-- [Architecture Map](ARCHITECTURE.md) — All 15 workspace crates, vendored ChartMelogne, data/execution flows, CI, and invariants.
+- [Architecture Map](ARCHITECTURE.md) — All 15 workspace crates, data/execution flows, CI, and invariants.
 - [CLI Reference](docs/CLI_REFERENCE.md) — `algomln run`, `data`, `index`, `chart`, `view`, environment variables, and `dhan-token`.
 - [LangMelogne (`.mln`) Docs](docs/mln/README.md) — Language reference, 43 built-in operators, `mln` CLI & `mln-lsp`, and diagnostics.
 - [Plugin System Docs](docs/plugin/README.md) — Sandboxed WASM host (`algomln-plugin`), capabilities, lifecycle, ABI, and DSL extensions.
@@ -37,4 +37,4 @@ cargo deny check
 
 ## License
 
-Licensed under the **AlgoMLN Non-Commercial Software License v2.0** — see [LICENSE](LICENSE). Vendored ChartMelogne crates carry their own license at [vendor/chartmelogne-rs/LICENSE](vendor/chartmelogne-rs/LICENSE).
+Licensed under the **AlgoMLN Non-Commercial Software License v2.0** — see [LICENSE](LICENSE). The `chartmelogne-*` crates from crates.io carry their own license (WTRMLN Non-Commercial Software License v1.0).

@@ -29,9 +29,25 @@ allow = [
     "Unlicense",
     "BSL-1.0",
     "LicenseRef-AlgoMLN-NonCommercial-2.0",
+    "LicenseRef-WTRMLN-NonCommercial-1.0",
 ]
 
 [[licenses.clarify]]
 name = "algomln"
 expression = "LicenseRef-AlgoMLN-NonCommercial-2.0"
 license-files = [{ path = "LICENSE", hash = 0x15052dc3 }]
+
+[[licenses.clarify]]
+name = "chartmelogne-core"
+expression = "LicenseRef-WTRMLN-NonCommercial-1.0"
+license-files = [{ path = "LICENSE", hash = 0xe65443e7 }]
+
+[[licenses.clarify]]
+name = "chartmelogne-render"
+expression = "LicenseRef-WTRMLN-NonCommercial-1.0"
+license-files = [{ path = "LICENSE", hash = 0xe65443e7 }]
+
+[[licenses.clarify]]
+name = "chartmelogne-slint"
+expression = "LicenseRef-WTRMLN-NonCommercial-1.0"
+license-files = [{ path = "LICENSE", hash = 0xe65443e7 }]
