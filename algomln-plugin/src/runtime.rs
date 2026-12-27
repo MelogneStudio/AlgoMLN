@@ -146,8 +146,74 @@ enum Task {
 }
 
 struct QueueState {
+    /// Reply-bearing synchronous calls and shutdown tasks (never evicted by async overflow).
+    sync_queue: VecDeque<Task>,
+    /// Fire-and-forget async event tasks (oldest evicted on overflow).
     queue: VecDeque<Task>,
     closed: bool,
+}
+
+fn fail_reply(reply: CallReply, err: Diagnostic) {
+    let (rlock, rcv) = &*reply;
+    let mut guard = rlock.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(Err(err));
+        rcv.notify_all();
+    }
+}
+
+fn fail_task_on_shutdown(task: Task, code: &'static str, msg: &str) {
+    match task {
+        Task::Call {
+            reply: Some(reply), ..
+        } => fail_reply(reply, Diagnostic::error(code, msg)),
+        Task::Shutdown { reply, .. } => {
+            let (rlock, rcv) = &*reply;
+            *rlock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            rcv.notify_all();
+        }
+        Task::Call { reply: None, .. } | Task::EventPayload { .. } => {}
+    }
+}
+
+fn drain_queue_state(qs: &mut QueueState) -> Vec<Task> {
+    let mut drained = Vec::with_capacity(qs.sync_queue.len() + qs.queue.len());
+    drained.extend(qs.sync_queue.drain(..));
+    drained.extend(qs.queue.drain(..));
+    drained
+}
+
+struct WorkerExitGuard {
+    slot: Arc<PluginSlot>,
+    active_reply: Option<CallReply>,
+    active_shutdown: Option<Arc<(Mutex<bool>, Condvar)>>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        if let Some(reply) = self.active_reply.take() {
+            fail_reply(
+                reply,
+                Diagnostic::error("PL0307", "plugin scheduler stopped"),
+            );
+        }
+        if let Some(done) = self.active_shutdown.take() {
+            let (rlock, rcv) = &*done;
+            *rlock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            rcv.notify_all();
+        }
+        let drained = {
+            let (lock, _cv) = &*self.slot.queue_lock;
+            let mut qs = lock.lock().unwrap_or_else(|e| e.into_inner());
+            qs.closed = true;
+            drain_queue_state(&mut qs)
+        };
+        for task in drained {
+            fail_task_on_shutdown(task, "PL0307", "plugin scheduler stopped");
+        }
+        let mut st = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        *st = PluginState::Unloaded;
+    }
 }
 
 /// Handle to a single sandboxed plugin instance and its dedicated scheduler thread.
@@ -493,6 +559,7 @@ impl PluginHost {
 
         let queue_lock = Arc::new((
             Mutex::new(QueueState {
+                sync_queue: VecDeque::new(),
                 queue: VecDeque::with_capacity(16),
                 closed: false,
             }),
@@ -1094,7 +1161,7 @@ impl PluginHost {
             .queue_lock
             .0
             .lock()
-            .map(|qs| qs.queue.len())
+            .map(|qs| qs.sync_queue.len() + qs.queue.len())
             .unwrap_or(0);
         Some(PluginStats {
             call_count: slot.call_count.load(Ordering::Relaxed),
@@ -1171,30 +1238,35 @@ impl PluginHost {
 
     fn shutdown_slot(&self, slot: &Arc<PluginSlot>, call_unload: bool) {
         let reply = Arc::new((Mutex::new(false), Condvar::new()));
-        {
+        let dropped = {
             let (lock, cv) = &*slot.queue_lock;
-            let mut qs = lock.lock().unwrap();
+            let mut qs = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !qs.closed {
-                qs.queue.clear();
-                qs.queue.push_back(Task::Shutdown {
+                let drained = drain_queue_state(&mut qs);
+                qs.sync_queue.push_back(Task::Shutdown {
                     call_unload,
                     reply: Arc::clone(&reply),
                 });
                 qs.closed = true;
                 cv.notify_all();
+                drained
             } else {
-                *reply.0.lock().unwrap() = true;
+                *reply.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                Vec::new()
             }
+        };
+        for task in dropped {
+            fail_task_on_shutdown(task, "PL0307", "plugin shutting down");
         }
         let (rlock, rcv) = &*reply;
-        let mut done = rlock.lock().unwrap();
+        let mut done = rlock.lock().unwrap_or_else(|e| e.into_inner());
         while !*done {
-            done = rcv.wait(done).unwrap();
+            done = rcv.wait(done).unwrap_or_else(|e| e.into_inner());
         }
-        if let Some(handle) = slot.thread.lock().unwrap().take() {
+        if let Some(handle) = slot.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
-        *slot.state.lock().unwrap() = PluginState::Unloaded;
+        *slot.state.lock().unwrap_or_else(|e| e.into_inner()) = PluginState::Unloaded;
     }
 
     fn call_sync(
@@ -1227,17 +1299,17 @@ impl PluginHost {
         let reply = Arc::new((Mutex::new(None), Condvar::new()));
         {
             let (lock, cv) = &*slot.queue_lock;
-            let mut qs = lock.lock().unwrap();
+            let mut qs = lock.lock().unwrap_or_else(|e| e.into_inner());
             if qs.closed {
                 return Err(Diagnostic::error(
                     "PL0307",
                     format!("plugin `{id}` is unloaded"),
                 ));
             }
-            if qs.queue.len() >= slot.queue_cap {
+            if qs.sync_queue.len() >= slot.queue_cap {
                 return Err(Diagnostic::error("PL0306", "plugin event queue overflow"));
             }
-            qs.queue.push_back(Task::Call {
+            qs.sync_queue.push_back(Task::Call {
                 export: export.to_string(),
                 kind,
                 args,
@@ -1247,9 +1319,9 @@ impl PluginHost {
         }
 
         let (rlock, rcv) = &*reply;
-        let mut res = rlock.lock().unwrap();
+        let mut res = rlock.lock().unwrap_or_else(|e| e.into_inner());
         while res.is_none() {
-            res = rcv.wait(res).unwrap();
+            res = rcv.wait(res).unwrap_or_else(|e| e.into_inner());
         }
         res.take().unwrap()
     }
@@ -1293,14 +1365,20 @@ fn scheduler_loop(
     quarantine: Arc<Mutex<QuarantineTracker>>,
     clock: HostClock,
 ) {
+    let mut exit_guard = WorkerExitGuard {
+        slot: Arc::clone(&slot),
+        active_reply: None,
+        active_shutdown: None,
+    };
+
     loop {
         let task = {
             let (lock, cv) = &*slot.queue_lock;
-            let mut qs = lock.lock().unwrap();
-            while qs.queue.is_empty() && !qs.closed {
-                qs = cv.wait(qs).unwrap();
+            let mut qs = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while qs.sync_queue.is_empty() && qs.queue.is_empty() && !qs.closed {
+                qs = cv.wait(qs).unwrap_or_else(|e| e.into_inner());
             }
-            match qs.queue.pop_front() {
+            match qs.sync_queue.pop_front().or_else(|| qs.queue.pop_front()) {
                 Some(t) => t,
                 None => break,
             }
@@ -1308,6 +1386,7 @@ fn scheduler_loop(
 
         match task {
             Task::Shutdown { call_unload, reply } => {
+                exit_guard.active_shutdown = Some(Arc::clone(&reply));
                 if call_unload && !slot.killed.load(Ordering::Relaxed) {
                     set_call_deadline(&mut store, budgets.lifecycle_ticks);
                     let _ = invoke_guest(&mut store, &instance, "_algomln_on_disable", &[]);
@@ -1315,10 +1394,12 @@ fn scheduler_loop(
                     let _ = invoke_guest(&mut store, &instance, "_algomln_on_unload", &[]);
                 }
                 drop(store);
-                *slot.state.lock().unwrap() = PluginState::Unloaded;
-                let (rlock, rcv) = &*reply;
-                *rlock.lock().unwrap() = true;
-                rcv.notify_all();
+                *slot.state.lock().unwrap_or_else(|e| e.into_inner()) = PluginState::Unloaded;
+                if let Some(done) = exit_guard.active_shutdown.take() {
+                    let (rlock, rcv) = &*done;
+                    *rlock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    rcv.notify_all();
+                }
                 break;
             }
             Task::Call {
@@ -1327,7 +1408,8 @@ fn scheduler_loop(
                 args,
                 reply,
             } => {
-                let st = *slot.state.lock().unwrap();
+                exit_guard.active_reply = reply;
+                let st = *slot.state.lock().unwrap_or_else(|e| e.into_inner());
                 let res = if slot.killed.load(Ordering::Relaxed) {
                     Err(Diagnostic::error("PL0301", "plugin killed"))
                 } else if matches!(
@@ -1377,9 +1459,9 @@ fn scheduler_loop(
                     other => other,
                 };
 
-                if let Some(rep) = reply {
+                if let Some(rep) = exit_guard.active_reply.take() {
                     let (rlock, rcv) = &*rep;
-                    *rlock.lock().unwrap() = Some(final_res);
+                    *rlock.lock().unwrap_or_else(|e| e.into_inner()) = Some(final_res);
                     rcv.notify_all();
                 }
             }
@@ -2451,4 +2533,191 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{Capabilities, DslSection, PluginMeta, VisualSection};
+
+    fn make_test_slot(queue_cap: usize) -> Arc<PluginSlot> {
+        let queue_lock = Arc::new((
+            Mutex::new(QueueState {
+                sync_queue: VecDeque::new(),
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        Arc::new(PluginSlot {
+            version: "1.0.0".into(),
+            sha256: "00".repeat(32),
+            state: Mutex::new(PluginState::Enabled),
+            consecutive_timeouts: Mutex::new(0),
+            killed: Arc::new(AtomicBool::new(false)),
+            dropped_events: Arc::new(AtomicU64::new(0)),
+            executed_events: AtomicU64::new(0),
+            call_count: AtomicU64::new(0),
+            trap_count: AtomicU64::new(0),
+            timeout_count: AtomicU64::new(0),
+            total_time_ns: AtomicU64::new(0),
+            memory_high_water_bytes: AtomicUsize::new(0),
+            queue_cap,
+            queue_lock,
+            thread: Mutex::new(None),
+            log: LogService::new("t", RunMode::Paper, 10, 60, 0),
+            toast: ToastService::new("t", RunMode::Paper, 10, 0),
+            state_store: StateStore::new("t", RunMode::Backtest, None, 16, 16),
+            config_store: ConfigStore::from_manifest(&[]).unwrap(),
+            timers: TimerManager::new(false, 1000, 1),
+            timers_granted: false,
+            trades_granted: false,
+            portfolio_granted: false,
+        })
+    }
+
+    #[test]
+    fn shutdown_fails_pending_sync_reply_and_signals_shutdown() {
+        let slot = make_test_slot(4);
+        let pending_reply: CallReply = Arc::new((Mutex::new(None), Condvar::new()));
+        {
+            let mut qs = slot.queue_lock.0.lock().unwrap();
+            qs.sync_queue.push_back(Task::Call {
+                export: "op".into(),
+                kind: CallKind::Operator,
+                args: Vec::new(),
+                reply: Some(Arc::clone(&pending_reply)),
+            });
+            qs.queue.push_back(Task::Call {
+                export: "evt".into(),
+                kind: CallKind::Event,
+                args: Vec::new(),
+                reply: None,
+            });
+        }
+
+        let host = PluginHost::new(HostRuntimeConfig::default()).unwrap();
+        // Simulate worker handling the Shutdown task queued by shutdown_slot.
+        let slot_bg = Arc::clone(&slot);
+        let handle = thread::spawn(move || {
+            let (lock, cv) = &*slot_bg.queue_lock;
+            let mut qs = lock.lock().unwrap();
+            loop {
+                if let Some(pos) = qs
+                    .sync_queue
+                    .iter()
+                    .position(|t| matches!(t, Task::Shutdown { .. }))
+                {
+                    if let Some(Task::Shutdown { reply, .. }) = qs.sync_queue.remove(pos) {
+                        *reply.0.lock().unwrap() = true;
+                        reply.1.notify_all();
+                    }
+                    break;
+                }
+                qs = cv.wait(qs).unwrap();
+            }
+        });
+        *slot.thread.lock().unwrap() = Some(handle);
+
+        host.shutdown_slot(&slot, false);
+
+        let err = pending_reply
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .expect("pending sync reply must be resolved")
+            .expect_err("pending sync reply must fail on shutdown");
+        assert_eq!(err.code, "PL0307");
+        assert_eq!(*slot.state.lock().unwrap(), PluginState::Unloaded);
+    }
+
+    #[test]
+    fn worker_exit_guard_fails_active_and_queued_replies() {
+        let slot = make_test_slot(4);
+        let active_reply: CallReply = Arc::new((Mutex::new(None), Condvar::new()));
+        let queued_reply: CallReply = Arc::new((Mutex::new(None), Condvar::new()));
+        let queued_shutdown = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let mut qs = slot.queue_lock.0.lock().unwrap();
+            qs.sync_queue.push_back(Task::Call {
+                export: "op2".into(),
+                kind: CallKind::Operator,
+                args: Vec::new(),
+                reply: Some(Arc::clone(&queued_reply)),
+            });
+            qs.sync_queue.push_back(Task::Shutdown {
+                call_unload: false,
+                reply: Arc::clone(&queued_shutdown),
+            });
+        }
+
+        let guard = WorkerExitGuard {
+            slot: Arc::clone(&slot),
+            active_reply: Some(Arc::clone(&active_reply)),
+            active_shutdown: None,
+        };
+        drop(guard);
+
+        assert_eq!(
+            active_reply.0.lock().unwrap().take().unwrap().unwrap_err().code,
+            "PL0307"
+        );
+        assert_eq!(
+            queued_reply.0.lock().unwrap().take().unwrap().unwrap_err().code,
+            "PL0307"
+        );
+        assert!(*queued_shutdown.0.lock().unwrap());
+        assert!(slot.queue_lock.0.lock().unwrap().closed);
+        assert_eq!(*slot.state.lock().unwrap(), PluginState::Unloaded);
+    }
+
+    #[test]
+    fn async_overflow_never_evicts_sync_calls() {
+        let cfg = HostRuntimeConfig {
+            queue_capacity: 2,
+            ..HostRuntimeConfig::default()
+        };
+        let host = PluginHost::new(cfg).unwrap();
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+                (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 0))
+                (func (export "_algomln_free") (param i32 i32))
+                (func (export "slow")
+                  (local $i i32)
+                  (loop $l
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $l (i32.lt_s (local.get $i) (i32.const 1000000)))))
+                (func (export "ping") (param i64) (result i64)
+                  (i64.add (local.get 0) (i64.const 1)))
+            )"#,
+        )
+        .unwrap();
+        let manifest = Manifest {
+            schema: 1,
+            plugin: PluginMeta {
+                id: "sync-lane".into(),
+                name: "sync-lane".into(),
+                version: "1.0.0".into(),
+                description: None,
+                entrypoint: "plugin.wasm".into(),
+                sha256: Some("00".repeat(32)),
+                min_host: None,
+            },
+            capabilities: Capabilities::default(),
+            config: Vec::new(),
+            limits: Limits::default(),
+            backtest: None,
+            dsl: DslSection::default(),
+            visual: VisualSection::default(),
+        };
+        host.load_plugin(&manifest, &wasm).unwrap();
+        for _ in 0..20 {
+            assert!(host.enqueue_event("sync-lane", "slow"));
+        }
+        assert_eq!(host.call_operator_i64("sync-lane", "ping", 41).unwrap(), 42);
+        host.unload_plugin("sync-lane");
+    }
 }
