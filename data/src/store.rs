@@ -202,12 +202,14 @@ impl Store {
     }
 
     pub fn reconcile(&self, cat: &mut Catalog) -> Result<(), DataError> {
-        let mut files = HashMap::new();
+        let mut files: HashMap<String, (PathBuf, String)> = HashMap::new();
         let base = self.root.join("candles");
         if base.exists() {
             for p in walk(&base)? {
                 if p.extension().and_then(|x| x.to_str()) == Some("parquet") {
-                    files.insert(p.clone(), checksum(&p)?);
+                    let rel_norm = normalize_rel_path(&self.root, &p);
+                    let sum = checksum(&p)?;
+                    files.insert(rel_norm, (p, sum));
                 }
             }
         }
@@ -217,40 +219,64 @@ impl Store {
         let tx = cat
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut q = tx.prepare("SELECT p.series_id,p.path,p.checksum FROM partitions p")?;
+        let mut q = tx.prepare(
+            "SELECT p.series_id,p.path,p.checksum,p.first_ts,p.last_ts FROM partitions p",
+        )?;
         let entries = q
             .query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(q);
         let mut affected = std::collections::HashSet::new();
-        for (sid, rel, hash) in entries {
-            let p = self.root.join(&rel);
-            match files.remove(&p) {
-                Some(found) if found == hash => {}
+        for (sid, rel, hash, first_ts, last_ts) in entries {
+            let rel_norm = rel.replace('\\', "/");
+            match files.remove(&rel_norm) {
+                Some((_, found)) if found == hash => {
+                    if rel != rel_norm {
+                        tx.execute(
+                            "UPDATE OR IGNORE partitions SET path=?1 WHERE series_id=?2 AND path=?3",
+                            params![rel_norm, sid, rel],
+                        )?;
+                    }
+                }
                 Some(_) | None => {
                     affected.insert(sid);
                     tx.execute(
                         "DELETE FROM partitions WHERE series_id=?1 AND path=?2",
                         params![sid, rel],
                     )?;
-                    tx.execute("DELETE FROM coverage WHERE series_id=?1", [sid])?;
-                    tx.execute("DELETE FROM sessions WHERE series_id=?1", [sid])?;
                     tx.execute(
-                        "UPDATE series SET first_ts=NULL,last_ts=NULL,rows=0 WHERE id=?1",
-                        [sid],
+                        "DELETE FROM coverage WHERE series_id=?1 AND end_ts >= ?2 AND start_ts <= ?3",
+                        params![sid, first_ts, last_ts],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM sessions WHERE series_id=?1 AND last_ts >= ?2 AND first_ts <= ?3",
+                        params![sid, first_ts, last_ts],
                     )?;
                     tx.execute("INSERT INTO quality(series_id,kind,detail) SELECT ?1,'reconcile_missing_or_checksum','partition removed from catalog coverage' WHERE NOT EXISTS(SELECT 1 FROM quality WHERE series_id=?1 AND kind='reconcile_missing_or_checksum')",[sid])?;
                 }
             }
         }
-        for (orphan, _) in files {
-            tx.execute("INSERT INTO quality(kind,detail) SELECT 'reconcile_orphan_file',?1 WHERE NOT EXISTS(SELECT 1 FROM quality WHERE kind='reconcile_orphan_file' AND detail=?1)",[orphan.to_string_lossy().to_string()])?;
+        for sid in affected {
+            tx.execute(
+                "UPDATE series SET \
+                 first_ts=(SELECT MIN(first_ts) FROM partitions WHERE series_id=?1), \
+                 last_ts=(SELECT MAX(last_ts) FROM partitions WHERE series_id=?1), \
+                 rows=(SELECT COALESCE(SUM(rows),0) FROM partitions WHERE series_id=?1) \
+                 WHERE id=?1",
+                [sid],
+            )?;
+        }
+        for (_, (orphan, _)) in files {
+            let detail = orphan.to_string_lossy().replace('\\', "/");
+            tx.execute("INSERT INTO quality(kind,detail) SELECT 'reconcile_orphan_file',?1 WHERE NOT EXISTS(SELECT 1 FROM quality WHERE kind='reconcile_orphan_file' AND detail=?1)",[detail])?;
         }
         tx.commit()?;
         Ok(())
@@ -264,6 +290,13 @@ impl Store {
         }
         Ok(())
     }
+}
+
+pub(crate) fn normalize_rel_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 #[cfg(windows)]
@@ -656,6 +689,178 @@ mod tests {
         assert!(read_bars(&p_null).is_err());
         let sum_null = checksum(&p_null).unwrap();
         assert!(crate::source::read_partition_verified(&p_null, &sum_null).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn seed_two_month_series(name: &str) -> (PathBuf, PathBuf, Catalog, i64, Vec<PartitionMeta>, chrono::NaiveDate, chrono::NaiveDate, i64, i64) {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_reconcile_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("catalog.sqlite");
+        let store = Store::new(&dir);
+        let d1 = chrono::NaiveDate::from_ymd_opt(2026, 1, 30).unwrap();
+        let d2 = chrono::NaiveDate::from_ymd_opt(2026, 2, 2).unwrap();
+        let ts1 = d1
+            .and_hms_opt(9, 15, 0)
+            .unwrap()
+            .and_local_timezone(Kolkata)
+            .single()
+            .unwrap()
+            .timestamp();
+        let ts2 = d2
+            .and_hms_opt(9, 15, 0)
+            .unwrap()
+            .and_local_timezone(Kolkata)
+            .single()
+            .unwrap()
+            .timestamp();
+        let bars = vec![
+            Bar {
+                ts: ts1,
+                open: 10.0,
+                high: 11.0,
+                low: 9.0,
+                close: 10.5,
+                volume: 100.0,
+            },
+            Bar {
+                ts: ts1 + 60,
+                open: 10.5,
+                high: 11.5,
+                low: 10.0,
+                close: 11.0,
+                volume: 100.0,
+            },
+            Bar {
+                ts: ts2,
+                open: 20.0,
+                high: 21.0,
+                low: 19.0,
+                close: 20.5,
+                volume: 200.0,
+            },
+        ];
+        let parts = store.write_partitions("1", Tf::M1, &bars).unwrap();
+        assert_eq!(parts.len(), 2);
+
+        let mut cat = Catalog::open(&db).unwrap();
+        cat.refresh_instruments(
+            &[dhan_api::Scrip {
+                security_id: "1".into(),
+                symbol: "ABC".into(),
+                lot_size: 1,
+                tick_size_paise: 5,
+                instrument: "EQUITY".into(),
+                is_fno: false,
+            }],
+            0,
+        )
+        .unwrap();
+        let sid = cat.series_for_import("1", Tf::M1).unwrap();
+        for p in &parts {
+            cat.record_partition(sid, &store, p).unwrap();
+        }
+        cat.record_session(sid, d1, ts1, ts1 + 60, 2).unwrap();
+        cat.record_session(sid, d2, ts2, ts2, 1).unwrap();
+        (dir, db, cat, sid, parts, d1, d2, ts1, ts2)
+    }
+
+    #[test]
+    fn reconcile_preserves_healthy_partition_when_one_is_removed() {
+        let (dir, _db, mut cat, sid, parts, _d1, _d2, ts1, ts2) = seed_two_month_series("removed");
+        let store = Store::new(&dir);
+
+        // Remove Jan partition; Feb partition must remain intact.
+        fs::remove_file(&parts[0].path).unwrap();
+        store.reconcile(&mut cat).unwrap();
+
+        assert!(!cat.has_coverage("1", Tf::M1, ts1, ts1).unwrap());
+        assert!(cat.has_coverage("1", Tf::M1, ts2, ts2).unwrap());
+
+        let part_count: i64 = cat
+            .conn
+            .query_row("SELECT COUNT(*) FROM partitions WHERE series_id=?1", [sid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(part_count, 1);
+
+        let (first_ts, last_ts, rows): (Option<i64>, Option<i64>, i64) = cat
+            .conn
+            .query_row("SELECT first_ts, last_ts, rows FROM series WHERE id=?1", [sid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(first_ts, Some(ts2));
+        assert_eq!(last_ts, Some(ts2));
+        assert_eq!(rows, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_preserves_healthy_partition_when_one_is_corrupted() {
+        let (dir, _db, mut cat, sid, parts, _d1, _d2, ts1, ts2) = seed_two_month_series("corrupt");
+        let store = Store::new(&dir);
+
+        // Corrupt Feb partition; Jan partition must remain intact.
+        fs::write(&parts[1].path, b"corrupted parquet bytes").unwrap();
+        store.reconcile(&mut cat).unwrap();
+
+        assert!(cat.has_coverage("1", Tf::M1, ts1, ts1).unwrap());
+        assert!(!cat.has_coverage("1", Tf::M1, ts2, ts2).unwrap());
+
+        let (first_ts, last_ts, rows): (Option<i64>, Option<i64>, i64) = cat
+            .conn
+            .query_row("SELECT first_ts, last_ts, rows FROM series WHERE id=?1", [sid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(first_ts, Some(ts1));
+        assert_eq!(last_ts, Some(ts1 + 60));
+        assert_eq!(rows, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_normalizes_backslash_partition_paths() {
+        let (dir, _db, mut cat, sid, parts, _d1, _d2, ts1, ts2) = seed_two_month_series("slashes");
+        let store = Store::new(&dir);
+
+        // Force stored paths to use Windows backslashes.
+        let win_path_0 = normalize_rel_path(&dir, &parts[0].path).replace('/', "\\");
+        let norm_path_0 = normalize_rel_path(&dir, &parts[0].path);
+        cat.conn
+            .execute(
+                "UPDATE partitions SET path=?1 WHERE series_id=?2 AND path=?3",
+                params![win_path_0, sid, norm_path_0],
+            )
+            .unwrap();
+
+        store.reconcile(&mut cat).unwrap();
+
+        assert!(cat.has_coverage("1", Tf::M1, ts1, ts1).unwrap());
+        assert!(cat.has_coverage("1", Tf::M1, ts2, ts2).unwrap());
+        assert_eq!(cat.quality("reconcile_orphan_file").unwrap(), 0);
+        assert_eq!(cat.quality("reconcile_missing_or_checksum").unwrap(), 0);
+
+        let stored_paths: Vec<String> = {
+            let mut q = cat
+                .conn
+                .prepare("SELECT path FROM partitions WHERE series_id=?1 ORDER BY first_ts")
+                .unwrap();
+            q.query_map([sid], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(stored_paths.iter().all(|p| !p.contains('\\')));
 
         let _ = fs::remove_dir_all(&dir);
     }
