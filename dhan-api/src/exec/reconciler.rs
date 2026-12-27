@@ -51,20 +51,46 @@ impl Reconciler {
         // 1. Fetch broker orders and positions
         let broker_orders = match client.get_orders().await {
             Ok(orders) => orders,
-            Err(_) => return events,
+            Err(e) => {
+                let reason = format!("reconcile failed fetching broker orders: {e}");
+                eprintln!("ERROR: {reason}");
+                risk.lock_entries(&reason);
+                events.push(ExecEvent::Halt { reason });
+                return events;
+            }
         };
 
         let broker_positions = match client.get_positions().await {
             Ok(positions) => positions,
-            Err(_) => return events,
+            Err(e) => {
+                let reason = format!("reconcile failed fetching broker positions: {e}");
+                eprintln!("ERROR: {reason}");
+                risk.lock_entries(&reason);
+                events.push(ExecEvent::Halt { reason });
+                return events;
+            }
         };
 
         // 2. Resolve Unknown orders via correlation ID lookup
         for tracker in local_orders.values_mut() {
             if tracker.state == OrderState::Unknown {
-                if let Ok(Some(resolved)) = client.get_order_by_correlation(&tracker.correlation_id).await {
-                    let evs = tracker.apply_update(&resolved);
-                    events.extend(evs);
+                match client.get_order_by_correlation(&tracker.correlation_id).await {
+                    Ok(Some(resolved)) => {
+                        let evs = tracker.apply_update(&resolved);
+                        events.extend(evs);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let reason = format!(
+                            "reconcile correlation lookup failed for '{}': {e}",
+                            tracker.correlation_id
+                        );
+                        eprintln!("WARNING: {reason}");
+                        events.push(ExecEvent::Unknown {
+                            local_id: tracker.local_id.clone(),
+                            reason,
+                        });
+                    }
                 }
             }
         }
@@ -698,5 +724,83 @@ mod tests {
         let recovered = wal.recover_all().unwrap();
         assert!(recovered.contains_key("BREACH-EXIT-1333"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_surfaces_fetch_and_correlation_errors() {
+        // 1. get_orders error must lock entries and emit Halt (never return empty Vec).
+        let fail_orders = DhanTradingClient::new(
+            ModeConfig {
+                mode: ExecutionMode::Sandbox,
+                base_url: spawn_fail_server(500, r#"{"errorMessage":"orders down"}"#),
+                token: Some("tok".into()),
+                live_trading_acknowledged: false,
+            },
+            "1000".into(),
+        );
+        let mut risk = RiskController::new(RiskRailsConfig::default());
+        let reconciler = Reconciler::new(CorrelationGenerator::new("RECERR"));
+        let mut orders = BTreeMap::new();
+        let mut positions = BTreeMap::new();
+        let evs = reconciler
+            .reconcile(&fail_orders, &mut risk, &mut orders, &mut positions)
+            .await;
+        assert!(risk.is_entries_locked());
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, ExecEvent::Halt { reason } if reason.contains("broker orders"))));
+
+        // 2. Correlation lookup failure for Unknown order must emit Unknown event.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /v2/orders/external/") {
+                    (500, r#"{"errorMessage":"lookup failed"}"#)
+                } else {
+                    (200, "[]")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+        let fail_corr = DhanTradingClient::new(
+            ModeConfig {
+                mode: ExecutionMode::Sandbox,
+                base_url: format!("http://{addr}/v2"),
+                token: Some("tok".into()),
+                live_trading_acknowledged: false,
+            },
+            "1000".into(),
+        );
+        let mut risk2 = RiskController::new(RiskRailsConfig::default());
+        let mut orders2 = BTreeMap::new();
+        let req = OrderRequest {
+            local_id: "U1".into(),
+            security_id: "1333".into(),
+            side: Side::Buy,
+            quantity: 10,
+            kind: OrderKind::Market,
+            intent: OrderIntent::Entry,
+            local_seq: 1,
+        };
+        let mut tr = OrderTracker::new(req, "AMLN-RECERR-1".into());
+        tr.state = OrderState::Unknown;
+        orders2.insert("U1".into(), tr);
+        let evs2 = reconciler
+            .reconcile(&fail_corr, &mut risk2, &mut orders2, &mut BTreeMap::new())
+            .await;
+        assert!(evs2
+            .iter()
+            .any(|e| matches!(e, ExecEvent::Unknown { local_id, reason } if local_id == "U1" && reason.contains("lookup failed"))));
     }
 }
