@@ -9,28 +9,72 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
 };
 
+fn parse_data_opts(
+    sub: &str,
+    rest: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let (bool_flags, value_flags): (&[&str], &[&str]) = match sub {
+        "status" | "verify" => (&[], &["--data"]),
+        "update" => (
+            &["--allow-unresolved"],
+            &[
+                "--data",
+                "--master",
+                "--index",
+                "--strategy",
+                "--symbols",
+                "--tf",
+                "--from",
+                "--to",
+                "--reference",
+            ],
+        ),
+        "import" => (&[], &["--data", "--symbol", "--file", "--tf", "--csv-tz"]),
+        "bulk" => (
+            &["--dry-run", "--symbols-only", "--strict"],
+            &[
+                "--data",
+                "--universe",
+                "--master",
+                "--tf",
+                "--from",
+                "--to",
+                "--budget",
+                "--symbols",
+                "--reference",
+                "--concurrency",
+                "--listing-dates",
+            ],
+        ),
+        _ => return Err(format!("unknown data command {sub}")),
+    };
+    let mut opts = std::collections::BTreeMap::new();
+    let mut it = rest.iter();
+    while let Some(k) = it.next() {
+        if !k.starts_with("--") {
+            return Err(format!("unexpected argument {k}"));
+        }
+        if bool_flags.contains(&k.as_str()) {
+            opts.insert(k.clone(), "true".into());
+            continue;
+        }
+        if value_flags.contains(&k.as_str()) {
+            let val = it
+                .next()
+                .ok_or_else(|| format!("missing value for {k}"))?;
+            opts.insert(k.clone(), val.clone());
+            continue;
+        }
+        return Err(format!("unknown option {k} for data {sub}"));
+    }
+    Ok(opts)
+}
+
 pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let Some(sub) = args.first().cloned() else {
         return Err("usage: algomln data <status|verify|update|import|bulk> [options]".into());
     };
-    let mut opts = std::collections::BTreeMap::new();
-    let mut it = args.into_iter().skip(1);
-    while let Some(k) = it.next() {
-        if !k.starts_with("--") {
-            return Err(format!("unexpected argument {k}").into());
-        }
-        if matches!(
-            k.as_str(),
-            "--dry-run" | "--allow-unresolved" | "--symbols-only" | "--strict"
-        ) {
-            opts.insert(k, "true".into());
-            continue;
-        }
-        opts.insert(
-            k.clone(),
-            it.next().ok_or_else(|| format!("missing value for {k}"))?,
-        );
-    }
+    let opts = parse_data_opts(&sub, &args[1..])?;
     let root = PathBuf::from(opts.get("--data").map(String::as_str).unwrap_or("data"));
     let db = root.join("catalog.sqlite");
     let mut cat = Catalog::open(&db)?;
@@ -519,5 +563,31 @@ mod tests {
         assert!(bulk_exit_result(0, false, true, 100, 100).is_err());
         assert!(bulk_exit_result(3, false, false, 10, 100).is_err());
         assert!(bulk_exit_result(0, true, false, 10, 100).is_err());
+    }
+
+    #[test]
+    fn test_parse_data_opts_rejects_unknown_and_misplaced_flags() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // Valid invocations across subcommands.
+        let bulk = parse_data_opts(
+            "bulk",
+            &s(&["--master", "m.csv", "--from", "2024-01-01", "--budget", "1000", "--dry-run"]),
+        )
+        .unwrap();
+        assert_eq!(bulk.get("--budget").map(String::as_str), Some("1000"));
+        assert_eq!(bulk.get("--dry-run").map(String::as_str), Some("true"));
+        assert!(parse_data_opts("status", &s(&["--data", "d"])).is_ok());
+        assert!(parse_data_opts("update", &s(&["--master", "m.csv", "--allow-unresolved"])).is_ok());
+        assert!(parse_data_opts("import", &s(&["--symbol", "TCS", "--file", "a.csv", "--csv-tz", "UTC"])).is_ok());
+
+        // Typo'd / unknown / misplaced flags rejected cleanly.
+        assert!(parse_data_opts("bulk", &s(&["--dr-run", "--from", "2024-01-01"])).is_err());
+        assert!(parse_data_opts("bulk", &s(&["--budgt", "1000"])).is_err());
+        assert!(parse_data_opts("status", &s(&["--dry-run"])).is_err());
+        assert!(parse_data_opts("import", &s(&["--strict"])).is_err());
+        assert!(parse_data_opts("update", &s(&["--budget", "100"])).is_err());
+        assert!(parse_data_opts("bogus", &s(&[])).is_err());
+        assert!(parse_data_opts("bulk", &s(&["--from"])).is_err());
     }
 }
