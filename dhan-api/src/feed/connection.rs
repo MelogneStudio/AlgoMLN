@@ -415,8 +415,9 @@ async fn run_feed_loop(
                             // Heartbeat ok
                         }
                         Message::Binary(bytes) => {
-                            let now_f64 = Utc::now().timestamp_nanos_opt().unwrap_or(0) as f64 / 1_000_000_000.0;
-                            let recv_ns = (now_f64 * 1_000_000_000.0).round() as u64;
+                            let now_ns = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+                            let recv_ns = now_ns.max(0) as u64;
+                            let now_f64 = now_ns as f64 / 1_000_000_000.0;
 
                             if let Some(r) = recorder.as_mut() {
                                 if let Err(e) = r.record_frame(now_f64, &bytes) {
