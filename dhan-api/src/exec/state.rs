@@ -129,8 +129,8 @@ impl OrderTracker {
             self.dhan_order_id = update.dhan_order_id.clone();
         }
 
-        // Store average price if present
-        if update.avg_price_paise.is_some() {
+        // Store average price if present and positive (never wipe with 0)
+        if update.avg_price_paise.is_some_and(|p| p > 0) {
             self.last_avg_price_paise = update.avg_price_paise;
         }
 
@@ -156,19 +156,33 @@ impl OrderTracker {
             // Compute incremental slice price:
             // Prefer last_traded_price; if only cumulative avg_price is available, calculate
             // incremental slice from notional change: (new_cum_notional - prev_notional) / incremental_qty
-            let price_paise = if let Some(ltp) = update.last_traded_price_paise {
-                self.cum_notional_paise = self.cum_notional_paise.saturating_add((incremental_qty as i64).saturating_mul(ltp));
+            let price_paise = if let Some(ltp) = update.last_traded_price_paise.filter(|&p| p > 0) {
+                let inc_notional = (incremental_qty as i128).saturating_mul(ltp as i128);
+                self.cum_notional_paise = (self.cum_notional_paise as i128)
+                    .saturating_add(inc_notional)
+                    .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 ltp
-            } else if let Some(avg_p) = update.avg_price_paise {
-                let new_cum_notional = (self.cum_traded_qty as i128) * (avg_p as i128);
+            } else if let Some(avg_p) = update.avg_price_paise.filter(|&p| p > 0) {
+                let new_cum_notional =
+                    (self.cum_traded_qty as i128).saturating_mul(avg_p as i128);
                 let prev_notional = self.cum_notional_paise as i128;
                 let slice_notional = new_cum_notional.saturating_sub(prev_notional).max(0);
-                let slice_price = (slice_notional / (incremental_qty as i128)) as i64;
-                self.cum_notional_paise = new_cum_notional as i64;
+                let slice_price = (slice_notional / (incremental_qty as i128))
+                    .clamp(0, i64::MAX as i128) as i64;
+                self.cum_notional_paise =
+                    new_cum_notional.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 slice_price
             } else if let crate::exec::types::OrderKind::Limit { price_paise } = self.request.kind {
-                self.cum_notional_paise = self.cum_notional_paise.saturating_add((incremental_qty as i64).saturating_mul(price_paise));
-                price_paise
+                if price_paise > 0 {
+                    let inc_notional =
+                        (incremental_qty as i128).saturating_mul(price_paise as i128);
+                    self.cum_notional_paise = (self.cum_notional_paise as i128)
+                        .saturating_add(inc_notional)
+                        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                    price_paise
+                } else {
+                    0
+                }
             } else {
                 0
             };
@@ -258,5 +272,86 @@ impl OrderTracker {
         }
 
         events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::{
+        normalize::UpdateSource,
+        types::{OrderIntent, OrderKind, Side},
+    };
+
+    #[test]
+    fn test_zero_avg_price_does_not_wipe_cum_notional() {
+        let req = OrderRequest {
+            local_id: "S1".into(),
+            security_id: "1333".into(),
+            side: Side::Buy,
+            quantity: 100,
+            kind: OrderKind::Market,
+            intent: OrderIntent::Entry,
+            local_seq: 1,
+        };
+        let mut tracker = OrderTracker::new(req, "AMLN-S-1".into());
+        let up1 = NormalizedOrderUpdate {
+            source: UpdateSource::Rest,
+            dhan_order_id: Some("DH-1".into()),
+            correlation_id: Some("AMLN-S-1".into()),
+            status: NormalizedStatus::PartiallyFilled,
+            quantity: 100,
+            cum_traded_qty: 40,
+            remaining_qty: 60,
+            avg_price_paise: Some(25_000),
+            last_traded_price_paise: None,
+            side: Some(Side::Buy),
+            reject_reason: None,
+            update_time: Some("t1".into()),
+        };
+        let _ = tracker.apply_update(&up1);
+        assert_eq!(tracker.cum_notional_paise, 1_000_000);
+        assert_eq!(tracker.last_avg_price_paise, Some(25_000));
+
+        let up2 = NormalizedOrderUpdate {
+            cum_traded_qty: 60,
+            remaining_qty: 40,
+            avg_price_paise: Some(0),
+            update_time: Some("t2".into()),
+            ..up1
+        };
+        let _ = tracker.apply_update(&up2);
+        assert_eq!(tracker.cum_notional_paise, 1_000_000);
+        assert_eq!(tracker.last_avg_price_paise, Some(25_000));
+    }
+
+    #[test]
+    fn test_cum_notional_saturates_instead_of_truncating_on_overflow() {
+        let req = OrderRequest {
+            local_id: "S2".into(),
+            security_id: "1333".into(),
+            side: Side::Buy,
+            quantity: 1_000_000,
+            kind: OrderKind::Market,
+            intent: OrderIntent::Entry,
+            local_seq: 2,
+        };
+        let mut tracker = OrderTracker::new(req, "AMLN-S-2".into());
+        let up = NormalizedOrderUpdate {
+            source: UpdateSource::Rest,
+            dhan_order_id: Some("DH-2".into()),
+            correlation_id: Some("AMLN-S-2".into()),
+            status: NormalizedStatus::Filled,
+            quantity: 1_000_000,
+            cum_traded_qty: 1_000_000,
+            remaining_qty: 0,
+            avg_price_paise: Some(i64::MAX / 100),
+            last_traded_price_paise: None,
+            side: Some(Side::Buy),
+            reject_reason: None,
+            update_time: Some("t1".into()),
+        };
+        let _ = tracker.apply_update(&up);
+        assert_eq!(tracker.cum_notional_paise, i64::MAX);
     }
 }
