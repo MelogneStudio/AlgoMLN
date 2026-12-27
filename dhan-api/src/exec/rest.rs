@@ -405,15 +405,10 @@ impl DhanTradingClient {
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
 
         let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = read_body_text(resp, "get_orders", false).await?;
 
         if !status.is_success() {
-            let class = classify_error(Some(status.as_u16()), None, None, Some(&body_text));
-            return match class {
-                ErrorClass::FatalAuth => Err(ExecRestError::Auth(body_text)),
-                ErrorClass::Throttle => Err(ExecRestError::Throttle(body_text)),
-                _ => Err(ExecRestError::Transport(format!("HTTP {status}: {body_text}"))),
-            };
+            return Err(classify_http_error(status, body_text, None));
         }
 
         let json: serde_json::Value = serde_json::from_str(&body_text)
@@ -459,14 +454,9 @@ impl DhanTradingClient {
             return Ok(None);
         }
 
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = read_body_text(resp, "get_order_by_correlation", false).await?;
         if !status.is_success() {
-            let class = classify_error(Some(status.as_u16()), None, None, Some(&body_text));
-            return match class {
-                ErrorClass::FatalAuth => Err(ExecRestError::Auth(body_text)),
-                ErrorClass::Throttle => Err(ExecRestError::Throttle(body_text)),
-                _ => Err(ExecRestError::Transport(format!("HTTP {status}: {body_text}"))),
-            };
+            return Err(classify_http_error(status, body_text, None));
         }
 
         let json: serde_json::Value = serde_json::from_str(&body_text)
@@ -567,15 +557,10 @@ impl DhanTradingClient {
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
 
         let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = read_body_text(resp, "get_trades_for_order", false).await?;
 
         if !status.is_success() {
-            let class = classify_error(Some(status.as_u16()), None, None, Some(&body_text));
-            return match class {
-                ErrorClass::FatalAuth => Err(ExecRestError::Auth(body_text)),
-                ErrorClass::Throttle => Err(ExecRestError::Throttle(body_text)),
-                _ => Err(ExecRestError::Transport(format!("HTTP {status}: {body_text}"))),
-            };
+            return Err(classify_http_error(status, body_text, None));
         }
 
         let json: serde_json::Value = serde_json::from_str(&body_text)
@@ -640,15 +625,10 @@ impl DhanTradingClient {
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
 
         let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = read_body_text(resp, "get_positions", false).await?;
 
         if !status.is_success() {
-            let class = classify_error(Some(status.as_u16()), None, None, Some(&body_text));
-            return match class {
-                ErrorClass::FatalAuth => Err(ExecRestError::Auth(body_text)),
-                ErrorClass::Throttle => Err(ExecRestError::Throttle(body_text)),
-                _ => Err(ExecRestError::Transport(format!("HTTP {status}: {body_text}"))),
-            };
+            return Err(classify_http_error(status, body_text, None));
         }
 
         let json: serde_json::Value = serde_json::from_str(&body_text)
@@ -713,16 +693,9 @@ impl DhanTradingClient {
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
 
         let status_code = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = read_body_text(resp, "get_kill_switch_status", false).await?;
         if !status_code.is_success() {
-            let class = classify_error(Some(status_code.as_u16()), None, None, Some(&body_text));
-            return match class {
-                ErrorClass::FatalAuth => Err(ExecRestError::Auth(body_text)),
-                ErrorClass::Throttle => Err(ExecRestError::Throttle(body_text)),
-                _ => Err(ExecRestError::Transport(format!(
-                    "HTTP {status_code}: {body_text}"
-                ))),
-            };
+            return Err(classify_http_error(status_code, body_text, None));
         }
         let json: serde_json::Value = serde_json::from_str(&body_text)
             .map_err(|e| ExecRestError::Malformed(e.to_string()))?;
@@ -753,15 +726,18 @@ impl DhanTradingClient {
             .await
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
 
-        if resp.status().is_success() {
+        let status = resp.status();
+        let body_text = read_body_text(resp, "activate_kill_switch", true).await?;
+        let json_opt: Option<serde_json::Value> = serde_json::from_str(&body_text).ok();
+        let is_failure = json_opt.as_ref().is_some_and(is_failure_status);
+        if status.is_success() && !is_failure {
             Ok(())
         } else {
-            let body_text = resp.text().await.unwrap_or_default();
-            Err(ExecRestError::Rejected {
-                class: ErrorClass::FatalAccount,
-                message: format!("kill switch activation failed: {body_text}"),
-                raw_body: Some(body_text),
-            })
+            Err(classify_http_error(
+                status,
+                body_text,
+                Some(ErrorClass::FatalAccount),
+            ))
         }
     }
 
@@ -795,15 +771,18 @@ impl DhanTradingClient {
             .await
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
 
-        if resp.status().is_success() {
+        let status = resp.status();
+        let body_text = read_body_text(resp, "configure_pnl_exit", true).await?;
+        let json_opt: Option<serde_json::Value> = serde_json::from_str(&body_text).ok();
+        let is_failure = json_opt.as_ref().is_some_and(is_failure_status);
+        if status.is_success() && !is_failure {
             Ok(())
         } else {
-            let body_text = resp.text().await.unwrap_or_default();
-            Err(ExecRestError::Rejected {
-                class: ErrorClass::FatalConfig,
-                message: format!("configure pnl exit failed: {body_text}"),
-                raw_body: Some(body_text),
-            })
+            Err(classify_http_error(
+                status,
+                body_text,
+                Some(ErrorClass::FatalConfig),
+            ))
         }
     }
 
@@ -827,16 +806,9 @@ impl DhanTradingClient {
         }
 
         let status_code = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = read_body_text(resp, "get_pnl_exit", false).await?;
         if !status_code.is_success() {
-            let class = classify_error(Some(status_code.as_u16()), None, None, Some(&body_text));
-            return match class {
-                ErrorClass::FatalAuth => Err(ExecRestError::Auth(body_text)),
-                ErrorClass::Throttle => Err(ExecRestError::Throttle(body_text)),
-                _ => Err(ExecRestError::Transport(format!(
-                    "HTTP {status_code}: {body_text}"
-                ))),
-            };
+            return Err(classify_http_error(status_code, body_text, None));
         }
         let json: serde_json::Value = serde_json::from_str(&body_text)
             .map_err(|e| ExecRestError::Malformed(e.to_string()))?;
@@ -876,15 +848,18 @@ impl DhanTradingClient {
             .await
             .map_err(|e| ExecRestError::Transport(e.to_string()))?;
 
-        if resp.status().is_success() {
+        let status = resp.status();
+        let body_text = read_body_text(resp, "delete_all_positions", true).await?;
+        let json_opt: Option<serde_json::Value> = serde_json::from_str(&body_text).ok();
+        let is_failure = json_opt.as_ref().is_some_and(is_failure_status);
+        if status.is_success() && !is_failure {
             Ok(())
         } else {
-            let body_text = resp.text().await.unwrap_or_default();
-            Err(ExecRestError::Rejected {
-                class: ErrorClass::FatalAccount,
-                message: format!("delete all positions failed: {body_text}"),
-                raw_body: Some(body_text),
-            })
+            Err(classify_http_error(
+                status,
+                body_text,
+                Some(ErrorClass::FatalAccount),
+            ))
         }
     }
 }
@@ -909,6 +884,63 @@ async fn read_body_text(
             ))
         }
     })
+}
+
+/// Classify an HTTP error or 200-with-failure JSON body using structured Dhan error fields.
+fn classify_http_error(
+    status: StatusCode,
+    body_text: String,
+    fallback_class: Option<ErrorClass>,
+) -> ExecRestError {
+    let json_opt: Option<serde_json::Value> = serde_json::from_str(&body_text).ok();
+    let err_code_owned = json_opt
+        .as_ref()
+        .and_then(|j| j.get("errorCode"))
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        });
+    let err_code = err_code_owned.as_deref().filter(|s| !s.is_empty());
+    let err_type = json_opt
+        .as_ref()
+        .and_then(|j| j.get("errorType"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let err_msg = json_opt
+        .as_ref()
+        .and_then(|j| j.get("errorMessage").or_else(|| j.get("message")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let message = err_msg.unwrap_or(body_text.as_str()).to_string();
+    let class = classify_error(Some(status.as_u16()), err_code, err_type, Some(&message));
+    match class {
+        ErrorClass::FatalAuth => ExecRestError::Auth(message),
+        ErrorClass::Throttle => ExecRestError::Throttle(message),
+        ErrorClass::UnknownOutcome | ErrorClass::TransientServerError => {
+            ExecRestError::UnknownOutcome {
+                class,
+                message,
+                raw_body: Some(body_text),
+            }
+        }
+        ErrorClass::Unclassified => match fallback_class {
+            Some(fc) => ExecRestError::Rejected {
+                class: fc,
+                message,
+                raw_body: Some(body_text),
+            },
+            None => ExecRestError::Transport(format!("HTTP {status}: {message}")),
+        },
+        _ => ExecRestError::Rejected {
+            class,
+            message,
+            raw_body: Some(body_text),
+        },
+    }
 }
 
 /// Returns `true` if a JSON payload reports a failure/error status (case-insensitive).
@@ -1154,6 +1186,47 @@ mod tests {
         assert!(matches!(
             c_not_found.get_order_by_correlation("AMLN-1").await,
             Ok(None)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_get_and_mutating_endpoints_classify_error_codes_and_200_failure() {
+        let make_client = |status: u16, body: &'static str| {
+            DhanTradingClient::new(
+                ModeConfig {
+                    mode: ExecutionMode::Sandbox,
+                    base_url: spawn_one_shot(status, body),
+                    token: Some("tok".into()),
+                    live_trading_acknowledged: false,
+                },
+                "1000".into(),
+            )
+        };
+
+        let c_get_904 = make_client(400, r#"{"errorCode":"DH-904","errorMessage":"throttled"}"#);
+        assert!(matches!(
+            c_get_904.get_orders().await,
+            Err(ExecRestError::Throttle(_))
+        ));
+        let c_get_901 = make_client(400, r#"{"errorCode":"DH-901","errorMessage":"bad token"}"#);
+        assert!(matches!(
+            c_get_901.get_positions().await,
+            Err(ExecRestError::Auth(_))
+        ));
+        let c_ks_fail = make_client(200, r#"{"status":"FAILURE","errorCode":"DH-901","errorMessage":"expired"}"#);
+        assert!(matches!(
+            c_ks_fail.activate_kill_switch().await,
+            Err(ExecRestError::Auth(_))
+        ));
+        let c_pnl_500 = make_client(500, r#"{"errorMessage":"internal"}"#);
+        assert!(matches!(
+            c_pnl_500.configure_pnl_exit(1000.0, None, true).await,
+            Err(ExecRestError::UnknownOutcome { .. })
+        ));
+        let c_del_429 = make_client(429, r#"{"errorCode":"DH-904","errorMessage":"slow down"}"#);
+        assert!(matches!(
+            c_del_429.delete_all_positions().await,
+            Err(ExecRestError::Throttle(_))
         ));
     }
 }
