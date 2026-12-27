@@ -154,11 +154,21 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     let registry = algomln_data::IndexRegistry::load_with_cache_dir(Some(indices_cache));
     let resolver = algomln_data::TradeInResolver::new(&registry);
 
-    let (resolved_instruments, resolution_report) = {
-        let cat = algomln_data::Catalog::open(&db_path)?;
-        resolver
-            .resolve_catalog(&trade_in, &cat, allow_unresolved)
+    let legacy_csv_mode = !opts.contains_key("--update")
+        && !opts.contains_key("--replay")
+        && !opts.contains_key("--live")
+        && (opts.contains_key("--csv-tz") || opts.contains_key("--skip-bad"));
+
+    let (symbols, resolution_report) = if legacy_csv_mode {
+        resolve_symbols_for_legacy_csv(&trade_in, &registry, allow_unresolved)
             .map_err(|e| format!("{e}"))?
+    } else {
+        let cat = algomln_data::Catalog::open(&db_path)?;
+        let (resolved_instruments, report) = resolver
+            .resolve_catalog(&trade_in, &cat, allow_unresolved)
+            .map_err(|e| format!("{e}"))?;
+        let syms = resolved_instruments.into_iter().map(|s| s.symbol).collect();
+        (syms, report)
     };
 
     for idx_rep in &resolution_report.indices {
@@ -176,8 +186,6 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             skipped_str
         );
     }
-
-    let symbols: Vec<String> = resolved_instruments.into_iter().map(|s| s.symbol).collect();
     let warmup_bars = opts
         .get("--warmup-bars")
         .map_or(Ok(program.warmup_bars()), |s| {
@@ -380,35 +388,37 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     let fp_start = src.fingerprint(&symbols, config.timeframe, config.range);
     let run_fp_start = algomln_data::format_run_fingerprint(&fp_start, &resolution_report);
     println!("dataset fingerprint: {run_fp_start}");
-    if let Ok(info) = catalog.resolved_info(&symbols, config.timeframe, config.range) {
-        let from_str = info
-            .resolved_from
-            .map(|t| {
-                chrono::DateTime::from_timestamp(t, 0)
-                    .map(|dt| dt.to_rfc3339())
-                    .unwrap_or_else(|| t.to_string())
-            })
-            .unwrap_or_else(|| "none".into());
-        let to_str = info
-            .resolved_to
-            .map(|t| {
-                chrono::DateTime::from_timestamp(t, 0)
-                    .map(|dt| dt.to_rfc3339())
-                    .unwrap_or_else(|| t.to_string())
-            })
-            .unwrap_or_else(|| "none".into());
-        let warmup_str = info
-            .warmup_start
-            .map(|d| d.to_string())
-            .unwrap_or_else(|| "none".into());
-        println!("resolved range: {from_str} ..= {to_str}");
-        println!("warmup start: {warmup_str}");
-        println!(
-            "symbols: total={}, F&O={}, non-F&O={}",
-            symbols.len(),
-            info.fno_count,
-            info.non_fno_count
-        );
+    if !legacy_csv_mode {
+        if let Ok(info) = catalog.resolved_info(&symbols, config.timeframe, config.range) {
+            let from_str = info
+                .resolved_from
+                .map(|t| {
+                    chrono::DateTime::from_timestamp(t, 0)
+                        .map(|dt| dt.to_rfc3339())
+                        .unwrap_or_else(|| t.to_string())
+                })
+                .unwrap_or_else(|| "none".into());
+            let to_str = info
+                .resolved_to
+                .map(|t| {
+                    chrono::DateTime::from_timestamp(t, 0)
+                        .map(|dt| dt.to_rfc3339())
+                        .unwrap_or_else(|| t.to_string())
+                })
+                .unwrap_or_else(|| "none".into());
+            let warmup_str = info
+                .warmup_start
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "none".into());
+            println!("resolved range: {from_str} ..= {to_str}");
+            println!("warmup start: {warmup_str}");
+            println!(
+                "symbols: total={}, F&O={}, non-F&O={}",
+                symbols.len(),
+                info.fno_count,
+                info.non_fno_count
+            );
+        }
     }
     let tf = config.timeframe;
     let range = config.range;
@@ -527,6 +537,59 @@ fn build_live_symbols_info(
         ));
     }
     Ok((sym_map, instruments))
+}
+
+fn resolve_symbols_for_legacy_csv(
+    trade_in: &algomln::ast::TradeIn,
+    registry: &algomln_data::IndexRegistry,
+    allow_unresolved: bool,
+) -> Result<(Vec<String>, algomln_data::ResolutionReport), String> {
+    match trade_in {
+        algomln::ast::TradeIn::Symbols(raw) => {
+            let mut set = std::collections::BTreeSet::new();
+            for s in raw {
+                let t = s.trim();
+                if !t.is_empty() {
+                    set.insert(t.to_ascii_uppercase());
+                }
+            }
+            let syms: Vec<String> = set.into_iter().collect();
+            let report = algomln_data::ResolutionReport {
+                indices: Vec::new(),
+                total_resolved: syms.len(),
+                allow_unresolved,
+            };
+            Ok((syms, report))
+        }
+        algomln::ast::TradeIn::Index(index_name) => {
+            let alias = algomln_data::IndexAlias::from_keyword(index_name)
+                .ok_or_else(|| format!("[{}] unknown index '{index_name}'", algomln_data::ERR_UNKNOWN_INDEX))?;
+            let entry = registry
+                .get_entry(alias)
+                .ok_or_else(|| format!("[{}] unknown index '{index_name}'", algomln_data::ERR_UNKNOWN_INDEX))?;
+            let mut set = std::collections::BTreeSet::new();
+            for s in &entry.symbols {
+                let t = s.trim();
+                if !t.is_empty() {
+                    set.insert(t.to_ascii_uppercase());
+                }
+            }
+            let syms: Vec<String> = set.into_iter().collect();
+            let report = algomln_data::ResolutionReport {
+                indices: vec![algomln_data::IndexResolutionReport {
+                    alias: alias.dsl_keyword().to_string(),
+                    display_name: alias.display_name().to_string(),
+                    as_of: entry.as_of,
+                    constituent_count: entry.symbols.len(),
+                    resolved_count: syms.len(),
+                    unresolved_symbols: Vec::new(),
+                }],
+                total_resolved: syms.len(),
+                allow_unresolved,
+            };
+            Ok((syms, report))
+        }
+    }
 }
 
 fn validate_initial_cash(cash: f64) -> Result<(), String> {
@@ -658,5 +721,31 @@ mod tests {
         assert!(validate_initial_cash(f64::NAN).is_err());
         assert!(validate_initial_cash(f64::INFINITY).is_err());
         assert!(validate_initial_cash(f64::NEG_INFINITY).is_err());
+    }
+
+    #[test]
+    fn test_resolve_symbols_for_legacy_csv_needs_no_catalog() {
+        let registry = algomln_data::IndexRegistry::load_with_cache_dir(None);
+        let trade_in_syms = algomln::ast::TradeIn::Symbols(vec![
+            " reliance ".into(),
+            "TCS".into(),
+            "RELIANCE".into(),
+            "".into(),
+        ]);
+        let (syms, report) =
+            resolve_symbols_for_legacy_csv(&trade_in_syms, &registry, false).unwrap();
+        assert_eq!(syms, vec!["RELIANCE", "TCS"]);
+        assert_eq!(report.total_resolved, 2);
+        assert!(report.indices.is_empty());
+
+        let trade_in_idx = algomln::ast::TradeIn::Index("NIFTY_BANK".into());
+        let (idx_syms, idx_report) =
+            resolve_symbols_for_legacy_csv(&trade_in_idx, &registry, false).unwrap();
+        assert!(!idx_syms.is_empty());
+        assert_eq!(idx_report.indices.len(), 1);
+        assert_eq!(idx_report.indices[0].alias, "NIFTY_BANK");
+
+        let bad_idx = algomln::ast::TradeIn::Index("NO_SUCH_INDEX".into());
+        assert!(resolve_symbols_for_legacy_csv(&bad_idx, &registry, false).is_err());
     }
 }
