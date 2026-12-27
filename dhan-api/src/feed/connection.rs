@@ -264,11 +264,7 @@ async fn run_feed_loop(
             )),
         };
         let (ws_stream, _) = match connect_res {
-            Ok(stream) => {
-                reconnect_attempt = 0;
-                let _ = tx.send(FeedEvent::Connected);
-                stream
-            }
+            Ok(stream) => stream,
             Err(e) => {
                 metrics.reconnects += 1;
                 eprintln!(
@@ -276,8 +272,10 @@ async fn run_feed_loop(
                     redact_token_in_message(&e.to_string(), &config.token)
                 );
 
-                // Check fatal auth/refusal vs retry
                 reconnect_attempt += 1;
+                if let Ok(mut lock) = shared_metrics.try_lock() {
+                    *lock = metrics.clone();
+                }
                 if let Some(max) = config.max_reconnect_attempts {
                     if reconnect_attempt > max {
                         let _ = tx.send(FeedEvent::Disconnected { reason: None });
@@ -285,11 +283,11 @@ async fn run_feed_loop(
                     }
                 }
 
-                let backoff_secs = (config.initial_backoff.as_secs_f64()
-                    * (2.0f64.powi((reconnect_attempt - 1).min(10) as i32)))
-                .min(config.max_backoff.as_secs_f64());
-                // Add jitter (up to 200ms)
-                let delay = Duration::from_secs_f64(backoff_secs + (reconnect_attempt as f64 * 0.05));
+                let delay = compute_reconnect_delay(
+                    config.initial_backoff,
+                    config.max_backoff,
+                    reconnect_attempt,
+                );
                 sleep(delay).await;
                 continue;
             }
@@ -310,8 +308,28 @@ async fn run_feed_loop(
         }
 
         if !subscribe_ok {
+            metrics.reconnects += 1;
+            reconnect_attempt += 1;
+            if let Ok(mut lock) = shared_metrics.try_lock() {
+                *lock = metrics.clone();
+            }
+            if let Some(max) = config.max_reconnect_attempts {
+                if reconnect_attempt > max {
+                    let _ = tx.send(FeedEvent::Disconnected { reason: None });
+                    break;
+                }
+            }
+            let delay = compute_reconnect_delay(
+                config.initial_backoff,
+                config.max_backoff,
+                reconnect_attempt,
+            );
+            sleep(delay).await;
             continue;
         }
+
+        reconnect_attempt = 0;
+        let _ = tx.send(FeedEvent::Connected);
 
         let mut watchdog = FeedWatchdog::new(
             config.session_window,
@@ -547,13 +565,28 @@ async fn run_feed_loop(
 
         let _ = tx.try_send(FeedEvent::Disconnected { reason: None });
         metrics.reconnects += 1;
+        reconnect_attempt += 1;
         if let Ok(mut lock) = shared_metrics.try_lock() {
             *lock = metrics.clone();
         }
-        reconnect_attempt += 1;
-        let delay = (config.initial_backoff * (1 << (reconnect_attempt - 1).min(5))).min(config.max_backoff);
+        if let Some(max) = config.max_reconnect_attempts {
+            if reconnect_attempt > max {
+                break;
+            }
+        }
+        let delay = compute_reconnect_delay(
+            config.initial_backoff,
+            config.max_backoff,
+            reconnect_attempt,
+        );
         sleep(delay).await;
     }
+}
+
+fn compute_reconnect_delay(initial: Duration, max: Duration, attempt: usize) -> Duration {
+    let shift = attempt.saturating_sub(1).min(10) as i32;
+    let base_secs = initial.as_secs_f64() * 2.0f64.powi(shift);
+    Duration::from_secs_f64(base_secs.min(max.as_secs_f64()))
 }
 
 #[inline]
@@ -620,5 +653,18 @@ mod tests {
         let redacted2 = redact_token_in_message(err2, secret);
         assert!(!redacted2.contains("other_tok_123"), "leaked param: {redacted2}");
         assert!(redacted2.contains("token=[REDACTED])"), "got: {redacted2}");
+    }
+
+    #[test]
+    fn compute_reconnect_delay_is_exponential_and_capped() {
+        let initial = Duration::from_secs(1);
+        let max = Duration::from_secs(10);
+        assert_eq!(compute_reconnect_delay(initial, max, 0), Duration::from_secs(1));
+        assert_eq!(compute_reconnect_delay(initial, max, 1), Duration::from_secs(1));
+        assert_eq!(compute_reconnect_delay(initial, max, 2), Duration::from_secs(2));
+        assert_eq!(compute_reconnect_delay(initial, max, 3), Duration::from_secs(4));
+        assert_eq!(compute_reconnect_delay(initial, max, 4), Duration::from_secs(8));
+        assert_eq!(compute_reconnect_delay(initial, max, 5), Duration::from_secs(10));
+        assert_eq!(compute_reconnect_delay(initial, max, 500), Duration::from_secs(10));
     }
 }
