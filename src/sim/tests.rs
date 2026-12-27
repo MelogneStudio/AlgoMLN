@@ -1026,7 +1026,8 @@ use crate::{
             entry: BTreeMap::from([("rule_1".into(), true)]),
             exit: BTreeMap::new(),
         };
-        let out = t.on_frame(&frame, &c1, crate::trader::Mode::Act);
+        let low = candle(1, 1.0, 1.0);
+        let out = t.on_frame(&frame, &low, crate::trader::Mode::Act);
         assert_eq!(out.orders.len(), 1);
         let oid = out.orders[0].client_order_id.clone();
         let evs = t.on_order_event(OrderEvent::PartialFill {
