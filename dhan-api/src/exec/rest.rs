@@ -422,8 +422,15 @@ impl DhanTradingClient {
             return Ok(Vec::new());
         };
 
-        let updates: Vec<NormalizedOrderUpdate> =
-            arr.iter().filter_map(|v| parse_rest_order(v).ok()).collect();
+        let updates = arr
+            .iter()
+            .enumerate()
+            .map(|(idx, v)| {
+                parse_rest_order(v).map_err(|e| {
+                    ExecRestError::Malformed(format!("get_orders malformed entry at index {idx}: {e}"))
+                })
+            })
+            .collect::<Result<Vec<NormalizedOrderUpdate>, ExecRestError>>()?;
         Ok(updates)
     }
 
@@ -574,37 +581,46 @@ impl DhanTradingClient {
             return Ok(Vec::new());
         };
 
-        let mut trades = Vec::new();
-        for item in arr {
-            if let Some(obj) = item.as_object() {
-                let trade_id = obj
-                    .get("exchangeTradeId")
-                    .or_else(|| obj.get("tradeId"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+        let mut trades = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let obj = item.as_object().ok_or_else(|| {
+                ExecRestError::Malformed(format!(
+                    "get_trades_for_order entry at index {idx} is not an object"
+                ))
+            })?;
+            let trade_id = obj
+                .get("exchangeTradeId")
+                .or_else(|| obj.get("tradeId"))
+                .and_then(json_id_to_string)
+                .ok_or_else(|| {
+                    ExecRestError::Malformed(format!(
+                        "get_trades_for_order entry at index {idx} missing trade id"
+                    ))
+                })?;
 
-                let qty = obj.get("tradedQuantity").map(parse_u64_field).unwrap_or(0);
-                let price_paise = obj
-                    .get("tradedPrice")
-                    .and_then(parse_rupees_to_paise)
-                    .unwrap_or(0);
-
-                let time = obj
-                    .get("tradeTime")
-                    .or_else(|| obj.get("createTime"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-
-                if !trade_id.is_empty() && qty > 0 {
-                    trades.push(TradeRecord {
-                        exchange_trade_id: trade_id,
-                        traded_quantity: qty,
-                        traded_price_paise: price_paise,
-                        trade_time: time,
-                    });
-                }
+            let qty = obj.get("tradedQuantity").map(parse_u64_field).unwrap_or(0);
+            if qty == 0 {
+                return Err(ExecRestError::Malformed(format!(
+                    "get_trades_for_order entry at index {idx} has zero/missing tradedQuantity"
+                )));
             }
+            let price_paise = obj
+                .get("tradedPrice")
+                .and_then(parse_rupees_to_paise)
+                .unwrap_or(0);
+
+            let time = obj
+                .get("tradeTime")
+                .or_else(|| obj.get("createTime"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+
+            trades.push(TradeRecord {
+                exchange_trade_id: trade_id,
+                traded_quantity: qty,
+                traded_price_paise: price_paise,
+                trade_time: time,
+            });
         }
         Ok(trades)
     }
@@ -642,37 +658,84 @@ impl DhanTradingClient {
             return Ok(Vec::new());
         };
 
-        let mut positions = Vec::new();
-        for item in arr {
-            if let Some(obj) = item.as_object() {
-                let sec_id = obj
-                    .get("securityId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let product = obj
-                    .get("productType")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("INTRADAY")
-                    .to_string();
+        let mut positions = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let obj = item.as_object().ok_or_else(|| {
+                ExecRestError::Malformed(format!(
+                    "get_positions entry at index {idx} is not an object"
+                ))
+            })?;
+            let sec_id = obj
+                .get("securityId")
+                .and_then(json_id_to_string)
+                .ok_or_else(|| {
+                    ExecRestError::Malformed(format!(
+                        "get_positions entry at index {idx} missing securityId"
+                    ))
+                })?;
+            let product = obj
+                .get("productType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("INTRADAY")
+                .to_string();
 
-                let buy_qty = obj.get("buyQty").map(parse_u64_field).unwrap_or(0);
-                let sell_qty = obj.get("sellQty").map(parse_u64_field).unwrap_or(0);
-                let net_qty = obj
-                    .get("netQty")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or((buy_qty as i64) - (sell_qty as i64));
-
-                if !sec_id.is_empty() {
-                    positions.push(PositionRecord {
-                        security_id: sec_id,
-                        net_qty,
-                        product_type: product,
-                        buy_qty,
-                        sell_qty,
-                    });
+            let buy_qty = obj.get("buyQty").map(parse_u64_field).unwrap_or(0);
+            let sell_qty = obj.get("sellQty").map(parse_u64_field).unwrap_or(0);
+            let net_qty = match obj.get("netQty").filter(|v| !v.is_null()) {
+                Some(v) => parse_i64_field(v).ok_or_else(|| {
+                    ExecRestError::Malformed(format!(
+                        "get_positions entry at index {idx} has invalid netQty"
+                    ))
+                })?,
+                None => {
+                    let b = i64::try_from(buy_qty).map_err(|_| {
+                        ExecRestError::Malformed(format!(
+                            "get_positions entry at index {idx} buyQty overflows i64"
+                        ))
+                    })?;
+                    let s = i64::try_from(sell_qty).map_err(|_| {
+                        ExecRestError::Malformed(format!(
+                            "get_positions entry at index {idx} sellQty overflows i64"
+                        ))
+                    })?;
+                    let cf_buy = i64::try_from(
+                        obj.get("carryForwardBuyQty")
+                            .map(parse_u64_field)
+                            .unwrap_or(0),
+                    )
+                    .map_err(|_| {
+                        ExecRestError::Malformed(format!(
+                            "get_positions entry at index {idx} carryForwardBuyQty overflows i64"
+                        ))
+                    })?;
+                    let cf_sell = i64::try_from(
+                        obj.get("carryForwardSellQty")
+                            .map(parse_u64_field)
+                            .unwrap_or(0),
+                    )
+                    .map_err(|_| {
+                        ExecRestError::Malformed(format!(
+                            "get_positions entry at index {idx} carryForwardSellQty overflows i64"
+                        ))
+                    })?;
+                    b.checked_add(cf_buy)
+                        .and_then(|x| x.checked_sub(s))
+                        .and_then(|x| x.checked_sub(cf_sell))
+                        .ok_or_else(|| {
+                            ExecRestError::Malformed(format!(
+                                "get_positions entry at index {idx} netQty calculation overflowed"
+                            ))
+                        })?
                 }
-            }
+            };
+
+            positions.push(PositionRecord {
+                security_id: sec_id,
+                net_qty,
+                product_type: product,
+                buy_qty,
+                sell_qty,
+            });
         }
         Ok(positions)
     }
@@ -940,6 +1003,43 @@ fn classify_http_error(
             message,
             raw_body: Some(body_text),
         },
+    }
+}
+
+fn json_id_to_string(v: &serde_json::Value) -> Option<String> {
+    v.as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| v.as_i64().map(|n| n.to_string()))
+        .or_else(|| v.as_u64().map(|n| n.to_string()))
+}
+
+fn parse_i64_field(v: &serde_json::Value) -> Option<i64> {
+    if let Some(i) = v.as_i64() {
+        Some(i)
+    } else if let Some(u) = v.as_u64() {
+        i64::try_from(u).ok()
+    } else if let Some(f) = v.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < -(i64::MIN as f64) {
+            Some(f as i64)
+        } else {
+            None
+        }
+    } else if let Some(s) = v.as_str() {
+        let s = s.trim();
+        if let Ok(i) = s.parse::<i64>() {
+            Some(i)
+        } else {
+            let f = s.parse::<f64>().ok()?;
+            if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < -(i64::MIN as f64)
+            {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }
+    } else {
+        None
     }
 }
 
@@ -1228,5 +1328,44 @@ mod tests {
             c_del_429.delete_all_positions().await,
             Err(ExecRestError::Throttle(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn test_orders_trades_positions_handle_numeric_ids_cf_qty_and_reject_malformed() {
+        let make_client = |body: &'static str| {
+            DhanTradingClient::new(
+                ModeConfig {
+                    mode: ExecutionMode::Sandbox,
+                    base_url: spawn_one_shot(200, body),
+                    token: Some("tok".into()),
+                    live_trading_acknowledged: false,
+                },
+                "1000".into(),
+            )
+        };
+
+        // Malformed order object must fail loudly instead of being silently dropped.
+        let c_bad_order = make_client(r#"["not_an_object"]"#);
+        assert!(matches!(
+            c_bad_order.get_orders().await,
+            Err(ExecRestError::Malformed(_))
+        ));
+
+        // Numeric trade id accepted.
+        let c_trade_num = make_client(r#"[{"exchangeTradeId":123456,"tradedQuantity":5,"tradedPrice":100.5}]"#);
+        let trades = c_trade_num.get_trades_for_order("DH-1").await.unwrap();
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].exchange_trade_id, "123456");
+
+        // Numeric securityId and string/float netQty accepted; carry-forward included when netQty absent.
+        let c_pos_num = make_client(r#"[{"securityId":1333,"productType":"INTRADAY","buyQty":10,"sellQty":4,"carryForwardBuyQty":5,"carryForwardSellQty":2}]"#);
+        let pos = c_pos_num.get_positions().await.unwrap();
+        assert_eq!(pos.len(), 1);
+        assert_eq!(pos[0].security_id, "1333");
+        assert_eq!(pos[0].net_qty, 9);
+
+        let c_pos_str_net = make_client(r#"[{"securityId":2885,"productType":"INTRADAY","netQty":"-15"}]"#);
+        let pos2 = c_pos_str_net.get_positions().await.unwrap();
+        assert_eq!(pos2[0].net_qty, -15);
     }
 }
