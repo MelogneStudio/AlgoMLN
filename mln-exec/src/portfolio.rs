@@ -1,5 +1,7 @@
 //! Cross-symbol portfolio ranking, `take` capping, and `max_exposure` gating.
 
+use std::collections::HashSet;
+
 use mln_ir::IrGraph;
 
 use crate::executor::Executor;
@@ -51,6 +53,23 @@ pub fn evaluate_portfolio_bar(
     max_exposure: Option<f64>,
     default_position_weight: f64,
 ) -> PortfolioDecision {
+    evaluate_portfolio_bar_indexed(
+        timestamp,
+        candidates,
+        take,
+        max_exposure,
+        default_position_weight,
+    )
+    .0
+}
+
+fn evaluate_portfolio_bar_indexed(
+    timestamp: i64,
+    candidates: &[PortfolioCandidate],
+    take: Option<usize>,
+    max_exposure: Option<f64>,
+    default_position_weight: f64,
+) -> (PortfolioDecision, Vec<bool>, Vec<bool>) {
     let fallback_weight = if default_position_weight.is_finite() && default_position_weight > 0.0 {
         default_position_weight
     } else {
@@ -65,10 +84,13 @@ pub fn evaluate_portfolio_bar(
     };
 
     let mut exits = Vec::new();
+    let mut exit_mask = vec![false; candidates.len()];
+    let mut allowed_mask = vec![false; candidates.len()];
     let mut current_exposure = 0.0_f64;
 
-    for c in candidates {
+    for (idx, c) in candidates.iter().enumerate() {
         if c.exit_signal {
+            exit_mask[idx] = true;
             exits.push(c.symbol.clone());
         } else if c.in_position {
             current_exposure += resolve_weight(c.position_weight);
@@ -76,12 +98,13 @@ pub fn evaluate_portfolio_bar(
     }
     exits.sort();
 
-    let mut eligible: Vec<&PortfolioCandidate> = candidates
+    let mut eligible: Vec<(usize, &PortfolioCandidate)> = candidates
         .iter()
-        .filter(|c| c.entry_signal && !c.in_position && !c.exit_signal && c.rank.is_finite())
+        .enumerate()
+        .filter(|(_, c)| c.entry_signal && !c.in_position && !c.exit_signal && c.rank.is_finite())
         .collect();
 
-    eligible.sort_by(|a, b| {
+    eligible.sort_by(|(_, a), (_, b)| {
         b.rank
             .total_cmp(&a.rank)
             .then_with(|| a.symbol.cmp(&b.symbol))
@@ -92,8 +115,8 @@ pub fn evaluate_portfolio_bar(
     let mut allowed_entries = Vec::new();
     let mut blocked_entries = Vec::new();
 
-    for (idx, c) in eligible.into_iter().enumerate() {
-        if idx >= take_cap {
+    for (rank_idx, (cand_idx, c)) in eligible.into_iter().enumerate() {
+        if rank_idx >= take_cap {
             blocked_entries.push(c.symbol.clone());
             continue;
         }
@@ -107,17 +130,22 @@ pub fn evaluate_portfolio_bar(
             }
         }
         current_exposure += w;
+        allowed_mask[cand_idx] = true;
         allowed_entries.push(c.symbol.clone());
     }
 
-    PortfolioDecision {
-        timestamp,
-        selected,
-        allowed_entries,
-        blocked_entries,
-        exits,
-        total_exposure_after: current_exposure,
-    }
+    (
+        PortfolioDecision {
+            timestamp,
+            selected,
+            allowed_entries,
+            blocked_entries,
+            exits,
+            total_exposure_after: current_exposure,
+        },
+        allowed_mask,
+        exit_mask,
+    )
 }
 
 /// Runs an [`IrGraph`] across aligned bars for a multi-symbol universe, applying any
@@ -131,7 +159,13 @@ pub fn run_portfolio(
         return Ok(Vec::new());
     }
     let len = universe[0].1.len();
-    for (_sym, bars) in universe {
+    let mut seen_symbols = HashSet::with_capacity(universe.len());
+    for (sym, bars) in universe {
+        if !seen_symbols.insert(*sym) {
+            return Err(ExecError::InvalidBar(format!(
+                "duplicate symbol `{sym}` in portfolio universe"
+            )));
+        }
         if bars.len() != len {
             return Err(ExecError::LengthMismatch);
         }
@@ -184,7 +218,7 @@ pub fn run_portfolio(
             bar_outputs.push(out);
         }
 
-        let decision = evaluate_portfolio_bar(
+        let (decision, allowed_mask, exit_mask) = evaluate_portfolio_bar_indexed(
             ts,
             &candidates,
             bar_take,
@@ -192,10 +226,10 @@ pub fn run_portfolio(
             default_position_weight,
         );
 
-        // Apply allowed entries and unconditional exits to PositionTrackers.
-        for (i, (sym, bars)) in universe.iter().enumerate() {
-            let allow_entry = u8::from(decision.allowed_entries.iter().any(|s| s == *sym));
-            let exit_sig = u8::from(decision.exits.iter().any(|s| s == *sym));
+        // Apply allowed entries and unconditional exits to PositionTrackers by symbol index.
+        for (i, (_sym, bars)) in universe.iter().enumerate() {
+            let allow_entry = u8::from(allowed_mask[i]);
+            let exit_sig = u8::from(exit_mask[i]);
             let mut filtered = bar_outputs[i];
             filtered.entry_signal = allow_entry;
             filtered.exit_signal = exit_sig;
@@ -209,4 +243,50 @@ pub fn run_portfolio(
     }
 
     Ok(decisions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mln_ir::lower_default;
+    use mln_lang::parse;
+
+    #[test]
+    fn run_portfolio_rejects_duplicate_symbols() {
+        let ir = lower_default(&parse("entry = close > 0\nexit = false\n").program).unwrap();
+        let bars = [Bar::new(1_700_000_000, 100.0, 101.0, 99.0, 100.0, 10.0)];
+        let err = run_portfolio(&ir, &[("DUP", &bars), ("DUP", &bars)], 0.5).unwrap_err();
+        assert!(matches!(err, ExecError::InvalidBar(msg) if msg.contains("duplicate symbol")));
+    }
+
+    #[test]
+    fn indexed_portfolio_mask_allows_only_winning_duplicate_candidate() {
+        let cands = vec![
+            PortfolioCandidate {
+                symbol: "DUP".into(),
+                rank: 90.0,
+                entry_signal: true,
+                exit_signal: false,
+                in_position: false,
+                position_weight: 0.5,
+                score: None,
+            },
+            PortfolioCandidate {
+                symbol: "DUP".into(),
+                rank: 80.0,
+                entry_signal: true,
+                exit_signal: false,
+                in_position: false,
+                position_weight: 0.5,
+                score: None,
+            },
+        ];
+        let (dec, allowed_mask, exit_mask) =
+            evaluate_portfolio_bar_indexed(1_700_000_000, &cands, Some(1), Some(0.5), 0.5);
+        assert_eq!(allowed_mask, vec![true, false]);
+        assert_eq!(exit_mask, vec![false, false]);
+        assert_eq!(dec.allowed_entries, vec!["DUP"]);
+        assert_eq!(dec.blocked_entries, vec!["DUP"]);
+        assert!((dec.total_exposure_after - 0.5).abs() < 1e-12);
+    }
 }
