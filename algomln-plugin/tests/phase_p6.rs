@@ -619,10 +619,11 @@ fn n15_n16_oversized_response_gzip_bomb_and_2mib_request_give_pl0707() {
     );
 
     // 3. 2 MiB request body -> PL0707
+    let cap_post = api_cap(vec!["localhost"], vec![port1], vec!["POST"], vec![]);
     let mut big_req = localhost_req(port1, "POST", "/up");
     big_req.body = vec![b'x'; 2 * 1024 * 1024];
     assert_eq!(
-        svc1.execute_request("p1", &cap1, &big_req, RunMode::Live)
+        svc1.execute_request("p1", &cap_post, &big_req, RunMode::Live)
             .unwrap_err()
             .code,
         "PL0707"

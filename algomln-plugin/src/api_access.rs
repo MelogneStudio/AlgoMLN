@@ -982,9 +982,8 @@ fn validate_method(method: &str, cap: &ApiAccessCap) -> Result<reqwest::Method, 
             format!("method '{upper}' is never allowed"),
         ));
     }
-    let default_allowed = upper == "GET" || upper == "POST";
-    let opt_in = cap.methods.iter().any(|m| m.eq_ignore_ascii_case(&upper));
-    if !default_allowed && !opt_in {
+    let allowed = cap.methods.iter().any(|m| m.eq_ignore_ascii_case(&upper));
+    if !allowed {
         return Err(ApiAccessError::new(
             "PL0704",
             crate::abi::ABI_ERR_PERMISSION_DENIED,
@@ -993,9 +992,12 @@ fn validate_method(method: &str, cap: &ApiAccessCap) -> Result<reqwest::Method, 
     }
     match upper.as_str() {
         "GET" => Ok(reqwest::Method::GET),
+        "HEAD" => Ok(reqwest::Method::HEAD),
         "POST" => Ok(reqwest::Method::POST),
         "PUT" => Ok(reqwest::Method::PUT),
+        "PATCH" => Ok(reqwest::Method::PATCH),
         "DELETE" => Ok(reqwest::Method::DELETE),
+        "OPTIONS" => Ok(reqwest::Method::OPTIONS),
         _ => Err(ApiAccessError::new(
             "PL0704",
             crate::abi::ABI_ERR_PERMISSION_DENIED,
@@ -1145,5 +1147,57 @@ fn map_reqwest_err(err: reqwest::Error) -> ApiAccessError {
             crate::abi::ABI_ERR_INTERNAL,
             format!("HTTP request failed: {err}"),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cap_with_methods(methods: &[&str]) -> ApiAccessCap {
+        ApiAccessCap {
+            hosts: vec!["api.example.com".to_string()],
+            ports: vec![443],
+            methods: methods.iter().map(|m| (*m).to_string()).collect(),
+            headers: Vec::new(),
+            max_rps: 10,
+        }
+    }
+
+    #[test]
+    fn validate_method_blocks_post_on_get_only_manifest() {
+        let cap = cap_with_methods(&["GET"]);
+        assert_eq!(validate_method("GET", &cap).unwrap(), reqwest::Method::GET);
+        assert_eq!(validate_method("get", &cap).unwrap(), reqwest::Method::GET);
+        for denied in ["POST", "post", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] {
+            assert_eq!(
+                validate_method(denied, &cap).unwrap_err().code,
+                "PL0704",
+                "expected {denied} to be denied on GET-only manifest"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_method_allows_explicit_opt_in_and_always_denies_connect_trace() {
+        let cap = cap_with_methods(&[
+            "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE",
+            "PROPFIND",
+        ]);
+        assert_eq!(validate_method("HEAD", &cap).unwrap(), reqwest::Method::HEAD);
+        assert_eq!(validate_method("post", &cap).unwrap(), reqwest::Method::POST);
+        assert_eq!(validate_method("PATCH", &cap).unwrap(), reqwest::Method::PATCH);
+        assert_eq!(
+            validate_method("OPTIONS", &cap).unwrap(),
+            reqwest::Method::OPTIONS
+        );
+        assert_eq!(validate_method("PUT", &cap).unwrap(), reqwest::Method::PUT);
+        assert_eq!(
+            validate_method("DELETE", &cap).unwrap(),
+            reqwest::Method::DELETE
+        );
+        for denied in ["CONNECT", "TRACE", "PROPFIND"] {
+            assert_eq!(validate_method(denied, &cap).unwrap_err().code, "PL0704");
+        }
     }
 }
