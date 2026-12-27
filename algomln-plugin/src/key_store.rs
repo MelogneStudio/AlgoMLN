@@ -125,18 +125,187 @@ impl KeyBackend for FailingKeyBackend {
     }
 }
 
+/// Windows Credential Manager caps `CredentialBlob` at 2,560 bytes (`CRED_MAX_CREDENTIAL_BLOB_SIZE`).
+/// Store raw bytes directly via `Entry::set_secret` (avoiding hex 2x + UTF-16 2x expansion) and
+/// split secrets larger than `KEYRING_MAX_RAW_CHUNK` into bounded chunks so `MAX_KEY_SECRET_BYTES`
+/// (4,096 bytes) round-trips reliably on Windows.
+const KEYRING_RAW_MAGIC: &[u8; 8] = b"MLNKR1\0\0";
+const KEYRING_CHUNK_MAGIC: &[u8; 8] = b"MLNKC1\0\0";
+const KEYRING_MAX_RAW_CHUNK: usize = 2048;
+const KEYRING_CHUNK_HEADER_LEN: usize = 12;
+const MAX_KEYRING_CHUNKS: usize = 16;
+
+fn chunk_key(name: &str, index: usize) -> String {
+    // Valid plugin key names only allow [a-z0-9_-], so `.__c<N>` cannot collide.
+    format!("{name}.__c{index}")
+}
+
+trait RawSecretStore {
+    fn put_raw(&self, service: &str, name: &str, blob: &[u8]) -> Result<(), KeyBackendError>;
+    fn get_raw(
+        &self,
+        service: &str,
+        name: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyBackendError>;
+    /// Deletes `name`, returning `Ok(true)` if an entry existed and `Ok(false)` on `NoEntry`.
+    fn delete_raw(&self, service: &str, name: &str) -> Result<bool, KeyBackendError>;
+}
+
+struct KeyringRawStore;
+
+impl RawSecretStore for KeyringRawStore {
+    fn put_raw(&self, service: &str, name: &str, blob: &[u8]) -> Result<(), KeyBackendError> {
+        let entry = keyring::Entry::new(service, name)
+            .map_err(|e| KeyBackendError::Unavailable(e.to_string()))?;
+        entry
+            .set_secret(blob)
+            .map_err(|e| KeyBackendError::Unavailable(e.to_string()))
+    }
+
+    fn get_raw(
+        &self,
+        service: &str,
+        name: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyBackendError> {
+        let entry = keyring::Entry::new(service, name)
+            .map_err(|e| KeyBackendError::Unavailable(e.to_string()))?;
+        match entry.get_secret() {
+            Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(KeyBackendError::Unavailable(e.to_string())),
+        }
+    }
+
+    fn delete_raw(&self, service: &str, name: &str) -> Result<bool, KeyBackendError> {
+        let entry = keyring::Entry::new(service, name)
+            .map_err(|e| KeyBackendError::Unavailable(e.to_string()))?;
+        match entry.delete_credential() {
+            Ok(()) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(e) => Err(KeyBackendError::Unavailable(e.to_string())),
+        }
+    }
+}
+
+fn delete_stale_chunks(
+    store: &impl RawSecretStore,
+    service: &str,
+    name: &str,
+    start_idx: usize,
+) -> Result<(), KeyBackendError> {
+    for idx in start_idx..MAX_KEYRING_CHUNKS {
+        if !store.delete_raw(service, &chunk_key(name, idx))? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn put_chunked(
+    store: &impl RawSecretStore,
+    service: &str,
+    name: &str,
+    secret: &[u8],
+) -> Result<(), KeyBackendError> {
+    if secret.len() <= KEYRING_MAX_RAW_CHUNK {
+        let mut blob = Zeroizing::new(Vec::with_capacity(KEYRING_RAW_MAGIC.len() + secret.len()));
+        blob.extend_from_slice(KEYRING_RAW_MAGIC);
+        blob.extend_from_slice(secret);
+        store.put_raw(service, name, &blob)?;
+        delete_stale_chunks(store, service, name, 1)?;
+        return Ok(());
+    }
+
+    let chunk_count = secret.len().div_ceil(KEYRING_MAX_RAW_CHUNK);
+    if chunk_count > MAX_KEYRING_CHUNKS {
+        return Err(KeyBackendError::Unavailable(
+            "secret exceeds maximum chunk count".into(),
+        ));
+    }
+
+    // Write continuation chunks before updating the header entry.
+    for idx in 1..chunk_count {
+        let start = idx * KEYRING_MAX_RAW_CHUNK;
+        let end = (start + KEYRING_MAX_RAW_CHUNK).min(secret.len());
+        store.put_raw(service, &chunk_key(name, idx), &secret[start..end])?;
+    }
+
+    let first_end = KEYRING_MAX_RAW_CHUNK.min(secret.len());
+    let mut header = Zeroizing::new(Vec::with_capacity(KEYRING_CHUNK_HEADER_LEN + first_end));
+    header.extend_from_slice(KEYRING_CHUNK_MAGIC);
+    header.extend_from_slice(&(chunk_count as u32).to_le_bytes());
+    header.extend_from_slice(&secret[..first_end]);
+    store.put_raw(service, name, &header)?;
+
+    delete_stale_chunks(store, service, name, chunk_count)?;
+    Ok(())
+}
+
+fn parse_chunk_count(raw: &[u8]) -> Option<usize> {
+    if raw.starts_with(KEYRING_CHUNK_MAGIC) && raw.len() >= KEYRING_CHUNK_HEADER_LEN {
+        let n = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn get_chunked(
+    store: &impl RawSecretStore,
+    service: &str,
+    name: &str,
+) -> Result<Option<Zeroizing<Vec<u8>>>, KeyBackendError> {
+    let Some(raw) = store.get_raw(service, name)? else {
+        return Ok(None);
+    };
+    if raw.starts_with(KEYRING_RAW_MAGIC) {
+        return Ok(Some(Zeroizing::new(raw[KEYRING_RAW_MAGIC.len()..].to_vec())));
+    }
+    if let Some(chunk_count) = parse_chunk_count(&raw) {
+        if chunk_count == 0 || chunk_count > MAX_KEYRING_CHUNKS {
+            return Err(KeyBackendError::Unavailable(
+                "corrupt chunked keychain entry".into(),
+            ));
+        }
+        let mut out = Zeroizing::new(raw[KEYRING_CHUNK_HEADER_LEN..].to_vec());
+        for idx in 1..chunk_count {
+            let chunk = store
+                .get_raw(service, &chunk_key(name, idx))?
+                .ok_or_else(|| {
+                    KeyBackendError::Unavailable("missing chunk in keychain entry".into())
+                })?;
+            out.extend_from_slice(&chunk);
+        }
+        return Ok(Some(out));
+    }
+    Err(KeyBackendError::Unavailable(
+        "legacy or corrupt keychain entry".into(),
+    ))
+}
+
+fn delete_chunked(
+    store: &impl RawSecretStore,
+    service: &str,
+    name: &str,
+) -> Result<(), KeyBackendError> {
+    if let Some(raw) = store.get_raw(service, name)? {
+        if let Some(chunk_count) = parse_chunk_count(&raw) {
+            for idx in 1..chunk_count.min(MAX_KEYRING_CHUNKS) {
+                let _ = store.delete_raw(service, &chunk_key(name, idx))?;
+            }
+        }
+        let _ = store.delete_raw(service, name)?;
+    }
+    Ok(())
+}
+
 /// OS keychain [`KeyBackend`] using `keyring` under service `algomln.plugin.<plugin_id>`.
 #[derive(Debug, Default)]
 pub struct OsKeyringBackend;
 
 impl KeyBackend for OsKeyringBackend {
     fn put(&self, service: &str, name: &str, secret: &[u8]) -> Result<(), KeyBackendError> {
-        let entry = keyring::Entry::new(service, name)
-            .map_err(|e| KeyBackendError::Unavailable(e.to_string()))?;
-        let hex_val = Zeroizing::new(bytes_to_hex(secret));
-        entry
-            .set_password(&hex_val)
-            .map_err(|e| KeyBackendError::Unavailable(e.to_string()))
+        put_chunked(&KeyringRawStore, service, name, secret)
     }
 
     fn get(
@@ -144,6 +313,13 @@ impl KeyBackend for OsKeyringBackend {
         service: &str,
         name: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyBackendError> {
+        let Some(raw) = KeyringRawStore.get_raw(service, name)? else {
+            return Ok(None);
+        };
+        if raw.starts_with(KEYRING_RAW_MAGIC) || raw.starts_with(KEYRING_CHUNK_MAGIC) {
+            return get_chunked(&KeyringRawStore, service, name);
+        }
+        // Backward compatibility for legacy hex-encoded `set_password` entries.
         let entry = keyring::Entry::new(service, name)
             .map_err(|e| KeyBackendError::Unavailable(e.to_string()))?;
         match entry.get_password() {
@@ -159,12 +335,7 @@ impl KeyBackend for OsKeyringBackend {
     }
 
     fn delete(&self, service: &str, name: &str) -> Result<(), KeyBackendError> {
-        let entry = keyring::Entry::new(service, name)
-            .map_err(|e| KeyBackendError::Unavailable(e.to_string()))?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(KeyBackendError::Unavailable(e.to_string())),
-        }
+        delete_chunked(&KeyringRawStore, service, name)
     }
 }
 
@@ -487,14 +658,6 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     res
 }
 
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
-}
-
 fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
     if hex.len() % 2 != 0 {
         return None;
@@ -555,5 +718,110 @@ mod tests {
         backend.fail_delete.store(false, Ordering::SeqCst);
         ks.uninstall_cleanup("p1").unwrap();
         assert!(ks.key_list("p1", RunMode::Live).unwrap().is_empty());
+    }
+
+    struct CappedMemoryRawStore {
+        max_blob: usize,
+        entries: Mutex<KeyEntryMap>,
+    }
+
+    impl CappedMemoryRawStore {
+        fn new(max_blob: usize) -> Self {
+            Self {
+                max_blob,
+                entries: Mutex::new(HashMap::new()),
+            }
+        }
+
+        fn len(&self) -> usize {
+            self.entries.lock().unwrap().len()
+        }
+    }
+
+    impl RawSecretStore for CappedMemoryRawStore {
+        fn put_raw(&self, service: &str, name: &str, blob: &[u8]) -> Result<(), KeyBackendError> {
+            if blob.len() > self.max_blob {
+                return Err(KeyBackendError::Unavailable(format!(
+                    "blob {} exceeds cap {}",
+                    blob.len(),
+                    self.max_blob
+                )));
+            }
+            self.entries.lock().unwrap().insert(
+                (service.to_string(), name.to_string()),
+                Zeroizing::new(blob.to_vec()),
+            );
+            Ok(())
+        }
+
+        fn get_raw(
+            &self,
+            service: &str,
+            name: &str,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyBackendError> {
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .get(&(service.to_string(), name.to_string()))
+                .map(|v| Zeroizing::new(v.as_slice().to_vec())))
+        }
+
+        fn delete_raw(&self, service: &str, name: &str) -> Result<bool, KeyBackendError> {
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .remove(&(service.to_string(), name.to_string()))
+                .is_some())
+        }
+    }
+
+    #[test]
+    fn chunked_keyring_round_trips_up_to_4k_under_windows_2560_cap() {
+        let store = CappedMemoryRawStore::new(2560);
+        let service = "algomln.plugin.p1";
+
+        let mut magic_raw = KEYRING_RAW_MAGIC.to_vec();
+        magic_raw.extend_from_slice(b"payload");
+        let mut magic_chunk = KEYRING_CHUNK_MAGIC.to_vec();
+        magic_chunk.extend_from_slice(b"\x09\x00\x00\x00payload");
+
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0x42; 641],
+            vec![0xAB; KEYRING_MAX_RAW_CHUNK],
+            vec![0xCD; KEYRING_MAX_RAW_CHUNK + 1],
+            (0..MAX_KEY_SECRET_BYTES).map(|i| (i % 251) as u8).collect(),
+            magic_raw,
+            magic_chunk,
+        ];
+
+        for secret in &cases {
+            put_chunked(&store, service, "k1", secret).unwrap();
+            let got = get_chunked(&store, service, "k1").unwrap().unwrap();
+            assert_eq!(got.as_slice(), secret.as_slice());
+        }
+
+        // Overwriting a 4096-byte secret with a short secret must clean up continuation chunks.
+        let large = vec![0xEE; MAX_KEY_SECRET_BYTES];
+        put_chunked(&store, service, "k1", &large).unwrap();
+        assert_eq!(store.len(), 2);
+        put_chunked(&store, service, "k1", b"small").unwrap();
+        assert_eq!(store.len(), 1);
+        assert_eq!(
+            get_chunked(&store, service, "k1")
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"small"
+        );
+
+        // Deleting a chunked secret removes all chunks.
+        put_chunked(&store, service, "k1", &large).unwrap();
+        assert_eq!(store.len(), 2);
+        delete_chunked(&store, service, "k1").unwrap();
+        assert_eq!(store.len(), 0);
+        assert!(get_chunked(&store, service, "k1").unwrap().is_none());
     }
 }
