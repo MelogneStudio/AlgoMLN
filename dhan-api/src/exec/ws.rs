@@ -1,15 +1,18 @@
 use crate::exec::normalize::{parse_ws_order, NormalizedOrderUpdate};
+use crate::feed::connection::redact_token_in_message;
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio::{
     sync::{mpsc, watch},
-    time::sleep,
+    time::{sleep, Instant},
 };
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 
 pub const DEFAULT_WS_ORDER_UPDATE_URL: &str = "wss://api-order-update.dhan.co";
 pub const DEFAULT_STALENESS_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub enum WsConnectionEvent {
@@ -40,6 +43,47 @@ impl Default for OrderUpdateWsConfig {
     }
 }
 
+/// Sends an event with a timeout while respecting shutdown.
+/// Returns `false` if shutdown was signaled or the receiver was dropped.
+async fn send_event_or_shutdown<T>(
+    tx: &mpsc::Sender<T>,
+    event: T,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    label: &str,
+) -> bool {
+    if *shutdown_rx.borrow() {
+        return false;
+    }
+    tokio::select! {
+        res = shutdown_rx.changed() => {
+            !(res.is_ok() && *shutdown_rx.borrow())
+        }
+        send_res = tokio::time::timeout(DEFAULT_SEND_TIMEOUT, tx.send(event)) => {
+            match send_res {
+                Ok(Ok(())) => true,
+                Ok(Err(_)) => false,
+                Err(_) => {
+                    eprintln!("WARNING: order-update WS timed out sending {label} event (receiver stalled)");
+                    true
+                }
+            }
+        }
+    }
+}
+
+/// Sleeps for `delay` unless shutdown is signaled first. Returns `false` on shutdown.
+async fn sleep_or_shutdown(delay: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+    if *shutdown_rx.borrow() {
+        return false;
+    }
+    tokio::select! {
+        _ = sleep(delay) => true,
+        res = shutdown_rx.changed() => {
+            !(res.is_ok() && *shutdown_rx.borrow())
+        }
+    }
+}
+
 /// Spawns a background task that maintains a persistent WebSocket connection
 /// to the live Dhan order update service, parses frames into NormalizedOrderUpdate,
 /// and detects staleness/drops with exponential reconnect backoff.
@@ -54,7 +98,7 @@ pub fn spawn_order_update_ws(
         let mut is_reconnect = false;
 
         loop {
-            if *shutdown_rx.borrow() {
+            if *shutdown_rx.borrow() || update_tx.is_closed() {
                 break;
             }
 
@@ -65,7 +109,7 @@ pub fn spawn_order_update_ws(
             )
             .await
             {
-                Ok(res) => res.map_err(|e| e.to_string()),
+                Ok(res) => res.map_err(|e| redact_token_in_message(&e.to_string(), &config.token)),
                 Err(_) => Err(format!(
                     "connect timeout after {}s",
                     DEFAULT_CONNECT_TIMEOUT.as_secs()
@@ -73,7 +117,7 @@ pub fn spawn_order_update_ws(
             };
             match connect_res {
                 Ok((mut ws_stream, _)) => {
-                    // Send authentication handshake frame
+                    // Send authentication handshake frame with timeout
                     let auth_msg = serde_json::json!({
                         "LoginReq": {
                             "MsgCode": 42,
@@ -83,19 +127,39 @@ pub fn spawn_order_update_ws(
                         "UserType": "SELF"
                     });
 
-                    if let Err(e) = ws_stream.send(Message::Text(auth_msg.to_string())).await {
-                        let _ = conn_event_tx
-                            .send(WsConnectionEvent::Disconnected(format!(
-                                "failed sending auth frame: {e}"
-                            )))
-                            .await;
-                        sleep(backoff).await;
+                    let auth_send_res = tokio::time::timeout(
+                        DEFAULT_SEND_TIMEOUT,
+                        ws_stream.send(Message::Text(auth_msg.to_string())),
+                    )
+                    .await;
+                    let auth_err = match auth_send_res {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some(format!(
+                            "failed sending auth frame: {}",
+                            redact_token_in_message(&e.to_string(), &config.token)
+                        )),
+                        Err(_) => Some("timed out sending auth frame".to_string()),
+                    };
+                    if let Some(reason) = auth_err {
+                        if !send_event_or_shutdown(
+                            &conn_event_tx,
+                            WsConnectionEvent::Disconnected(reason),
+                            &mut shutdown_rx,
+                            "disconnect",
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                        if !sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                            return;
+                        }
                         backoff = (backoff * 2).min(config.max_backoff);
                         continue;
                     }
 
-                    // Reset backoff upon successful authentication handshake frame transmission
-                    backoff = config.initial_backoff;
+                    // Do NOT reset backoff until the server confirms the session with a valid frame.
+                    let mut auth_confirmed = false;
 
                     // Notify connection status
                     let ev = if is_reconnect {
@@ -104,53 +168,216 @@ pub fn spawn_order_update_ws(
                         is_reconnect = true;
                         WsConnectionEvent::Connected
                     };
-                    let _ = conn_event_tx.send(ev).await;
+                    if !send_event_or_shutdown(&conn_event_tx, ev, &mut shutdown_rx, "connect")
+                        .await
+                    {
+                        return;
+                    }
 
-                    // Message loop with staleness watchdog
+                    let ping_every = (config.staleness_timeout / 2)
+                        .max(Duration::from_secs(1))
+                        .min(DEFAULT_PING_INTERVAL);
+                    let mut ping_interval = tokio::time::interval(ping_every);
+                    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    // Skip immediate first tick.
+                    ping_interval.tick().await;
+                    let mut last_recv = Instant::now();
+
+                    // Message loop with proactive Ping heartbeat and real staleness watchdog
                     loop {
+                        if update_tx.is_closed() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                ws_stream.close(None),
+                            )
+                            .await;
+                            return;
+                        }
                         tokio::select! {
-                            _ = shutdown_rx.changed() => {
-                                if *shutdown_rx.borrow() {
+                            res = shutdown_rx.changed() => {
+                                if res.is_ok() && *shutdown_rx.borrow() {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(1),
+                                        ws_stream.close(None),
+                                    )
+                                    .await;
                                     return;
                                 }
                             }
-                            msg_opt = tokio::time::timeout(config.staleness_timeout, ws_stream.next()) => {
-                                match msg_opt {
-                                    Ok(Some(Ok(Message::Text(text)))) => {
-                                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                                            if let Ok(norm) = parse_ws_order(&json) {
-                                                let _ = update_tx.send(norm).await;
-                                            }
+                            _ = ping_interval.tick() => {
+                                if last_recv.elapsed() >= config.staleness_timeout {
+                                    if !send_event_or_shutdown(
+                                        &conn_event_tx,
+                                        WsConnectionEvent::Disconnected("staleness watchdog fired".into()),
+                                        &mut shutdown_rx,
+                                        "disconnect",
+                                    ).await {
+                                        return;
+                                    }
+                                    break;
+                                }
+                                match tokio::time::timeout(
+                                    DEFAULT_SEND_TIMEOUT,
+                                    ws_stream.send(Message::Ping(Vec::new())),
+                                ).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        let msg = format!(
+                                            "ping send failed: {}",
+                                            redact_token_in_message(&e.to_string(), &config.token)
+                                        );
+                                        if !send_event_or_shutdown(
+                                            &conn_event_tx,
+                                            WsConnectionEvent::Disconnected(msg),
+                                            &mut shutdown_rx,
+                                            "disconnect",
+                                        ).await {
+                                            return;
                                         }
-                                    }
-                                    Ok(Some(Ok(Message::Ping(p)))) => {
-                                        let _ = ws_stream.send(Message::Pong(p)).await;
-                                    }
-                                    Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
-                                        let _ = conn_event_tx.send(WsConnectionEvent::Disconnected("stream closed".into())).await;
                                         break;
                                     }
                                     Err(_) => {
-                                        // Staleness watchdog timeout
-                                        let _ = conn_event_tx.send(WsConnectionEvent::Disconnected("staleness watchdog fired".into())).await;
+                                        if !send_event_or_shutdown(
+                                            &conn_event_tx,
+                                            WsConnectionEvent::Disconnected("ping send timed out".into()),
+                                            &mut shutdown_rx,
+                                            "disconnect",
+                                        ).await {
+                                            return;
+                                        }
                                         break;
                                     }
-                                    _ => {}
+                                }
+                            }
+                            msg_opt = ws_stream.next() => {
+                                match msg_opt {
+                                    Some(Ok(Message::Text(text))) => {
+                                        last_recv = Instant::now();
+                                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                                            let is_auth_failure = json
+                                                .get("status")
+                                                .and_then(|v| v.as_str())
+                                                .is_some_and(|s| s.eq_ignore_ascii_case("failure") || s.eq_ignore_ascii_case("error"));
+                                            if !is_auth_failure && !auth_confirmed {
+                                                auth_confirmed = true;
+                                                backoff = config.initial_backoff;
+                                            }
+                                            if let Ok(norm) = parse_ws_order(&json) {
+                                                if !send_event_or_shutdown(
+                                                    &update_tx,
+                                                    norm,
+                                                    &mut shutdown_rx,
+                                                    "order_update",
+                                                ).await {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some(Ok(Message::Ping(p))) => {
+                                        last_recv = Instant::now();
+                                        match tokio::time::timeout(
+                                            DEFAULT_SEND_TIMEOUT,
+                                            ws_stream.send(Message::Pong(p)),
+                                        ).await {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(e)) => {
+                                                let msg = format!(
+                                                    "pong send failed: {}",
+                                                    redact_token_in_message(&e.to_string(), &config.token)
+                                                );
+                                                if !send_event_or_shutdown(
+                                                    &conn_event_tx,
+                                                    WsConnectionEvent::Disconnected(msg),
+                                                    &mut shutdown_rx,
+                                                    "disconnect",
+                                                ).await {
+                                                    return;
+                                                }
+                                                break;
+                                            }
+                                            Err(_) => {
+                                                if !send_event_or_shutdown(
+                                                    &conn_event_tx,
+                                                    WsConnectionEvent::Disconnected("pong send timed out".into()),
+                                                    &mut shutdown_rx,
+                                                    "disconnect",
+                                                ).await {
+                                                    return;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Some(Ok(Message::Pong(_))) => {
+                                        last_recv = Instant::now();
+                                    }
+                                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                                        if !send_event_or_shutdown(
+                                            &conn_event_tx,
+                                            WsConnectionEvent::Disconnected("stream closed".into()),
+                                            &mut shutdown_rx,
+                                            "disconnect",
+                                        ).await {
+                                            return;
+                                        }
+                                        break;
+                                    }
+                                    _ => {
+                                        last_recv = Instant::now();
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 Err(e) => {
-                    let _ = conn_event_tx
-                        .send(WsConnectionEvent::Disconnected(e.to_string()))
-                        .await;
+                    if !send_event_or_shutdown(
+                        &conn_event_tx,
+                        WsConnectionEvent::Disconnected(e),
+                        &mut shutdown_rx,
+                        "disconnect",
+                    )
+                    .await
+                    {
+                        return;
+                    }
                 }
             }
 
-            // Exponential backoff before reconnect
-            sleep(backoff).await;
+            // Exponential backoff before reconnect (interruptible by shutdown)
+            if !sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                break;
+            }
             backoff = (backoff * 2).min(config.max_backoff);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_sleep_or_shutdown_wakes_immediately() {
+        let (tx, mut rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            sleep_or_shutdown(Duration::from_secs(60), &mut rx).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(true).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("must wake on shutdown")
+            .unwrap();
+        assert!(!res);
+    }
+
+    #[tokio::test]
+    async fn test_send_event_or_shutdown_returns_false_on_dropped_receiver() {
+        let (tx, rx) = mpsc::channel::<u32>(1);
+        drop(rx);
+        let (_stx, mut srx) = watch::channel(false);
+        assert!(!send_event_or_shutdown(&tx, 1, &mut srx, "test").await);
+    }
 }
