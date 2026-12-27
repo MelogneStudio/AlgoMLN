@@ -114,7 +114,8 @@ impl LttDetector {
             }
         };
 
-        // Handle locking and debounced flipping
+        // Handle locking and debounced flipping: never accept isolated cross-convention
+        // matches while locked (e.g. a 5.5h-old 09:15 trade arriving at 14:45 IST).
         if let Some(locked) = self.locked_convention {
             if convention == locked {
                 self.candidate_convention = Some(locked);
@@ -122,17 +123,20 @@ impl LttDetector {
             } else {
                 if self.candidate_convention == Some(convention) {
                     self.consecutive_matches += 1;
-                    if self.consecutive_matches >= self.config.consecutive_ticks_to_lock {
-                        eprintln!(
-                            "WARNING: LTT convention flipped from {} to {}! (recv_utc={}, raw_ltt={})",
-                            locked, convention, recv_utc, raw_ltt
-                        );
-                        self.convention_flips += 1;
-                        self.locked_convention = Some(convention);
-                    }
                 } else {
                     self.candidate_convention = Some(convention);
                     self.consecutive_matches = 1;
+                }
+                if self.consecutive_matches >= self.config.consecutive_ticks_to_lock {
+                    eprintln!(
+                        "WARNING: LTT convention flipped from {} to {}! (recv_utc={}, raw_ltt={})",
+                        locked, convention, recv_utc, raw_ltt
+                    );
+                    self.convention_flips += 1;
+                    self.locked_convention = Some(convention);
+                } else {
+                    self.stale_count += 1;
+                    return LttDetectionResult::Stale { raw_ltt, recv_utc };
                 }
             }
         } else {
@@ -387,6 +391,51 @@ mod tests {
         );
         assert_eq!(detector.convention_flips, 1);
         assert_eq!(detector.locked_convention, Some(LttConvention::Utc));
+    }
+
+    #[test]
+    fn test_ltt_detector_rejects_isolated_cross_convention_stale_tick() {
+        let mut detector = LttDetector::new(LttDetectorConfig {
+            tolerance_seconds: 60,
+            consecutive_ticks_to_lock: 3,
+        });
+
+        // Lock onto IST-shifted convention around 14:45 IST.
+        let recv_1445_utc = 1794993300i64;
+        for i in 0..3 {
+            let ltt = (recv_1445_utc + i + IST_OFFSET_SECONDS) as i32;
+            assert!(matches!(
+                detector.detect(ltt, recv_1445_utc + i),
+                LttDetectionResult::Valid {
+                    convention: LttConvention::IstShifted,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(detector.locked_convention, Some(LttConvention::IstShifted));
+
+        // 5.5h-old 09:15 IST-shifted trade has raw_ltt == 14:45 UTC: must be rejected as Stale!
+        let stale_morning_ltt = (recv_1445_utc + 10) as i32;
+        assert_eq!(
+            detector.detect(stale_morning_ltt, recv_1445_utc + 10),
+            LttDetectionResult::Stale {
+                raw_ltt: recv_1445_utc + 10,
+                recv_utc: recv_1445_utc + 10,
+            }
+        );
+        assert_eq!(detector.locked_convention, Some(LttConvention::IstShifted));
+        assert_eq!(detector.convention_flips, 0);
+        assert_eq!(detector.stale_count, 1);
+
+        // Next valid IST-shifted tick resets candidate and succeeds.
+        let fresh_ltt = (recv_1445_utc + 11 + IST_OFFSET_SECONDS) as i32;
+        assert!(matches!(
+            detector.detect(fresh_ltt, recv_1445_utc + 11),
+            LttDetectionResult::Valid {
+                convention: LttConvention::IstShifted,
+                ..
+            }
+        ));
     }
 
     #[test]
