@@ -355,12 +355,7 @@ impl Updater {
                         tx.execute("DELETE FROM sessions WHERE series_id=?1", [sid])?;
                         for sp in &staged_series.parts {
                             let part = &sp.meta;
-                            let rel = part
-                                .path
-                                .strip_prefix(&self.store.root)
-                                .unwrap_or(&part.path)
-                                .to_string_lossy()
-                                .to_string();
+                            let rel = crate::store::normalize_rel_path(&self.store.root, &part.path);
                             tx.execute(
                                 "INSERT INTO partitions VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(series_id,path) DO UPDATE SET first_ts=excluded.first_ts,last_ts=excluded.last_ts,rows=excluded.rows,checksum=excluded.checksum",
                                 params![sid, rel, part.first_ts, part.last_ts, part.rows, part.checksum],
@@ -424,12 +419,7 @@ impl Updater {
                         .conn
                         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     for part in &partitions {
-                        let rel = part
-                            .path
-                            .strip_prefix(&self.store.root)
-                            .unwrap_or(&part.path)
-                            .to_string_lossy()
-                            .to_string();
+                        let rel = crate::store::normalize_rel_path(&self.store.root, &part.path);
                         tx.execute("INSERT INTO partitions VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(series_id,path) DO UPDATE SET first_ts=excluded.first_ts,last_ts=excluded.last_ts,rows=excluded.rows,checksum=excluded.checksum",params![sid,rel,part.first_ts,part.last_ts,part.rows,part.checksum])?;
                     }
                     let first = saved.iter().map(|x| x.ts).min().unwrap();

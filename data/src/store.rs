@@ -234,11 +234,20 @@ impl Store {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(q);
+        let mut healthy_keys = std::collections::HashSet::new();
+        for (sid, rel, hash, _, _) in &entries {
+            let rel_norm = rel.replace('\\', "/");
+            if files.get(&rel_norm).is_some_and(|(_, found)| found == hash) {
+                healthy_keys.insert((*sid, rel_norm));
+            }
+        }
+        let mut matched_files = std::collections::HashSet::new();
         let mut affected = std::collections::HashSet::new();
         for (sid, rel, hash, first_ts, last_ts) in entries {
             let rel_norm = rel.replace('\\', "/");
-            match files.remove(&rel_norm) {
-                Some((_, found)) if found == hash => {
+            match files.get(&rel_norm) {
+                Some((_, found)) if found == &hash => {
+                    matched_files.insert(rel_norm.clone());
                     if rel != rel_norm {
                         tx.execute(
                             "UPDATE OR IGNORE partitions SET path=?1 WHERE series_id=?2 AND path=?3",
@@ -252,15 +261,17 @@ impl Store {
                         "DELETE FROM partitions WHERE series_id=?1 AND path=?2",
                         params![sid, rel],
                     )?;
-                    tx.execute(
-                        "DELETE FROM coverage WHERE series_id=?1 AND end_ts >= ?2 AND start_ts <= ?3",
-                        params![sid, first_ts, last_ts],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM sessions WHERE series_id=?1 AND last_ts >= ?2 AND first_ts <= ?3",
-                        params![sid, first_ts, last_ts],
-                    )?;
-                    tx.execute("INSERT INTO quality(series_id,kind,detail) SELECT ?1,'reconcile_missing_or_checksum','partition removed from catalog coverage' WHERE NOT EXISTS(SELECT 1 FROM quality WHERE series_id=?1 AND kind='reconcile_missing_or_checksum')",[sid])?;
+                    if !healthy_keys.contains(&(sid, rel_norm)) {
+                        tx.execute(
+                            "DELETE FROM coverage WHERE series_id=?1 AND end_ts >= ?2 AND start_ts <= ?3",
+                            params![sid, first_ts, last_ts],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM sessions WHERE series_id=?1 AND last_ts >= ?2 AND first_ts <= ?3",
+                            params![sid, first_ts, last_ts],
+                        )?;
+                        tx.execute("INSERT INTO quality(series_id,kind,detail) SELECT ?1,'reconcile_missing_or_checksum','partition removed from catalog coverage' WHERE NOT EXISTS(SELECT 1 FROM quality WHERE series_id=?1 AND kind='reconcile_missing_or_checksum')",[sid])?;
+                    }
                 }
             }
         }
@@ -274,9 +285,11 @@ impl Store {
                 [sid],
             )?;
         }
-        for (_, (orphan, _)) in files {
-            let detail = orphan.to_string_lossy().replace('\\', "/");
-            tx.execute("INSERT INTO quality(kind,detail) SELECT 'reconcile_orphan_file',?1 WHERE NOT EXISTS(SELECT 1 FROM quality WHERE kind='reconcile_orphan_file' AND detail=?1)",[detail])?;
+        for (rel_norm, (orphan, _)) in files {
+            if !matched_files.contains(&rel_norm) {
+                let detail = orphan.to_string_lossy().replace('\\', "/");
+                tx.execute("INSERT INTO quality(kind,detail) SELECT 'reconcile_orphan_file',?1 WHERE NOT EXISTS(SELECT 1 FROM quality WHERE kind='reconcile_orphan_file' AND detail=?1)",[detail])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -860,6 +873,71 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
         };
+        assert!(stored_paths.iter().all(|p| !p.contains('\\')));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_dedups_stale_slash_duplicate_without_wiping_healthy_row() {
+        let (dir, _db, mut cat, sid, parts, _d1, _d2, ts1, ts2) = seed_two_month_series("dup_slash");
+        let store = Store::new(&dir);
+
+        // Simulate legacy mixed-separator DB state: normalized row holds stale checksum,
+        // backslash row holds the actual healthy checksum on disk.
+        let norm_path_0 = normalize_rel_path(&dir, &parts[0].path);
+        let win_path_0 = norm_path_0.replace('/', "\\");
+        cat.conn
+            .execute(
+                "UPDATE partitions SET checksum='stale-checksum' WHERE series_id=?1 AND path=?2",
+                params![sid, norm_path_0],
+            )
+            .unwrap();
+        cat.conn
+            .execute(
+                "INSERT INTO partitions(series_id,path,first_ts,last_ts,rows,checksum) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    sid,
+                    win_path_0,
+                    parts[0].first_ts,
+                    parts[0].last_ts,
+                    parts[0].rows as i64,
+                    parts[0].checksum
+                ],
+            )
+            .unwrap();
+
+        store.reconcile(&mut cat).unwrap();
+
+        // Stale row removed; healthy partition, coverage, sessions, and series stats preserved.
+        assert!(cat.has_coverage("1", Tf::M1, ts1, ts1).unwrap());
+        assert!(cat.has_coverage("1", Tf::M1, ts2, ts2).unwrap());
+        assert_eq!(cat.quality("reconcile_missing_or_checksum").unwrap(), 0);
+        assert_eq!(cat.quality("reconcile_orphan_file").unwrap(), 0);
+        let part_count: i64 = cat
+            .conn
+            .query_row("SELECT COUNT(*) FROM partitions WHERE series_id=?1", [sid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(part_count, 2);
+        let rows: i64 = cat
+            .conn
+            .query_row("SELECT rows FROM series WHERE id=?1", [sid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 3);
+
+        // Second reconcile normalizes the surviving backslash row to '/'.
+        store.reconcile(&mut cat).unwrap();
+        let stored_paths: Vec<String> = {
+            let mut q = cat
+                .conn
+                .prepare("SELECT path FROM partitions WHERE series_id=?1 ORDER BY first_ts")
+                .unwrap();
+            q.query_map([sid], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(stored_paths.len(), 2);
         assert!(stored_paths.iter().all(|p| !p.contains('\\')));
 
         let _ = fs::remove_dir_all(&dir);
