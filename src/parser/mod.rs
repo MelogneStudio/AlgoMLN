@@ -5,7 +5,26 @@ use crate::{
     source::{NumericLiteral, Span},
 };
 
+const EOF_TOKEN: Token = Token {
+    kind: TokenKind::Eof,
+    span: Span::new(0, 0, 1, 1),
+};
+
 pub fn parse(tokens: &[Token]) -> Result<Strategy, FrontendError> {
+    if !matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Eof)) {
+        let span = tokens.last().map_or_else(|| Span::new(0, 0, 1, 1), |t| t.span);
+        return Err(FrontendError::Parse {
+            code: "PARSE_SYNTAX",
+            message: if tokens.is_empty() {
+                "expected non-empty token stream ending with EOF".into()
+            } else {
+                "token stream must end with EOF".into()
+            },
+            line: span.line,
+            column: span.column,
+            span,
+        });
+    }
     Parser {
         t: tokens,
         i: 0,
@@ -21,15 +40,21 @@ struct Parser<'a> {
     paren_depth: usize,
 }
 impl<'a> Parser<'a> {
+    fn current(&self) -> &Token {
+        self.t
+            .get(self.i)
+            .or_else(|| self.t.last())
+            .unwrap_or(&EOF_TOKEN)
+    }
     fn k(&self) -> &TokenKind {
-        &self.t[self.i].kind
+        &self.current().kind
     }
     fn span(&self) -> Span {
-        self.t[self.i].span
+        self.current().span
     }
     fn bump(&mut self) -> Token {
-        let x = self.t[self.i].clone();
-        if !matches!(x.kind, TokenKind::Eof) {
+        let x = self.current().clone();
+        if !matches!(x.kind, TokenKind::Eof) && self.i < self.t.len() {
             match x.kind {
                 TokenKind::LParen => self.paren_depth += 1,
                 TokenKind::RParen => self.paren_depth = self.paren_depth.saturating_sub(1),
@@ -769,5 +794,19 @@ mod tests {
         );
         let err = parse(&lex(&deep).unwrap()).unwrap_err();
         assert_eq!(err.code(), "PARSE_DEPTH");
+    }
+
+    #[test]
+    fn empty_and_unterminated_token_slices_return_parse_error_without_panicking() {
+        let empty_err = parse(&[]).unwrap_err();
+        assert_eq!(empty_err.code(), "PARSE_SYNTAX");
+
+        let unterminated = vec![Token {
+            kind: TokenKind::Word("TRADE_IN".into()),
+            span: Span::new(0, 8, 1, 1),
+        }];
+        let err = parse(&unterminated).unwrap_err();
+        assert_eq!(err.code(), "PARSE_SYNTAX");
+        assert_eq!(err.span(), Some(Span::new(0, 8, 1, 1)));
     }
 }
