@@ -302,14 +302,17 @@ impl<'a> Lowerer<'a> {
                     self.in_score_block = true;
                     let res = (|| -> Result<(), IrError> {
                         let weight = self.lower_expr(&score_blk.weight, self.base_clock)?;
-                        let saved_globals = self.globals.clone();
+                        self.locals.push(HashMap::new());
                         let mut clauses = Vec::new();
                         let body_res = (|| -> Result<(), IrError> {
                             for stmt in &score_blk.body {
                                 match stmt {
                                     ScoreStmt::Assign { name, value, .. } => {
                                         let val = self.lower_expr(value, self.base_clock)?;
-                                        self.globals.insert(name.name.clone(), val);
+                                        self.locals
+                                            .last_mut()
+                                            .expect("active score local scope")
+                                            .insert(name.name.clone(), val);
                                     }
                                     ScoreStmt::Points { value, cond, .. } => {
                                         let val = self.lower_expr(value, self.base_clock)?;
@@ -360,7 +363,7 @@ impl<'a> Lowerer<'a> {
                             }
                             Ok(())
                         })();
-                        self.globals = saved_globals;
+                        self.locals.pop();
                         body_res?;
                         self.graph.scores.push(IrScoreModule {
                             name: score_blk.name.name.clone(),
@@ -1469,6 +1472,35 @@ mod tests {
         assert_eq!(
             combine_ir_clocks(&[IrClock::Tf(h1), IrClock::Tf(m60)], m1),
             IrClock::Tf(h1)
+        );
+    }
+
+    #[test]
+    fn score_locals_do_not_leak_into_called_defs_or_defaults() {
+        let src = "\
+x = 1
+def f() = x
+def g(y = x) = y
+score s weight 1:
+    x = 99
+    points f() + g() + g(x)
+entry = x == 1
+exit = false
+";
+        let parsed = mln_lang::parse(src);
+        assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+        let graph = lower_default(&parsed.program).expect("lower");
+        assert_eq!(graph.scores.len(), 1);
+        let expr_id = graph.scores[0].clauses[0].expr;
+        match &graph.nodes[expr_id.0 as usize].op {
+            IrOp::Const(IrConst::Dec { value, pct: false }) => {
+                assert_eq!(*value, Decimal::from(101));
+            }
+            other => panic!("expected folded const 101, got {other:?}"),
+        }
+        assert_eq!(
+            graph.nodes[graph.entry.0 as usize].op,
+            IrOp::Const(IrConst::Bool(true))
         );
     }
 }
