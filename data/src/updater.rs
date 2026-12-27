@@ -504,10 +504,11 @@ impl Updater {
                                         )?;
                                         let sid = self.catalog.ensure_series(security_id, tf)?;
                                         for part in pieces {
-                                            self.catalog.record_partition(
+                                            self.catalog.record_partition_with_bars(
                                                 sid,
                                                 &self.store,
                                                 &part,
+                                                &completed,
                                             )?;
                                         }
                                         recovered = true;

@@ -195,7 +195,7 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             let parts = store.write_partitions(&id, tf, &bars)?;
             let sid = cat.series_for_import(&id, tf)?;
             for part in &parts {
-                cat.record_partition(sid, &store, part)?;
+                cat.record_partition_with_bars(sid, &store, part, &bars)?;
             }
             println!("imported {} bars for {symbol}", bars.len())
         }

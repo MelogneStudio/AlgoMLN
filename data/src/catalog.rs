@@ -1,8 +1,8 @@
 use crate::error::DataError;
-use crate::session::{local_midnight, ts_to_ist_date};
+use crate::session::{local_midnight, session_shapes, ts_to_ist_date};
 use crate::store::Store;
 use crate::types::{
-    Coverage, CoverageRange, PartitionMeta, Quality, QualityRow, SeriesStatus, Tf,
+    Bar, Coverage, CoverageRange, PartitionMeta, Quality, QualityRow, SeriesStatus, Tf,
 };
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use chrono_tz::Asia::Kolkata;
@@ -172,29 +172,73 @@ impl Catalog {
         store: &Store,
         part: &PartitionMeta,
     ) -> Result<(), DataError> {
+        let bars = crate::store::read_bars(&part.path)?;
+        self.record_partition_with_bars(series, store, part, &bars)
+    }
+
+    pub fn record_partition_with_bars(
+        &self,
+        series: i64,
+        store: &Store,
+        part: &PartitionMeta,
+        bars: &[Bar],
+    ) -> Result<(), DataError> {
         let rel = crate::store::normalize_rel_path(&store.root, &part.path);
         let (sum, first, last, rows) = (&part.checksum, part.first_ts, part.last_ts, part.rows);
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute("INSERT INTO partitions VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(series_id,path) DO UPDATE SET first_ts=excluded.first_ts,last_ts=excluded.last_ts,rows=excluded.rows,checksum=excluded.checksum",params![series,rel,first,last,rows,sum])?;
-        let d1 = DateTime::<Utc>::from_timestamp(first, 0)
-            .unwrap_or(DateTime::UNIX_EPOCH)
-            .with_timezone(&Kolkata)
-            .date_naive();
-        let d2 = DateTime::<Utc>::from_timestamp(last, 0)
-            .unwrap_or(DateTime::UNIX_EPOCH)
-            .with_timezone(&Kolkata)
-            .date_naive();
-        tx.execute(
-            "INSERT INTO coverage VALUES(?1,?2,?3,'data')",
-            params![
-                series,
-                local_midnight(d1),
-                local_midnight(d2 + chrono::Days::new(1)) - 1
-            ],
-        )?;
-        tx.execute("UPDATE series SET first_ts=CASE WHEN first_ts IS NULL THEN ?2 ELSE MIN(first_ts,?2) END,last_ts=CASE WHEN last_ts IS NULL THEN ?3 ELSE MAX(last_ts,?3) END,rows=(SELECT COALESCE(SUM(rows),0) FROM partitions WHERE series_id=?1) WHERE id=?1",params![series,first,last])?;
-        tx.commit()?;
-        Ok(())
+        let matching: Vec<Bar> = bars
+            .iter()
+            .filter(|b| b.ts >= first && b.ts <= last)
+            .cloned()
+            .collect();
+        let shapes = session_shapes(&matching);
+
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<(), DataError> {
+            self.conn.execute(
+                "INSERT INTO partitions VALUES(?1,?2,?3,?4,?5,?6) \
+                 ON CONFLICT(series_id,path) DO UPDATE SET \
+                 first_ts=excluded.first_ts,last_ts=excluded.last_ts,rows=excluded.rows,checksum=excluded.checksum",
+                params![series, rel, first, last, rows, sum],
+            )?;
+            for (d, (f, l, n)) in shapes {
+                let start_ts = local_midnight(d);
+                let end_ts = local_midnight(d + chrono::Days::new(1)) - 1;
+                self.conn.execute(
+                    "INSERT INTO coverage(series_id,start_ts,end_ts,kind) \
+                     SELECT ?1,?2,?3,'data' \
+                     WHERE NOT EXISTS(SELECT 1 FROM coverage WHERE series_id=?1 AND start_ts=?2 AND end_ts=?3 AND kind='data')",
+                    params![series, start_ts, end_ts],
+                )?;
+                self.conn.execute(
+                    "INSERT INTO sessions VALUES(?1,?2,?3,?4,?5) \
+                     ON CONFLICT(series_id,date) DO UPDATE SET \
+                     first_ts=excluded.first_ts,last_ts=excluded.last_ts,bars=excluded.bars",
+                    params![series, d.to_string(), f, l, n],
+                )?;
+            }
+            self.conn.execute(
+                "UPDATE series SET \
+                 first_ts=CASE WHEN first_ts IS NULL THEN ?2 ELSE MIN(first_ts,?2) END, \
+                 last_ts=CASE WHEN last_ts IS NULL THEN ?3 ELSE MAX(last_ts,?3) END, \
+                 rows=(SELECT COALESCE(SUM(rows),0) FROM partitions WHERE series_id=?1) \
+                 WHERE id=?1",
+                params![series, first, last],
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                if let Err(e) = self.conn.execute_batch("COMMIT") {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    return Err(e.into());
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     pub fn quality(&self, kind: &str) -> Result<u64, DataError> {
@@ -881,6 +925,90 @@ mod tests {
         let missing = dir.join("does_not_exist.sqlite");
         assert!(Catalog::open_read_only(&missing).is_err());
         assert!(!missing.exists(), "open_read_only must not create missing DB");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_partition_records_sessions_and_per_day_coverage_without_gaps() {
+        let dir = temp_dir("record_part_sessions");
+        let db_path = dir.join("catalog.sqlite");
+        let mut cat = Catalog::open(&db_path).unwrap();
+        cat.refresh_instruments(
+            &[Scrip {
+                security_id: "1".into(),
+                symbol: "ABC".into(),
+                lot_size: 1,
+                tick_size_paise: 5,
+                instrument: "EQUITY".into(),
+                is_fno: false,
+            }],
+            0,
+        )
+        .unwrap();
+        let store = Store::new(&dir);
+        let mon = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let tue = NaiveDate::from_ymd_opt(2026, 1, 6).unwrap();
+        let wed = NaiveDate::from_ymd_opt(2026, 1, 7).unwrap();
+        let thu = NaiveDate::from_ymd_opt(2026, 1, 8).unwrap();
+        let fri = NaiveDate::from_ymd_opt(2026, 1, 9).unwrap();
+        let ts_mon = mon
+            .and_hms_opt(9, 15, 0)
+            .unwrap()
+            .and_local_timezone(Kolkata)
+            .single()
+            .unwrap()
+            .timestamp();
+        let ts_fri = fri
+            .and_hms_opt(9, 15, 0)
+            .unwrap()
+            .and_local_timezone(Kolkata)
+            .single()
+            .unwrap()
+            .timestamp();
+        let bars = vec![
+            Bar {
+                ts: ts_mon,
+                open: 10.0,
+                high: 11.0,
+                low: 9.0,
+                close: 10.5,
+                volume: 100.0,
+            },
+            Bar {
+                ts: ts_fri,
+                open: 12.0,
+                high: 13.0,
+                low: 11.0,
+                close: 12.5,
+                volume: 200.0,
+            },
+        ];
+        let parts = store.write_partitions("1", Tf::M1, &bars).unwrap();
+        assert_eq!(parts.len(), 1);
+        let sid = cat.series_for_import("1", Tf::M1).unwrap();
+        cat.record_partition_with_bars(sid, &store, &parts[0], &bars)
+            .unwrap();
+
+        assert!(cat.has_coverage("1", Tf::M1, ts_mon, ts_mon).unwrap());
+        assert!(cat.has_coverage("1", Tf::M1, ts_fri, ts_fri).unwrap());
+        assert_eq!(
+            cat.missing_dates("1", Tf::M1, mon, fri).unwrap(),
+            vec![tue, wed, thu]
+        );
+        let cov_rows: i64 = cat
+            .conn
+            .query_row("SELECT COUNT(*) FROM coverage WHERE series_id=?1", [sid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cov_rows, 2);
+
+        // Recording the same bars again must not duplicate coverage rows.
+        cat.record_partition(sid, &store, &parts[0]).unwrap();
+        let cov_rows_after: i64 = cat
+            .conn
+            .query_row("SELECT COUNT(*) FROM coverage WHERE series_id=?1", [sid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cov_rows_after, 2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
