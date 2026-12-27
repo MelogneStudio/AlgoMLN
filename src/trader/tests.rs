@@ -1049,3 +1049,33 @@ fn apply_fill_uses_i128_for_large_notional_cash_updates() {
     t.apply_fill("ABC", Side::Buy, qty, price, 0);
     assert_eq!(t.cash_paise(), 0);
 }
+
+#[test]
+fn non_finite_or_non_positive_close_does_not_trigger_sl_or_tp() {
+    for bad_close in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -5.0] {
+        let mut t = trader(
+            "TRADE_IN ABC\nSTOP_LOSS 5%\nTAKE_PROFIT 5%\nWHEN close > 1\nBUY 1\n",
+            1000.0,
+        );
+        let buy = t
+            .on_frame(
+                &frame(1, &[("rule_1", true)], &[]),
+                &candle(1, 100.0),
+                Mode::Act,
+            )
+            .orders
+            .remove(0);
+        fill_buy(&mut t, &buy.client_order_id, 1, 100.0);
+        let out = t.on_frame(
+            &frame(2, &[("rule_1", false)], &[]),
+            &candle(2, bad_close),
+            Mode::Act,
+        );
+        assert!(
+            out.orders.is_empty(),
+            "close={bad_close} must not trigger SL/TP, got {:?}",
+            out.orders
+        );
+        assert_eq!(t.net_position("ABC"), 1);
+    }
+}

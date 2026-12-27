@@ -441,8 +441,12 @@ impl Trader {
             )
         }
         let unreserved = self.net_position(&f.symbol);
-        if !full_exit && unreserved > 0 {
-            if let Some(pos) = self.positions.get(&f.symbol).filter(|p| p.filled_qty > 0) {
+        if !full_exit && unreserved > 0 && c.close.is_finite() && c.close > 0.0 {
+            if let Some(pos) = self
+                .positions
+                .get(&f.symbol)
+                .filter(|p| p.filled_qty > 0 && p.avg_entry_paise > 0)
+            {
                 let close_paise = rupees_to_paise(c.close);
                 let stop = self.program.stop_loss().is_some_and(|v| {
                     close_paise < pos.avg_entry_paise
