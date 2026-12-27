@@ -61,12 +61,12 @@ fn test_golden_capture_replay() {
     );
 
     assert_eq!(source.total_frames, 7751);
-    assert_eq!(source.stale_ticks(), 280);
+    assert_eq!(source.stale_ticks(), 282);
     assert_eq!(source.zero_ltt_ticks(), 1);
     assert_eq!(prev_close_count, 4);
     assert_eq!(source.dropped_duplicates, 401);
     assert_eq!(source.decode_errors, 0);
-    assert_eq!(tick_count, 7065);
+    assert_eq!(tick_count, 7063);
 
     // Test replay determinism: run second time, verify identical sequence of events
     let mut source2 = ReplaySource::from_file(&fixture_path).unwrap();

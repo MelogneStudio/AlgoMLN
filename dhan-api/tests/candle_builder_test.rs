@@ -148,8 +148,8 @@ fn test_golden_capture_candle_builder() {
     assert_eq!(stale1, stale2);
     assert_eq!(zero1, zero2);
 
-    // Stale and LTT=0 ticks are counted, not bucketed
-    assert_eq!(stale1, 280, "must count exactly 280 stale ticks");
+    // Stale and LTT=0 ticks are counted, not bucketed (includes 2 pre-flip cross-convention ticks)
+    assert_eq!(stale1, 282, "must count exactly 282 stale ticks");
     assert_eq!(zero1, 1, "must count exactly 1 zero LTT tick");
 
     // Partition candles by IST calendar day
@@ -200,9 +200,9 @@ fn test_golden_capture_candle_builder() {
     }
 
     // Assert that the first Nov 20 candle contains only ticks from >= 09:15:00.
-    // At 09:15:01, LTP was 1365.7. Ticks before 09:15 were 1375.6 (prev close) and 1369.0 (09:09:19).
-    // So if 09:09:19 was included, open would be 1369.0 or high would be 1369.0.
-    assert_eq!(first_nov20.open, 1365.7, "first 2026-11-20 candle open must be 1365.7");
+    // At 09:15:01, the first 09:15 ticks (1365.7, pre-flip streak 2/3) are rejected as Stale while
+    // locked to IST-shifted; the 3rd tick (1365.8) flips the convention to UTC and opens the candle.
+    assert_eq!(first_nov20.open, 1365.8, "first 2026-11-20 candle open must be 1365.8");
 
     // 6. Test acceptance diff helper with simulated identical API bars
     let mock_api_bars: Vec<(i64, f64, f64, f64, f64, f64)> = candles1
