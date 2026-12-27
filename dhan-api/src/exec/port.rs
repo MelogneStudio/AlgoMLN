@@ -774,6 +774,7 @@ impl DhanExecutionPort {
     /// 9. Log each round: symbol, round, old order id, outcome, new order id.
     pub fn check_exit_timeouts(&mut self) {
         let symbols: Vec<String> = self.active_exit_loops.keys().cloned().collect();
+        let mut queued_replacement = false;
 
         for symbol in symbols {
             let Some(mut exit_loop) = self.active_exit_loops.remove(&symbol) else {
@@ -993,12 +994,30 @@ impl DhanExecutionPort {
                     exit_loop.timer_started_at = None;
                     exit_loop.phase = ExitLoopPhase::AwaitingPending;
 
-                    let _ = self.queue.enqueue_place(replace_req);
-                    self.process_queue_step();
+                    if let Err(err_msg) = self.queue.enqueue_place(replace_req) {
+                        if let Some(tracker) = self.local_orders.get_mut(&new_local_id) {
+                            tracker.state = OrderState::Rejected;
+                            let _ = self.wal.append(tracker);
+                        }
+                        self.outgoing_events.push_back(ExecEvent::Rejected {
+                            local_id: new_local_id.clone(),
+                            reason: format!("exit replacement enqueue failed: {err_msg}"),
+                            error_class: ErrorClass::OurBug,
+                        });
+                        exit_loop.phase = ExitLoopPhase::Terminal;
+                    } else {
+                        queued_replacement = true;
+                    }
                 }
             }
 
             self.active_exit_loops.insert(symbol, exit_loop);
+        }
+
+        // Dispatch queued replacements only after all exit loops are back in the map
+        // so immediate Auth/Rejected/Unknown outcomes update the active loop state.
+        if queued_replacement {
+            self.process_queue_step();
         }
     }
 
@@ -1613,5 +1632,104 @@ mod tests {
             e,
             ExecEvent::Rejected { local_id, error_class: ErrorClass::Throttle, .. } if local_id == "T-CAP"
         )));
+    }
+
+    #[test]
+    fn test_exit_replacement_failure_updates_active_exit_loop_phase() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("POST /v2/orders ") {
+                    (
+                        400,
+                        r#"{"errorCode":"DH-906","errorMessage":"exit rejected"}"#,
+                    )
+                } else if first_line.starts_with("DELETE /v2/orders/") {
+                    (200, r#"{"orderStatus":"CANCELLED"}"#)
+                } else if first_line.starts_with("GET /v2/orders/external/") {
+                    (
+                        200,
+                        r#"{"orderId":"DH-EX1","correlationId":"AMLN-EXLOOP-0001","orderStatus":"CANCELLED","quantity":10,"filledQty":0,"remainingQuantity":10}"#,
+                    )
+                } else if first_line.starts_with("GET /v2/positions ") {
+                    (
+                        200,
+                        r#"[{"securityId":"1333","productType":"INTRADAY","buyQty":10,"sellQty":0,"netQty":10}]"#,
+                    )
+                } else {
+                    (200, "[]")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let cfg = DhanExecutionPortConfig {
+            client_id: "1000000000".into(),
+            mode_config: ModeConfig {
+                mode: ExecutionMode::Sandbox,
+                base_url: format!("http://{addr}/v2"),
+                token: Some("tok".into()),
+                live_trading_acknowledged: false,
+            },
+            risk_config: RiskRailsConfig::default(),
+            wal_path: None,
+            tick_sizes_paise: BTreeMap::new(),
+            run_tag: "EXLOOP".into(),
+            exit_replace_config: ExitReplaceConfig::default(),
+        };
+        let mut port = DhanExecutionPort::new(cfg).unwrap();
+        let req = OrderRequest {
+            local_id: "EX-LOOP-1".into(),
+            security_id: "1333".into(),
+            side: Side::Sell,
+            quantity: 10,
+            kind: OrderKind::Limit { price_paise: 10000 },
+            intent: OrderIntent::Exit,
+            local_seq: 1,
+        };
+        let cid = port.correlation_gen.generate(1);
+        let mut tracker = OrderTracker::new(req, cid);
+        tracker.state = OrderState::Open;
+        tracker.dhan_order_id = Some("DH-EX1".into());
+        port.local_orders.insert("EX-LOOP-1".into(), tracker);
+        port.active_exit_loops.insert(
+            "1333".into(),
+            ActiveExitLoop {
+                symbol: "1333".into(),
+                original_local_id: "EX-LOOP-1".into(),
+                current_local_id: "EX-LOOP-1".into(),
+                round: 1,
+                timer_started_at: Some(
+                    Instant::now().checked_sub(Duration::from_secs(100)).unwrap(),
+                ),
+                phase: ExitLoopPhase::TimerRunning,
+            },
+        );
+
+        port.check_exit_timeouts();
+
+        // Replacement order was immediately rejected; loop must be Terminal, not AwaitingPending.
+        assert_eq!(
+            port.active_exit_loops()["1333"].phase,
+            ExitLoopPhase::Terminal
+        );
+        assert_eq!(
+            port.local_orders()["EX-LOOP-1-R2"].state,
+            OrderState::Rejected
+        );
     }
 }
