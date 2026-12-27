@@ -186,12 +186,14 @@ impl Trader {
                         let booked_price_paise = rupees_to_paise(price);
                         let mut booked_fees_paise = rupees_to_paise(fees);
                         let remaining_before = o.remaining();
-                        let mut q = qty.min(remaining_before);
+                        let capped_qty = qty.min(remaining_before);
+                        let mut q = capped_qty;
                         if o.req.side == Side::Buy && booked_price_paise > 0 {
                             let max_affordable = ((self.cash_paise.saturating_sub(booked_fees_paise)).max(0)
                                 / booked_price_paise) as u64;
                             q = q.min(max_affordable);
                         }
+                        let cash_capped = q < capped_qty;
                         if q > 0 && q < qty {
                             booked_fees_paise = round_half_even_ratio(
                                 booked_fees_paise as i128 * q as i128,
@@ -217,7 +219,13 @@ impl Trader {
                                 fees: booked_fees,
                             })
                         }
-                        if matches!(ev, OrderEvent::Filled { .. }) || o.remaining() == 0 {
+                        if cash_capped && q == 0 && o.filled == 0 {
+                            o.state = OrderState::Rejected;
+                            events.push(TraderEvent::OrderRejected {
+                                id: id.clone(),
+                                reason: "insufficient cash for fill".into(),
+                            });
+                        } else if matches!(ev, OrderEvent::Filled { .. }) || o.remaining() == 0 {
                             debug_assert!(
                                 !matches!(ev, OrderEvent::Filled { .. }) || qty >= remaining_before,
                                 "terminal Filled booked {q} of {remaining_before} remaining for {}; \
@@ -225,6 +233,10 @@ impl Trader {
                                 o.req.client_order_id
                             );
                             o.state = OrderState::Filled
+                        } else if cash_capped {
+                            // Cash cap prevented booking the full partial fill; close the
+                            // remainder so broker and trader remaining quantities cannot diverge.
+                            o.state = OrderState::Cancelled
                         } else {
                             o.state = OrderState::PartialFill
                         }

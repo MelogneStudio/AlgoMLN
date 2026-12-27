@@ -976,3 +976,76 @@ use crate::{
         assert!(b.drain_events().is_empty());
         assert_eq!(b.pending_count(), 1);
     }
+
+    #[test]
+    fn partial_fill_gap_up_buy_cancels_remainder_without_divergence_or_panic() {
+        let p = crate::compile("TRADE_IN ABC\nWHEN close > 0\nBUY 10\n").unwrap();
+        // Bar 1 signals BUY 10 @ ref 10.0.
+        // Bars 2 and 3 gap up to 25.0 with volume 10 (50% partial fill cap = 5 shares each).
+        // With 100.0 cash, bar 2 can only afford 4 shares -> remainder must be cancelled
+        // in both Trader and SimBroker so bar 3 neither panics nor fills further.
+        let mut c1 = candle(1, 10.0, 10.0);
+        c1.volume = 10.0;
+        let mut c2 = candle(2, 25.0, 25.0);
+        c2.volume = 10.0;
+        let mut c3 = candle(3, 25.0, 25.0);
+        c3.volume = 10.0;
+        let src = MemorySource(vec![
+            ("ABC".into(), c1),
+            ("ABC".into(), c2),
+            ("ABC".into(), c3),
+        ]);
+        let mut cfg = config();
+        cfg.initial_cash = 100.0;
+        cfg.partial_fills_pct = Some(50.0);
+        let r = run(&p, &src, cfg, None).unwrap();
+        assert_eq!(r.fills.len(), 1);
+        assert_eq!(r.fills[0].ts, 2);
+        assert_eq!(r.fills[0].qty, 4);
+        assert_eq!(r.fills[0].price_paise, 2500);
+        assert_eq!(r.equity.last().unwrap().cash_paise, 0);
+        assert_eq!(r.open_positions.iter().map(|p| p.qty).sum::<i64>(), 4);
+        assert!(r
+            .events
+            .iter()
+            .any(|e| matches!(e, TraderEvent::OrderClosed { .. })));
+
+        // Direct Trader feed with unaffordable partial fill (q == 0) rejects and ignores follow-up.
+        let mut t = crate::trader::Trader::new(
+            &p,
+            crate::trader::TraderConfig {
+                initial_cash: 10.0,
+                instrument_rules: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        let frame = crate::engine::LevelFrame {
+            symbol: "ABC".into(),
+            candle_ts: 1,
+            warm: true,
+            entry: BTreeMap::from([("rule_1".into(), true)]),
+            exit: BTreeMap::new(),
+        };
+        let out = t.on_frame(&frame, &c1, crate::trader::Mode::Act);
+        assert_eq!(out.orders.len(), 1);
+        let oid = out.orders[0].client_order_id.clone();
+        let evs = t.on_order_event(OrderEvent::PartialFill {
+            id: oid.clone(),
+            qty: 5,
+            price: 25.0,
+            fees: 0.0,
+        });
+        assert_eq!(t.order_state(&oid), Some(crate::trader::OrderState::Rejected));
+        assert!(evs.iter().any(|e| matches!(e, TraderEvent::OrderRejected { .. })));
+        assert!(evs.iter().any(|e| matches!(e, TraderEvent::OrderClosed { .. })));
+        // Follow-up terminal Filled must not panic or book shares.
+        let after = t.on_order_event(OrderEvent::Filled {
+            id: oid,
+            qty: 5,
+            price: 25.0,
+            fees: 0.0,
+        });
+        assert!(after.is_empty());
+        assert_eq!(t.cash_paise(), 1000);
+        assert_eq!(t.net_position("ABC"), 0);
+    }

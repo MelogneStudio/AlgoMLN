@@ -5,8 +5,8 @@ use crate::{
     engine::{Engine, LevelFrame, Program, Symbol},
     indicators::Candle,
     trader::{
-        ExecutionPort, Mode, OrderEvent, OrderId, OrderRequest, PortError, Side, Trader,
-        TraderConfig, TraderEvent,
+        ExecutionPort, Mode, OrderEvent, OrderId, OrderRequest, OrderState, PortError, Side,
+        Trader, TraderConfig, TraderEvent,
     },
 };
 use super::{
@@ -294,6 +294,10 @@ fn run_internal(
                     }
                 }
             }
+            let partial_id = match &ev {
+                OrderEvent::PartialFill { id, .. } => Some(id.clone()),
+                _ => None,
+            };
             let trader_events = trader.on_order_event(ev);
             for tev in &trader_events {
                 if let Some(fill) = to_fill(ts, tev, reqs) {
@@ -301,6 +305,17 @@ fn run_internal(
                 }
             }
             events.extend(trader_events);
+            if let Some(id) = partial_id {
+                if matches!(
+                    trader.order_state(&id),
+                    Some(OrderState::Cancelled | OrderState::Rejected | OrderState::Filled)
+                ) {
+                    match broker.cancel(id) {
+                        Ok(()) | Err(PortError::UnknownOrder(_)) => {}
+                        Err(e) => return Err(SimError::Other(format!("broker cancel: {e:?}"))),
+                    }
+                }
+            }
         }
         *trader_time += t_trader_frame.elapsed();
 
