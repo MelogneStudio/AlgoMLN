@@ -243,7 +243,7 @@ impl DhanTradingClient {
             })?;
 
         let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = read_body_text(resp, "place_order", true).await?;
         let json_err: Option<serde_json::Value> = serde_json::from_str(&body_text).ok();
         let is_failure = json_err.as_ref().is_some_and(is_failure_status);
 
@@ -347,7 +347,7 @@ impl DhanTradingClient {
             })?;
 
         let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = read_body_text(resp, "cancel_order", true).await?;
         let json_opt: Option<serde_json::Value> = serde_json::from_str(&body_text).ok();
         let is_failure = json_opt.as_ref().is_some_and(is_failure_status);
 
@@ -887,6 +887,28 @@ impl DhanTradingClient {
             })
         }
     }
+}
+
+/// Read response body text without swallowing transport/decode errors.
+async fn read_body_text(
+    resp: reqwest::Response,
+    endpoint: &str,
+    mutating: bool,
+) -> Result<String, ExecRestError> {
+    let status = resp.status();
+    resp.text().await.map_err(|e| {
+        if mutating && (status.is_success() || e.is_timeout() || e.is_connect()) {
+            ExecRestError::UnknownOutcome {
+                class: ErrorClass::UnknownOutcome,
+                message: format!("{endpoint} failed reading response body (HTTP {status}): {e}"),
+                raw_body: None,
+            }
+        } else {
+            ExecRestError::Transport(format!(
+                "{endpoint} failed reading response body (HTTP {status}): {e}"
+            ))
+        }
+    })
 }
 
 /// Returns `true` if a JSON payload reports a failure/error status (case-insensitive).
