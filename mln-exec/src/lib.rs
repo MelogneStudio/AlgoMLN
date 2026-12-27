@@ -37,7 +37,8 @@ pub mod state;
 
 pub use executor::Executor;
 pub use oracle::{
-    eval_oracle, eval_source_oracle, ExecError, OracleOutput, SeriesInputs, ValueSeries,
+    eval_oracle, eval_oracle_with_sessions, eval_oracle_with_timestamps, eval_source_oracle,
+    eval_source_oracle_with_timestamps, ExecError, OracleOutput, SeriesInputs, ValueSeries,
 };
 pub use portfolio::{evaluate_portfolio_bar, run_portfolio, PortfolioCandidate, PortfolioDecision};
 pub use scoring::{Grade, ScoreEvaluator, ScoreRecord};

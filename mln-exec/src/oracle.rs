@@ -4,7 +4,7 @@ use mln_check::Tf;
 use mln_ir::{
     lower_default, IrClock, IrConst, IrGraph, IrNode, IrOp, IrScoreModule, NodeId, SeriesField,
 };
-use mln_lang::{parse, BinOp, CmpOp, UnOp};
+use mln_lang::{parse, BinOp, CmpOp, TfUnit, UnOp};
 use mln_std::eval::{
     clean, op_abs, op_atr, op_base_detect, op_bollinger, op_clamp, op_corr, op_cov, op_crossover,
     op_crossunder, op_cumsum, op_cumsum_since, op_diff, op_ema, op_exp, op_highest,
@@ -17,6 +17,7 @@ use mln_std::TriBool;
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::scoring::{ScoreEvaluator, ScoreRecord};
+use crate::state::SessionCalendar;
 
 pub(crate) const MAX_BUFFER_LEN: usize = 1_000_000;
 
@@ -127,6 +128,9 @@ impl OracleOutput {
 }
 
 /// Convenience helper: parses, checks, lowers, and evaluates `src` with the oracle.
+///
+/// Without timestamps, `vwap` treats the entire series as a single session. Use
+/// [`eval_source_oracle_with_timestamps`] for daily session reset parity with `Executor`.
 pub fn eval_source_oracle(
     src: &str,
     inputs: &SeriesInputs,
@@ -144,9 +148,85 @@ pub fn eval_source_oracle(
     Ok((graph, out))
 }
 
+/// Convenience helper matching [`eval_source_oracle`] with explicit bar timestamps and calendar
+/// so `vwap` resets on the same `1d` boundaries as `Executor::new_with_calendar`.
+pub fn eval_source_oracle_with_timestamps(
+    src: &str,
+    inputs: &SeriesInputs,
+    timestamps: &[i64],
+    calendar: SessionCalendar,
+) -> Result<(IrGraph, OracleOutput), ExecError> {
+    let parsed = parse(src);
+    if !parsed.diags.is_empty() {
+        return Err(ExecError::ParseOrCheckFailed(format!(
+            "{} parse error(s)",
+            parsed.diags.len()
+        )));
+    }
+    let graph =
+        lower_default(&parsed.program).map_err(|e| ExecError::ParseOrCheckFailed(e.to_string()))?;
+    let out = eval_oracle_with_timestamps(&graph, inputs, timestamps, calendar)?;
+    Ok((graph, out))
+}
+
+fn session_starts_from_timestamps(timestamps: &[i64], calendar: SessionCalendar) -> Vec<bool> {
+    let day_tf = Tf::new(1, TfUnit::Day);
+    let mut prev_day: Option<i64> = None;
+    let mut starts = Vec::with_capacity(timestamps.len());
+    for &ts in timestamps {
+        let day = calendar.bucket(ts, day_tf);
+        let is_start = prev_day != Some(day);
+        prev_day = Some(day);
+        starts.push(is_start);
+    }
+    starts
+}
+
 /// Evaluates an [`IrGraph`] over whole-array [`SeriesInputs`].
+///
+/// Without timestamps, `vwap` treats the entire series as a single session. Use
+/// [`eval_oracle_with_timestamps`] or [`eval_oracle_with_sessions`] for multi-session parity
+/// with `Executor`.
 pub fn eval_oracle(graph: &IrGraph, inputs: &SeriesInputs) -> Result<OracleOutput, ExecError> {
+    eval_oracle_inner(graph, inputs, None)
+}
+
+/// Evaluates an [`IrGraph`] over [`SeriesInputs`] with explicit bar timestamps and
+/// [`SessionCalendar`], resetting `vwap` on every `1d` bucket boundary like `Executor`.
+pub fn eval_oracle_with_timestamps(
+    graph: &IrGraph,
+    inputs: &SeriesInputs,
+    timestamps: &[i64],
+    calendar: SessionCalendar,
+) -> Result<OracleOutput, ExecError> {
     let len = inputs.len()?;
+    if timestamps.len() != len {
+        return Err(ExecError::LengthMismatch);
+    }
+    let session_start = session_starts_from_timestamps(timestamps, calendar);
+    eval_oracle_inner(graph, inputs, Some(&session_start))
+}
+
+/// Evaluates an [`IrGraph`] over [`SeriesInputs`] with explicit per-bar `session_start` flags.
+pub fn eval_oracle_with_sessions(
+    graph: &IrGraph,
+    inputs: &SeriesInputs,
+    session_start: &[bool],
+) -> Result<OracleOutput, ExecError> {
+    eval_oracle_inner(graph, inputs, Some(session_start))
+}
+
+fn eval_oracle_inner(
+    graph: &IrGraph,
+    inputs: &SeriesInputs,
+    session_start: Option<&[bool]>,
+) -> Result<OracleOutput, ExecError> {
+    let len = inputs.len()?;
+    if let Some(ss) = session_start {
+        if ss.len() != len {
+            return Err(ExecError::LengthMismatch);
+        }
+    }
     let mut values: Vec<ValueSeries> = Vec::with_capacity(graph.nodes.len());
     let mut cached_scores: Option<Vec<ScoreRecord>> = None;
 
@@ -173,7 +253,7 @@ pub fn eval_oracle(graph: &IrGraph, inputs: &SeriesInputs) -> Result<OracleOutpu
                 .get_or_insert_with(|| eval_scores_series(&graph.scores, &values, len));
             ValueSeries::Num(scores.iter().map(|r| r.total).collect())
         } else {
-            eval_node(node, &values, inputs, len)?
+            eval_node(node, &values, inputs, session_start, len)?
         };
         values.push(val);
     }
@@ -294,6 +374,7 @@ fn eval_node(
     node: &IrNode,
     values: &[ValueSeries],
     inputs: &SeriesInputs,
+    session_start: Option<&[bool]>,
     len: usize,
 ) -> Result<ValueSeries, ExecError> {
     match &node.op {
@@ -554,7 +635,7 @@ fn eval_node(
                 )),
             }
         }
-        IrOp::Builtin(name) => eval_builtin(name, node, values),
+        IrOp::Builtin(name) => eval_builtin(name, node, values, session_start),
         IrOp::Position(_) | IrOp::SymbolSeries { .. } | IrOp::StateRead(_) => {
             Err(ExecError::UnsupportedOp(
                 "Phase 5 stateful/context ops require incremental Executor::step_with_context"
@@ -568,6 +649,7 @@ fn eval_builtin(
     name: &str,
     node: &IrNode,
     values: &[ValueSeries],
+    session_start: Option<&[bool]>,
 ) -> Result<ValueSeries, ExecError> {
     match name {
         "abs" => Ok(ValueSeries::Num(op_abs(get_num(values, input(node, 0)?)?))),
@@ -619,11 +701,15 @@ fn eval_builtin(
         "vwap" => {
             let price = get_num(values, input(node, 0)?)?;
             let vol = get_num(values, input(node, 1)?)?;
-            let mut session_start = vec![false; price.len()];
-            if !session_start.is_empty() {
-                session_start[0] = true;
+            if let Some(ss) = session_start {
+                Ok(ValueSeries::Num(op_vwap(price, vol, ss)))
+            } else {
+                let mut single_session = vec![false; price.len()];
+                if !single_session.is_empty() {
+                    single_session[0] = true;
+                }
+                Ok(ValueSeries::Num(op_vwap(price, vol, &single_session)))
             }
-            Ok(ValueSeries::Num(op_vwap(price, vol, &session_start)))
         }
         "sum" => Ok(ValueSeries::Num(op_sum(
             get_num(values, input(node, 0)?)?,
@@ -746,5 +832,60 @@ fn eval_builtin(
             const_usize(node, 0)?,
         ))),
         _ => Err(ExecError::UnsupportedOp(name.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::Executor;
+    use crate::state::{Bar, NodeVal};
+
+    #[test]
+    fn vwap_oracle_with_timestamps_matches_executor_daily_resets() {
+        let src = "v = vwap(close, volume)\nentry = close > v\nexit = false\n";
+        let day0 = 1_700_006_400_i64; // UTC midnight
+        let bars = [
+            Bar::new(day0 + 3600, 100.0, 101.0, 99.0, 100.0, 10.0),
+            Bar::new(day0 + 7200, 110.0, 111.0, 109.0, 110.0, 10.0),
+            Bar::new(day0 + 86_400 + 3600, 200.0, 201.0, 199.0, 200.0, 20.0),
+            Bar::new(day0 + 86_400 + 7200, 220.0, 221.0, 219.0, 220.0, 20.0),
+        ];
+        let timestamps: Vec<i64> = bars.iter().map(|b| b.timestamp).collect();
+        let inputs = SeriesInputs {
+            open: bars.iter().map(|b| b.open).collect(),
+            high: bars.iter().map(|b| b.high).collect(),
+            low: bars.iter().map(|b| b.low).collect(),
+            close: bars.iter().map(|b| b.close).collect(),
+            volume: bars.iter().map(|b| b.volume).collect(),
+        };
+
+        for cal in [SessionCalendar::utc(), SessionCalendar::with_offset(19_800)] {
+            let (graph, oracle) =
+                eval_source_oracle_with_timestamps(src, &inputs, &timestamps, cal).unwrap();
+            let v_id = graph.bindings.iter().find(|(k, _)| k == "v").unwrap().1;
+            let oracle_v = oracle.node_num(v_id).unwrap();
+            let mut exec = Executor::new_with_calendar(&graph, cal).unwrap();
+            for (i, &bar) in bars.iter().enumerate() {
+                let out = exec.step(bar).unwrap();
+                let Some(NodeVal::Num(ev)) = exec.node_value(v_id) else {
+                    panic!("expected Num");
+                };
+                assert!((oracle_v[i] - ev).abs() < 1e-12, "bar {i}: oracle={} exec={ev}", oracle_v[i]);
+                assert_eq!(oracle.entry_signals[i], out.entry_signal);
+            }
+        }
+
+        // Day 1 bar 0 resets to 200.0 under UTC (not dragged down by day 0 prices).
+        let (graph, oracle_utc) =
+            eval_source_oracle_with_timestamps(src, &inputs, &timestamps, SessionCalendar::utc())
+                .unwrap();
+        let v_id = graph.bindings.iter().find(|(k, _)| k == "v").unwrap().1;
+        assert!((oracle_utc.node_num(v_id).unwrap()[2] - 200.0).abs() < 1e-12);
+
+        // Mismatched timestamps length returns LengthMismatch.
+        let err = eval_oracle_with_timestamps(&graph, &inputs, &timestamps[..2], SessionCalendar::utc())
+            .unwrap_err();
+        assert_eq!(err, ExecError::LengthMismatch);
     }
 }
