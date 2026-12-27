@@ -267,11 +267,9 @@ impl Trader {
                     round_half_even_ratio(lot.0 + lot.1, total.max(1) as i128)
                         .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 pos.filled_qty = total;
-                let total_cost = q_i.saturating_mul(p).saturating_add(fees);
-                self.cash_paise = self
-                    .cash_paise
-                    .saturating_sub(total_cost)
-                    .max(0);
+                let total_cost = (q_i as i128) * (p as i128) + fees as i128;
+                self.cash_paise = (self.cash_paise as i128 - total_cost)
+                    .clamp(0, i64::MAX as i128) as i64;
             }
             Side::Sell => {
                 let old = pos.filled_qty.max(0) as u64;
@@ -307,11 +305,12 @@ impl Trader {
                             .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 }
                 if closed_i > 0 {
-                    self.cash_paise = self
-                        .cash_paise
-                        .saturating_add(closed_i.saturating_mul(p).saturating_sub(fees));
+                    let proceeds = (closed_i as i128) * (p as i128) - fees as i128;
+                    self.cash_paise = (self.cash_paise as i128 + proceeds)
+                        .clamp(0, i64::MAX as i128) as i64;
                 } else if fees > 0 {
-                    self.cash_paise = self.cash_paise.saturating_sub(fees).max(0);
+                    self.cash_paise = (self.cash_paise as i128 - fees as i128)
+                        .clamp(0, i64::MAX as i128) as i64;
                 }
             }
         }

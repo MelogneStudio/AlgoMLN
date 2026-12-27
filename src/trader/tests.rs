@@ -1011,3 +1011,41 @@ fn invalid_fill_price_or_fees_rejects_and_closes_order() {
         assert_eq!(t.accepted_buys_today(), 0);
     }
 }
+
+#[test]
+fn sell_fees_exceeding_proceeds_and_cash_clamp_at_zero() {
+    let mut t = trader("TRADE_IN ABC\nWHEN close > 1\nBUY 1\n", 2.0);
+    // Buy 1 @ 1.00 (100 paise) -> cash_paise = 100.
+    t.apply_fill("ABC", Side::Buy, 1, 100, 0);
+    assert_eq!(t.cash_paise(), 100);
+    // Sell 1 @ 0.50 (50 paise) with fee 2.00 (200 paise) -> deficit exceeds cash.
+    t.apply_fill("ABC", Side::Sell, 1, 50, 200);
+    assert_eq!(t.cash_paise(), 0);
+    assert_eq!(t.net_position("ABC"), 0);
+}
+
+#[test]
+fn apply_fill_uses_i128_for_large_notional_cash_updates() {
+    let mut t = trader("TRADE_IN ABC\nWHEN close > 1\nBUY 1\n", 100.0);
+    let qty = 1_000_000_000_000u64; // 1e12
+    let price = 10_000_000i64; // 1e7 -> notional 1e19 > i64::MAX
+    let fees = i64::MAX;
+    // Seed an open position without exhausting cash, then sell with notional > i64::MAX.
+    t.positions.insert(
+        "ABC".into(),
+        Position {
+            filled_qty: qty as i64,
+            avg_entry_paise: price,
+        },
+    );
+    t.position_lots.insert("ABC".into(), (0, 0));
+    t.cash_paise = 0;
+    t.apply_fill("ABC", Side::Sell, qty, price, fees);
+    let expected = (qty as i128 * price as i128 - fees as i128) as i64;
+    assert_eq!(t.cash_paise(), expected);
+    assert!(t.cash_paise() > 0);
+    // Buy with notional > i64::MAX clamps cash cleanly to 0 without overflow.
+    t.cash_paise = 100;
+    t.apply_fill("ABC", Side::Buy, qty, price, 0);
+    assert_eq!(t.cash_paise(), 0);
+}
