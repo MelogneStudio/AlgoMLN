@@ -702,3 +702,95 @@ fn hoisting_plugin_inside_at_timeframe_rejected_e0702() {
     let expanded_ok = expand_program(&ok.program, &reg);
     assert!(expanded_ok.diags.is_empty(), "{:?}", expanded_ok.diags);
 }
+
+#[test]
+fn hoisted_statements_from_op_and_comparator_are_recursively_expanded() {
+    static EMPTY_PARAMS: &[ParamSpec] = &[];
+    let mut reg = PluginRegistry::new();
+    reg.install_plugin(manifest("nest", "1.0.0", "h1", &[Capability::RegisterDsl]))
+        .unwrap();
+    reg.register_dsl(
+        "nest",
+        DslRegistration {
+            suffixes: vec![bps_suffix()],
+            operators: vec![PluginOperator {
+                namespace: "nest".to_string(),
+                spec: OpSpec {
+                    name: "emit_bps",
+                    params: EMPTY_PARAMS,
+                    ret: ReturnTy::Num,
+                    warmup: WarmupRule::Fixed(0),
+                    state_bytes: 0,
+                    cost: CostClass::Constant,
+                    nan_rule: NanRule::Propagate,
+                    backtest_support: BacktestSupport::Full,
+                    doc_example: "nest.emit_bps()",
+                    fixture_path: "",
+                },
+                expander: Arc::new(|_, hygiene, span| {
+                    let tmp = Ident {
+                        name: hygiene.fresh_name("bps"),
+                        span,
+                    };
+                    Ok(ExpandedExpr {
+                        hoisted: vec![Stmt::Assign {
+                            name: tmp.clone(),
+                            value: Expr::NumSuffix {
+                                value: Decimal::from(25),
+                                suffix: "bps".to_string(),
+                                span,
+                            },
+                            span,
+                        }],
+                        expr: Expr::Name(tmp),
+                    })
+                }),
+            }],
+            comparators: vec![PluginComparator {
+                name: "gt_bps".to_string(),
+                expander: Arc::new(|lhs, rhs, hygiene, span| {
+                    let tmp = Ident {
+                        name: hygiene.fresh_name("thr"),
+                        span,
+                    };
+                    Ok(ExpandedExpr {
+                        hoisted: vec![Stmt::Assign {
+                            name: tmp.clone(),
+                            value: Expr::Binary {
+                                op: BinOp::Add,
+                                l: Box::new(rhs),
+                                r: Box::new(Expr::NumSuffix {
+                                    value: Decimal::from(10),
+                                    suffix: "bps".to_string(),
+                                    span,
+                                }),
+                                span,
+                            },
+                            span,
+                        }],
+                        expr: Expr::Compare {
+                            first: Box::new(lhs),
+                            rest: vec![(CompareOp::Builtin(CmpOp::Gt), Expr::Name(tmp))],
+                            span,
+                        },
+                    })
+                }),
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let src = "\
+entry = close gt_bps open
+exit = close < nest.emit_bps()
+";
+    let parsed = parse_with_extensions(src, &reg.syntax_extensions());
+    assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+    let expanded = expand_program(&parsed.program, &reg);
+    assert!(expanded.diags.is_empty(), "{:?}", expanded.diags);
+    let dumped = dump(&expanded.program);
+    assert!(!dumped.contains("bps"), "suffix in hoisted statement was not expanded: {dumped}");
+    let checked = check(&expanded.program, &std_registry(), &CheckConfig::default());
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+}

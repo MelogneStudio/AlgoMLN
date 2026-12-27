@@ -203,23 +203,37 @@ fn expand_stmt(
             );
             out.extend(hoisted);
             let mut body = Vec::with_capacity(score.body.len());
-            let push_score_hoisted =
-                |h: Vec<Stmt>, body: &mut Vec<ScoreStmt>, out: &mut Vec<Stmt>| {
-                    for hs in h {
-                        match hs {
-                            Stmt::Assign { name, value, span } => {
-                                body.push(ScoreStmt::Assign { name, value, span });
-                            }
-                            other => out.push(other),
+            let push_score_hoisted = |h: Vec<Stmt>,
+                                      body: &mut Vec<ScoreStmt>,
+                                      out: &mut Vec<Stmt>,
+                                      hygiene: &mut HygieneCtx,
+                                      diags: &mut Vec<Diagnostic>,
+                                      steps: &mut usize| {
+                for hs in h {
+                    match hs {
+                        Stmt::Assign { name, value, span } => {
+                            body.push(ScoreStmt::Assign { name, value, span });
+                        }
+                        other => {
+                            expand_stmt(
+                                &other,
+                                registry,
+                                hygiene,
+                                out,
+                                diags,
+                                depth + 1,
+                                steps,
+                            );
                         }
                     }
-                };
+                }
+            };
             for s in &score.body {
                 match s {
                     ScoreStmt::Assign { name, value, span } => {
                         let mut h = Vec::new();
                         let v = expand_expr(value, registry, hygiene, &mut h, diags, depth, steps);
-                        push_score_hoisted(h, &mut body, out);
+                        push_score_hoisted(h, &mut body, out, hygiene, diags, steps);
                         body.push(ScoreStmt::Assign {
                             name: name.clone(),
                             value: v,
@@ -232,7 +246,7 @@ fn expand_stmt(
                         let c = cond
                             .as_ref()
                             .map(|ce| expand_expr(ce, registry, hygiene, &mut h, diags, depth, steps));
-                        push_score_hoisted(h, &mut body, out);
+                        push_score_hoisted(h, &mut body, out, hygiene, diags, steps);
                         body.push(ScoreStmt::Points {
                             value: v,
                             cond: c,
@@ -249,7 +263,7 @@ fn expand_stmt(
                         let c = cond
                             .as_ref()
                             .map(|ce| expand_expr(ce, registry, hygiene, &mut h, diags, depth, steps));
-                        push_score_hoisted(h, &mut body, out);
+                        push_score_hoisted(h, &mut body, out, hygiene, diags, steps);
                         body.push(ScoreStmt::Note {
                             message: m,
                             cond: c,
@@ -266,7 +280,7 @@ fn expand_stmt(
                         let c = cond
                             .as_ref()
                             .map(|ce| expand_expr(ce, registry, hygiene, &mut h, diags, depth, steps));
-                        push_score_hoisted(h, &mut body, out);
+                        push_score_hoisted(h, &mut body, out, hygiene, diags, steps);
                         body.push(ScoreStmt::Warn {
                             message: m,
                             cond: c,
@@ -464,10 +478,20 @@ fn expand_expr(
                         }
                         match (cmp_def.expander)(prev, rhs_for_next.clone(), hygiene, *span) {
                             Ok(ExpandedExpr {
-                                hoisted: mut h,
+                                hoisted: h,
                                 expr: e,
                             }) => {
-                                hoisted.append(&mut h);
+                                for hs in &h {
+                                    expand_stmt(
+                                        hs,
+                                        registry,
+                                        hygiene,
+                                        hoisted,
+                                        diags,
+                                        depth + 1,
+                                        steps,
+                                    );
+                                }
                                 expand_expr(&e, registry, hygiene, hoisted, diags, depth + 1, steps)
                             }
                             Err(d) => {
@@ -542,10 +566,20 @@ fn expand_expr(
                         }
                         return match (op.expander)(&expanded_args, hygiene, *span) {
                             Ok(ExpandedExpr {
-                                hoisted: mut h,
+                                hoisted: h,
                                 expr: e,
                             }) => {
-                                hoisted.append(&mut h);
+                                for hs in &h {
+                                    expand_stmt(
+                                        hs,
+                                        registry,
+                                        hygiene,
+                                        hoisted,
+                                        diags,
+                                        depth + 1,
+                                        steps,
+                                    );
+                                }
                                 expand_expr(&e, registry, hygiene, hoisted, diags, depth + 1, steps)
                             }
                             Err(d) => {
