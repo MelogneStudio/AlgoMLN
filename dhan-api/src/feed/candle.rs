@@ -291,10 +291,20 @@ impl CandleBuilder {
 
         let bar_start_ts = (tick.time_utc / 60) * 60;
 
-        // 2. Check if tick is late (its minute is already closed)
+        // 2. Check if tick is late (its minute is already closed or older than the active bar)
         if let Some(last_closed) = self.last_closed_minute {
             if bar_start_ts <= last_closed {
                 self.late_ticks += 1;
+                return;
+            }
+        }
+        if let Some(ref bar) = self.current_bar {
+            if bar_start_ts < bar.start_ts {
+                self.late_ticks += 1;
+                eprintln!(
+                    "WARNING: dropping out-of-order tick for security_id={} (bar_start_ts={} < active_bar_start_ts={})",
+                    tick.security_id, bar_start_ts, bar.start_ts
+                );
                 return;
             }
         }
@@ -407,5 +417,56 @@ impl CandleBuilder {
     /// Returns next closed candle from the queue, if any.
     pub fn pop_candle(&mut self) -> Option<ClosedCandle> {
         self.closed_queue.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_out_of_order_tick_older_than_active_bar_is_dropped() {
+        let mut cb = CandleBuilder::new(CandleBuilderConfig::new(2885, true));
+        // 2026-11-20 10:03:00 IST in UTC = 1795149180
+        let t_1003 = 1795149180i64;
+        let t_1004 = t_1003 + 60;
+        let t_1005 = t_1003 + 120;
+
+        cb.handle_tick(&Tick {
+            security_id: 2885,
+            price_paise: 10000,
+            time_utc: t_1003 + 5,
+            volume: Some(100),
+            recv_ns: 0,
+        });
+        // Start 10:05 (closes 10:03)
+        cb.handle_tick(&Tick {
+            security_id: 2885,
+            price_paise: 10200,
+            time_utc: t_1005 + 1,
+            volume: Some(250),
+            recv_ns: 0,
+        });
+        assert_eq!(cb.pop_candle().unwrap().timestamp, t_1003);
+        assert_eq!(cb.pop_candle().unwrap().timestamp, t_1004); // gap fill
+
+        // Out-of-order tick for 10:04 arrives while 10:05 is active (10:03 < 10:04 < 10:05).
+        // Note: simulate scenario where last_closed_minute is strictly < 10:04 by setting bar directly.
+        cb.last_closed_minute = Some(t_1003);
+        cb.handle_tick(&Tick {
+            security_id: 2885,
+            price_paise: 9900,
+            time_utc: t_1004 + 10,
+            volume: Some(150),
+            recv_ns: 0,
+        });
+        assert_eq!(cb.late_ticks, 1);
+        assert!(cb.pop_candle().is_none(), "must not prematurely close 10:05");
+
+        cb.flush();
+        let closed = cb.pop_candle().unwrap();
+        assert_eq!(closed.timestamp, t_1005);
+        assert!((closed.close - 102.0).abs() < 1e-6);
+        assert!(cb.pop_candle().is_none());
     }
 }
