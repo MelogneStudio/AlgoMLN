@@ -629,7 +629,7 @@ fn expand_expr(
                 diags.push(Diagnostic::error(
                     "E0702",
                     format!(
-                        "plugin expansion inside `@ {tf}` cannot hoist statements onto the base clock"
+                        "plugin expansion inside `@ {tf:?}` cannot hoist statements onto the base clock"
                     ),
                     *span,
                 ));
