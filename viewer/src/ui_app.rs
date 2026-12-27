@@ -235,12 +235,14 @@ pub fn run_viewer_window(run_dir: &Path, data_dir: &Path) -> Result<(), String> 
     let sort_by = Rc::new(RefCell::new(SymbolSortBy::Name));
     let sort_order = Rc::new(RefCell::new(SortOrder::Ascending));
     let search_query = Rc::new(RefCell::new(String::new()));
+    let poll_timer = Rc::new(slint::Timer::default());
 
     if let Some(sym) = first_symbol {
         activate_symbol(
             &ui,
             &vm,
             &chart_state,
+            &poll_timer,
             &sym,
             &search_query.borrow(),
             *sort_by.borrow(),
@@ -267,7 +269,15 @@ pub fn run_viewer_window(run_dir: &Path, data_dir: &Path) -> Result<(), String> 
 
     wire_window_chrome(&ui);
     wire_chart_callbacks(&ui, &chart_state);
-    wire_viewer_callbacks(&ui, &vm, &chart_state, &sort_by, &sort_order, &search_query);
+    wire_viewer_callbacks(
+        &ui,
+        &vm,
+        &chart_state,
+        &poll_timer,
+        &sort_by,
+        &sort_order,
+        &search_query,
+    );
     wire_wgpu_renderer(&ui, &chart_state, want_mica)?;
 
     ui.show()
@@ -497,6 +507,7 @@ fn wire_viewer_callbacks(
     ui: &BacktestViewerWindow,
     vm: &Rc<RefCell<BacktestViewModel>>,
     chart_state: &Rc<RefCell<ChartState>>,
+    poll_timer: &Rc<slint::Timer>,
     sort_by: &Rc<RefCell<SymbolSortBy>>,
     sort_order: &Rc<RefCell<SortOrder>>,
     search_query: &Rc<RefCell<String>>,
@@ -521,6 +532,7 @@ fn wire_viewer_callbacks(
         let weak = ui.as_weak();
         let vm = Rc::clone(vm);
         let chart_state = Rc::clone(chart_state);
+        let poll_timer = Rc::clone(poll_timer);
         let sort_by = Rc::clone(sort_by);
         let sort_order = Rc::clone(sort_order);
         let search_query = Rc::clone(search_query);
@@ -533,7 +545,7 @@ fn wire_viewer_callbacks(
                     .map(|s| s.symbol)
             };
             if let (Some(sym), Some(ui)) = (top, weak.upgrade()) {
-                activate_symbol(&ui, &vm, &chart_state, &sym, &search_query.borrow(), *sort_by.borrow(), *sort_order.borrow());
+                activate_symbol(&ui, &vm, &chart_state, &poll_timer, &sym, &search_query.borrow(), *sort_by.borrow(), *sort_order.borrow());
             }
         });
     }
@@ -576,11 +588,13 @@ fn wire_viewer_callbacks(
         let weak = ui.as_weak();
         let vm = Rc::clone(vm);
         let chart_state = Rc::clone(chart_state);
+        let poll_timer = Rc::clone(poll_timer);
         let sort_by = Rc::clone(sort_by);
         let sort_order = Rc::clone(sort_order);
         let search_query = Rc::clone(search_query);
         ui.on_portfolio_clicked(move || {
             let Some(ui) = weak.upgrade() else { return };
+            poll_timer.stop();
             let eq = {
                 let mut b = vm.borrow_mut();
                 b.select_portfolio();
@@ -609,12 +623,13 @@ fn wire_viewer_callbacks(
         let weak = ui.as_weak();
         let vm = Rc::clone(vm);
         let chart_state = Rc::clone(chart_state);
+        let poll_timer = Rc::clone(poll_timer);
         let sort_by = Rc::clone(sort_by);
         let sort_order = Rc::clone(sort_order);
         let search_query = Rc::clone(search_query);
         ui.on_symbol_clicked(move |sym| {
             if let Some(ui) = weak.upgrade() {
-                activate_symbol(&ui, &vm, &chart_state, sym.as_str(), &search_query.borrow(), *sort_by.borrow(), *sort_order.borrow());
+                activate_symbol(&ui, &vm, &chart_state, &poll_timer, sym.as_str(), &search_query.borrow(), *sort_by.borrow(), *sort_order.borrow());
             }
         });
     }
@@ -647,6 +662,7 @@ fn activate_symbol(
     ui: &BacktestViewerWindow,
     vm: &Rc<RefCell<BacktestViewModel>>,
     chart_state: &Rc<RefCell<ChartState>>,
+    poll_timer: &Rc<slint::Timer>,
     symbol: &str,
     query: &str,
     sort_by: SymbolSortBy,
@@ -658,11 +674,17 @@ fn activate_symbol(
             return;
         }
     }
+    poll_timer.stop();
     ui.set_active_preset("".into());
     sync_sidebar_ui(ui, &vm.borrow(), query, sort_by, sort_order);
 
-    if apply_loaded_symbol_if_settled(ui, &vm.borrow(), chart_state) {
-        return;
+    {
+        let b = vm.borrow();
+        if matches!(b.candle_status(), CandleStatus::Idle)
+            || apply_loaded_symbol_if_settled(ui, &b, chart_state)
+        {
+            return;
+        }
     }
 
     // Background load in progress: poll briefly until settled, then stop timer
@@ -670,17 +692,22 @@ fn activate_symbol(
     let weak = ui.as_weak();
     let vm_rc = Rc::clone(vm);
     let cs_rc = Rc::clone(chart_state);
-    let timer = Rc::new(slint::Timer::default());
-    let timer_ref = Rc::clone(&timer);
-    timer.start(slint::TimerMode::Repeated, Duration::from_millis(16), move || {
+    let timer_weak = Rc::downgrade(poll_timer);
+    poll_timer.start(slint::TimerMode::Repeated, Duration::from_millis(16), move || {
         let Some(ui) = weak.upgrade() else {
-            timer_ref.stop();
+            if let Some(t) = timer_weak.upgrade() {
+                t.stop();
+            }
             return;
         };
         let mut b = vm_rc.borrow_mut();
         b.poll_candles();
-        if apply_loaded_symbol_if_settled(&ui, &b, &cs_rc) {
-            timer_ref.stop();
+        if matches!(b.candle_status(), CandleStatus::Idle)
+            || apply_loaded_symbol_if_settled(&ui, &b, &cs_rc)
+        {
+            if let Some(t) = timer_weak.upgrade() {
+                t.stop();
+            }
         }
     });
 }
