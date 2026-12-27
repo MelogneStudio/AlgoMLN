@@ -192,18 +192,38 @@ mod tests {
         let cfg = HostRuntimeConfig::default();
         let e1 = Arc::new(build_engine(&cfg).unwrap());
         let e2 = Arc::new(build_engine(&cfg).unwrap());
+        let w1 = Arc::downgrade(&e1);
+        let w2 = Arc::downgrade(&e2);
         let ticker = EpochTicker::global();
 
-        let before = ticker.inner.engines.lock().unwrap().len();
+        let count_refs = |target: &std::sync::Weak<Engine>| -> usize {
+            ticker
+                .inner
+                .engines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|w| w.ptr_eq(target))
+                .count()
+        };
+
+        assert_eq!(count_refs(&w1), 0);
+        assert_eq!(count_refs(&w2), 0);
+
         for _ in 0..10 {
             ticker.register(&e1);
         }
         assert_eq!(
-            ticker.inner.engines.lock().unwrap().len(),
-            before + 1,
+            count_refs(&w1),
+            1,
             "repeated registration of the same Engine must not duplicate weak refs"
         );
-        ticker.register(&e2);
-        assert_eq!(ticker.inner.engines.lock().unwrap().len(), before + 2);
+        assert_eq!(count_refs(&w2), 0);
+
+        for _ in 0..3 {
+            ticker.register(&e2);
+        }
+        assert_eq!(count_refs(&w1), 1);
+        assert_eq!(count_refs(&w2), 1);
     }
 }
