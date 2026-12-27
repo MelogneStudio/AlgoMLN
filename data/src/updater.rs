@@ -25,6 +25,25 @@ pub(crate) fn instrument_interval(tf: Tf) -> &'static str {
     }
 }
 
+fn has_session_bars(
+    cat: &Catalog,
+    security_id: &str,
+    tf: Tf,
+    date: NaiveDate,
+) -> Result<bool, DataError> {
+    let sid = match cat.series(security_id, tf) {
+        Ok(id) => id,
+        Err(DataError::Uncovered(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let exists: bool = cat.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE series_id=?1 AND date=?2 AND bars>0)",
+        params![sid, date.to_string()],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
 fn filter_completed_d1(bars: Vec<Bar>, now: i64) -> Vec<Bar> {
     let current_local = DateTime::<Utc>::from_timestamp(now, 0)
         .unwrap_or(DateTime::UNIX_EPOCH)
@@ -225,11 +244,12 @@ impl Updater {
                         requests_out,
                     )?;
                     if bars.is_empty() {
-                        let from_ts = local_midnight(a);
-                        let to_ts = local_midnight(b + chrono::Days::new(1)) - 1;
                         if self.reference_symbol_id.as_deref() == Some(security_id) {
-                            for n in 0..=((b - a).num_days().max(0) as u64) {
-                                let d = a + chrono::Days::new(n);
+                            for n in 0..=((request_to - request_from).num_days().max(0) as u64) {
+                                let d = request_from + chrono::Days::new(n);
+                                if has_session_bars(&self.catalog, security_id, tf, d)? {
+                                    continue;
+                                }
                                 if matches!(
                                     d.weekday(),
                                     chrono::Weekday::Sat | chrono::Weekday::Sun
@@ -240,7 +260,6 @@ impl Updater {
                                 }
                             }
                         }
-                        let _ = (from_ts, to_ts);
                         continue;
                     }
                     let now = chrono::Utc::now().timestamp();
@@ -893,6 +912,63 @@ mod tests {
         };
         assert!(store.stage_series_partitions("1001", Tf::D1, &[bar]).is_err());
         assert_eq!(std::fs::read(&blocker).unwrap(), b"sentinel");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_reference_response_does_not_poison_existing_trading_days() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_ref_empty_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("catalog.sqlite");
+        let mon = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let tue = NaiveDate::from_ymd_opt(2026, 1, 6).unwrap();
+        let wed = NaiveDate::from_ymd_opt(2026, 1, 7).unwrap();
+
+        // Seed Tuesday with real trading bars for reference symbol "REF".
+        {
+            let mut u = Updater {
+                client: Box::new(MockCorpActionApi {
+                    calls: Default::default(),
+                    all_dates: vec![tue],
+                    scale: 1.0,
+                }),
+                catalog: Catalog::open(&db).unwrap(),
+                store: Store::new(&dir),
+                max_retries: 0,
+                margin_seconds: 0,
+                reference_symbol_id: Some("REF".into()),
+                budget_cap: DEFAULT_BUDGET_CAP,
+            };
+            u.update("REF", Tf::D1, "EQUITY", tue, tue).unwrap();
+        }
+
+        // Empty response spanning Mon..=Wed must mark Mon and Wed non-trading, NOT Tue.
+        let mut u = Updater {
+            client: Box::new(MockCorpActionApi {
+                calls: Default::default(),
+                all_dates: vec![],
+                scale: 1.0,
+            }),
+            catalog: Catalog::open(&db).unwrap(),
+            store: Store::new(&dir),
+            max_retries: 0,
+            margin_seconds: 0,
+            reference_symbol_id: Some("REF".into()),
+            budget_cap: DEFAULT_BUDGET_CAP,
+        };
+        u.update("REF", Tf::D1, "EQUITY", mon, wed).unwrap();
+
+        assert!(u.catalog.is_holiday(mon).unwrap(), "Mon should be marked reference-empty");
+        assert!(!u.catalog.is_holiday(tue).unwrap(), "Tue with real session bars must NOT be poisoned");
+        assert!(u.catalog.is_holiday(wed).unwrap(), "Wed should be marked reference-empty");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
