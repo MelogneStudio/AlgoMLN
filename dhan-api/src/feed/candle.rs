@@ -99,6 +99,7 @@ pub struct CandleBuilder {
     last_closed_minute: Option<i64>,
     current_clock_utc: i64,
     last_cum_volume: Option<i64>,
+    last_volume_ist_day: Option<i64>,
     baseline_volume_set: bool,
     disconnected: bool,
     pub off_session_ticks: Vec<Tick>,
@@ -117,6 +118,7 @@ impl CandleBuilder {
             last_closed_minute: None,
             current_clock_utc: 0,
             last_cum_volume: None,
+            last_volume_ist_day: None,
             baseline_volume_set: false,
             disconnected: false,
             off_session_ticks: Vec::new(),
@@ -311,9 +313,18 @@ impl CandleBuilder {
 
         let price = tick.price_paise as f64 / 100.0;
 
-        // 3. Track volume delta (quote mode)
+        // 3. Track volume delta (quote mode), resetting baseline on IST day rollover.
+        let tick_ist_day = (tick.time_utc + IST_OFFSET_SECONDS).div_euclid(86400);
+        if self
+            .last_volume_ist_day
+            .is_some_and(|prev_day| tick_ist_day > prev_day)
+        {
+            self.last_cum_volume = None;
+            self.baseline_volume_set = false;
+        }
         let (vol_delta, is_partial) = match tick.volume {
             Some(cum_vol) => {
+                self.last_volume_ist_day = Some(tick_ist_day);
                 if !self.baseline_volume_set || self.last_cum_volume.is_none() {
                     self.last_cum_volume = Some(cum_vol);
                     self.baseline_volume_set = true;
@@ -468,5 +479,47 @@ mod tests {
         assert_eq!(closed.timestamp, t_1005);
         assert!((closed.close - 102.0).abs() < 1e-6);
         assert!(cb.pop_candle().is_none());
+    }
+
+    #[test]
+    fn test_volume_baseline_resets_on_ist_day_rollover() {
+        let mut cb = CandleBuilder::new(CandleBuilderConfig::new(2885, true));
+        // Day 1: 2026-11-20 10:00:00 IST in UTC = 1795149000
+        let day1 = 1795149000i64;
+        let day2 = day1 + 86400;
+
+        cb.handle_tick(&Tick {
+            security_id: 2885,
+            price_paise: 10000,
+            time_utc: day1,
+            volume: Some(5_000_000),
+            recv_ns: 0,
+        });
+        // Day 2 starts with much lower cumulative volume (without reconnect).
+        cb.handle_tick(&Tick {
+            security_id: 2885,
+            price_paise: 10100,
+            time_utc: day2,
+            volume: Some(10_000),
+            recv_ns: 0,
+        });
+        cb.handle_tick(&Tick {
+            security_id: 2885,
+            price_paise: 10150,
+            time_utc: day2 + 5,
+            volume: Some(10_500),
+            recv_ns: 0,
+        });
+        cb.flush();
+
+        let mut day2_bar = None;
+        while let Some(c) = cb.pop_candle() {
+            if c.timestamp == (day2 / 60) * 60 {
+                day2_bar = Some(c);
+            }
+        }
+        let bar = day2_bar.expect("day 2 bar present");
+        assert!((bar.volume - 500.0).abs() < 1e-6, "expected 500.0, got {}", bar.volume);
+        assert!(bar.partial_volume);
     }
 }
