@@ -245,11 +245,7 @@ impl DhanTradingClient {
         let status = resp.status();
         let body_text = resp.text().await.unwrap_or_default();
         let json_err: Option<serde_json::Value> = serde_json::from_str(&body_text).ok();
-        let is_failure = json_err
-            .as_ref()
-            .and_then(|j| j.get("status"))
-            .and_then(|v| v.as_str())
-            == Some("failure");
+        let is_failure = json_err.as_ref().is_some_and(is_failure_status);
 
         if status.is_success() && !is_failure {
             let Some(json) = json_err else {
@@ -353,11 +349,7 @@ impl DhanTradingClient {
         let status = resp.status();
         let body_text = resp.text().await.unwrap_or_default();
         let json_opt: Option<serde_json::Value> = serde_json::from_str(&body_text).ok();
-        let is_failure = json_opt
-            .as_ref()
-            .and_then(|j| j.get("status"))
-            .and_then(|v| v.as_str())
-            == Some("failure");
+        let is_failure = json_opt.as_ref().is_some_and(is_failure_status);
 
         if status.is_success() && !is_failure {
             return Ok(());
@@ -479,25 +471,72 @@ impl DhanTradingClient {
 
         let json: serde_json::Value = serde_json::from_str(&body_text)
             .map_err(|e| ExecRestError::Malformed(format!("invalid JSON from get_order_by_correlation: {e}")))?;
-        // Check if Dhan returns an error indicating not found or failure
-        if json.get("status").and_then(|s| s.as_str()) == Some("failure") {
-            let msg = json
-                .get("errorMessage")
-                .or_else(|| json.get("message"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if msg.contains("not found") || msg.contains("no order") {
-                return Ok(None);
-            }
-            return Err(ExecRestError::Rejected {
-                class: ErrorClass::BusinessRejection,
-                message: msg,
-                raw_body: Some(body_text),
-            });
+        // Check for explicit error/failure payloads before treating response as "not found"
+        let has_failure_status = is_failure_status(&json);
+        let err_code_owned = json.get("errorCode").and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        });
+        let err_code = err_code_owned.as_deref().filter(|s| !s.is_empty());
+        let err_type = json
+            .get("errorType")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let err_msg = json
+            .get("errorMessage")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let fallback_msg = json
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if has_failure_status || err_code.is_some() || err_msg.is_some() {
+            let message = err_msg.or(fallback_msg).unwrap_or(body_text.as_str()).to_string();
+            let class = classify_error(Some(status.as_u16()), err_code, err_type, Some(&message));
+            return match class {
+                ErrorClass::FatalAuth => Err(ExecRestError::Auth(message)),
+                ErrorClass::Throttle => Err(ExecRestError::Throttle(message)),
+                ErrorClass::UnknownOutcome | ErrorClass::TransientServerError => {
+                    Err(ExecRestError::UnknownOutcome {
+                        class,
+                        message,
+                        raw_body: Some(body_text),
+                    })
+                }
+                ErrorClass::FatalConfig
+                | ErrorClass::FatalConfigIp
+                | ErrorClass::FatalAccount
+                | ErrorClass::OurBug => Err(ExecRestError::Rejected {
+                    class,
+                    message,
+                    raw_body: Some(body_text),
+                }),
+                _ => {
+                    let msg_lower = message.to_ascii_lowercase();
+                    if msg_lower.contains("not found") || msg_lower.contains("no order") {
+                        Ok(None)
+                    } else {
+                        Err(ExecRestError::Rejected {
+                            class,
+                            message,
+                            raw_body: Some(body_text),
+                        })
+                    }
+                }
+            };
         }
-        if json.get("orderId").is_none() {
-            return Ok(None);
+        let has_order_id = json
+            .get("orderId")
+            .is_some_and(|v| !v.is_null() && v.as_str().map_or(true, |s| !s.trim().is_empty()));
+        if !has_order_id {
+            return Err(ExecRestError::Malformed(
+                "get_order_by_correlation returned 2xx without orderId".into(),
+            ));
         }
         let norm = parse_rest_order(&json)
             .map_err(|e| ExecRestError::Malformed(format!("failed parsing order by correlation: {e}")))?;
@@ -850,6 +889,13 @@ impl DhanTradingClient {
     }
 }
 
+/// Returns `true` if a JSON payload reports a failure/error status (case-insensitive).
+fn is_failure_status(json: &serde_json::Value) -> bool {
+    json.get("status")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("failure") || s.eq_ignore_ascii_case("error"))
+}
+
 /// Round price in paise to the nearest instrument tick size (half-up).
 pub fn round_to_nearest_tick(price_paise: i64, tick_paise: i64) -> i64 {
     let tick = tick_paise.max(1);
@@ -1023,5 +1069,69 @@ mod tests {
         assert!(reqs[0].contains("/v2/orders/12%2F34%3Fx%23y "), "got {}", reqs[0]);
         assert!(reqs[1].contains("/v2/orders/external/AMLN%2F..%2Fx "), "got {}", reqs[1]);
         assert!(reqs[2].contains("/v2/trades/56%2F78 "), "got {}", reqs[2]);
+    }
+
+    #[tokio::test]
+    async fn test_get_order_by_correlation_rejects_200_error_payloads() {
+        let make_client = |body: &'static str| {
+            DhanTradingClient::new(
+                ModeConfig {
+                    mode: ExecutionMode::Sandbox,
+                    base_url: spawn_one_shot(200, body),
+                    token: Some("tok".into()),
+                    live_trading_acknowledged: false,
+                },
+                "1000".into(),
+            )
+        };
+
+        // HTTP 200 with DH-904 must surface as Throttle, never Ok(None).
+        let c_904 = make_client(r#"{"errorCode":"DH-904","errorMessage":"Too many requests"}"#);
+        assert!(matches!(
+            c_904.get_order_by_correlation("AMLN-1").await,
+            Err(ExecRestError::Throttle(_))
+        ));
+
+        // HTTP 200 with DH-901 must surface as Auth, never Ok(None).
+        let c_901 = make_client(r#"{"errorCode":"DH-901","errorMessage":"Invalid token"}"#);
+        assert!(matches!(
+            c_901.get_order_by_correlation("AMLN-1").await,
+            Err(ExecRestError::Auth(_))
+        ));
+
+        // HTTP 200 with uppercase FAILURE status must surface as error, never Ok(None).
+        let c_fail = make_client(r#"{"status":"FAILURE","errorMessage":"backend failure"}"#);
+        assert!(matches!(
+            c_fail.get_order_by_correlation("AMLN-1").await,
+            Err(ExecRestError::Rejected { .. })
+        ));
+
+        // HTTP 200 with uppercase ERROR status must surface as error, never Ok(None).
+        let c_err = make_client(r#"{"status":"ERROR","message":"unexpected error"}"#);
+        assert!(matches!(
+            c_err.get_order_by_correlation("AMLN-1").await,
+            Err(ExecRestError::Rejected { .. })
+        ));
+
+        // HTTP 200 without orderId must surface as Malformed, never Ok(None).
+        let c_no_id = make_client(r#"{"status":"success"}"#);
+        assert!(matches!(
+            c_no_id.get_order_by_correlation("AMLN-1").await,
+            Err(ExecRestError::Malformed(_))
+        ));
+
+        // HTTP 200 explicit DH-904 even if message mentions "no order" must stay Throttle.
+        let c_904_msg = make_client(r#"{"errorCode":"DH-904","errorMessage":"no order quota"}"#);
+        assert!(matches!(
+            c_904_msg.get_order_by_correlation("AMLN-1").await,
+            Err(ExecRestError::Throttle(_))
+        ));
+
+        // HTTP 200 explicit not-found business response maps to Ok(None).
+        let c_not_found = make_client(r#"{"status":"FAILURE","errorMessage":"Order not found"}"#);
+        assert!(matches!(
+            c_not_found.get_order_by_correlation("AMLN-1").await,
+            Ok(None)
+        ));
     }
 }
