@@ -17,10 +17,13 @@ impl CorrelationGenerator {
 
     pub fn with_prefix(prefix: &str, run_tag: &str) -> Self {
         // Sanitize prefix and run_tag to only valid ASCII letters, digits, _ and -
-        let clean_prefix: String = prefix
+        let mut clean_prefix: String = prefix
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
             .collect();
+        if clean_prefix.is_empty() {
+            clean_prefix.push_str(DEFAULT_PREFIX);
+        }
         let clean_tag: String = run_tag
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
@@ -53,7 +56,10 @@ impl CorrelationGenerator {
     /// Check if correlation ID carries our AlgoMLN ownership prefix.
     pub fn is_own(&self, correlation_id: &str) -> bool {
         let trimmed = correlation_id.trim();
-        trimmed.starts_with(&self.prefix)
+        if trimmed.is_empty() {
+            return false;
+        }
+        (!self.prefix.is_empty() && trimmed.starts_with(&self.prefix))
             || trimmed.starts_with("AlgoMLN")
             || trimmed.starts_with("AMLN")
     }
@@ -77,5 +83,20 @@ mod tests {
         assert!(is_valid_correlation_id(&cid));
         assert!(cid.ends_with("-12345"), "CID should end with -12345 but was {}", cid);
         assert!(cid.len() <= MAX_CORRELATION_LEN);
+    }
+
+    #[test]
+    fn test_empty_sanitized_prefix_never_claims_external_orders() {
+        let gen = CorrelationGenerator::with_prefix("$$$", "TAG");
+        assert!(!gen.is_own("EXTERNAL-1234"));
+        assert!(!gen.is_own(""));
+        assert!(gen.is_own(&gen.generate(1)));
+
+        let raw_empty = CorrelationGenerator {
+            prefix: String::new(),
+            run_tag: "TAG".into(),
+        };
+        assert!(!raw_empty.is_own("EXTERNAL-1234"));
+        assert!(raw_empty.is_own("AMLN-1"));
     }
 }
