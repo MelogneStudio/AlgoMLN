@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 
 use mln_check::{check, CheckConfig};
-use mln_lang::{line_col, parse, Diagnostic, Severity};
+use mln_lang::{parse, Diagnostic, Severity};
 use mln_std::{OpRegistry, OpSpec, ParamTy, ReturnTy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,7 +55,7 @@ pub fn collect_diagnostics(
     diags
 }
 
-/// Converts [`collect_diagnostics`] output into 0-based LSP diagnostics.
+/// Converts [`collect_diagnostics`] output into 0-based UTF-16 LSP diagnostics.
 pub fn lsp_diagnostics(
     src: &str,
     registry: &OpRegistry,
@@ -64,8 +64,8 @@ pub fn lsp_diagnostics(
     collect_diagnostics(src, registry, config)
         .into_iter()
         .map(|d| {
-            let (sl, sc) = line_col(src, d.span.start);
-            let (el, ec) = line_col(src, d.span.end);
+            let (start_line, start_col) = byte_offset_to_utf16_line_col(src, d.span.start as usize);
+            let (end_line, end_col) = byte_offset_to_utf16_line_col(src, d.span.end as usize);
             LspDiagnostic {
                 code: d.code.to_string(),
                 severity: match d.severity {
@@ -73,10 +73,10 @@ pub fn lsp_diagnostics(
                     Severity::Warning => 2,
                 },
                 message: d.message,
-                start_line: sl.saturating_sub(1),
-                start_col: sc.saturating_sub(1),
-                end_line: el.saturating_sub(1),
-                end_col: ec.saturating_sub(1),
+                start_line,
+                start_col,
+                end_line,
+                end_col,
                 help: d.help,
             }
         })
@@ -167,26 +167,94 @@ pub fn completions(registry: &OpRegistry) -> Vec<CompletionItem> {
     items
 }
 
+fn byte_offset_to_utf16_line_col(src: &str, byte_offset: usize) -> (u32, u32) {
+    let target = byte_offset.min(src.len());
+    let mut line: u32 = 0;
+    let mut col: u32 = 0;
+    let mut chars = src.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if idx >= target || idx.saturating_add(ch.len_utf8()) > target {
+            break;
+        }
+        if ch == '\r' {
+            if let Some(&(lf_idx, '\n')) = chars.peek() {
+                if lf_idx < target {
+                    let _ = chars.next();
+                }
+            }
+            line = line.saturating_add(1);
+            col = 0;
+        } else if ch == '\n' {
+            line = line.saturating_add(1);
+            col = 0;
+        } else {
+            col = col.saturating_add(ch.len_utf16() as u32);
+        }
+    }
+    (line, col)
+}
+
+fn line_byte_bounds(src: &str, target_line: u32) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
+    let mut line: u32 = 0;
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' || bytes[i] == b'\n' {
+            if line == target_line {
+                return Some((start, i));
+            }
+            if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 1;
+            }
+            i += 1;
+            start = i;
+            line = line.checked_add(1)?;
+        } else {
+            i += 1;
+        }
+    }
+    if line == target_line {
+        Some((start, bytes.len()))
+    } else {
+        None
+    }
+}
+
+fn utf16_col_to_byte_offset(line_str: &str, target_col: u32) -> Option<usize> {
+    let mut utf16: u32 = 0;
+    for (byte_idx, ch) in line_str.char_indices() {
+        let width = ch.len_utf16() as u32;
+        if target_col >= utf16 && target_col < utf16.saturating_add(width) {
+            return Some(byte_idx);
+        }
+        utf16 = utf16.saturating_add(width);
+    }
+    None
+}
+
 fn ident_at(src: &str, target_line: u32, target_col: u32) -> Option<String> {
-    let line_str = src.lines().nth(target_line as usize)?;
-    let chars: Vec<char> = line_str.chars().collect();
-    let idx = (target_col as usize).min(chars.len().saturating_sub(1));
-    if chars.is_empty() || !(chars[idx].is_ascii_alphanumeric() || chars[idx] == '_') {
+    let (line_start, line_end) = line_byte_bounds(src, target_line)?;
+    let line_str = &src[line_start..line_end];
+    let byte_idx = utf16_col_to_byte_offset(line_str, target_col)?;
+    let bytes = line_str.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if !is_ident(bytes[byte_idx]) {
         return None;
     }
-    let mut start = idx;
-    while start > 0 && (chars[start - 1].is_ascii_alphanumeric() || chars[start - 1] == '_') {
+    let mut start = byte_idx;
+    while start > 0 && is_ident(bytes[start - 1]) {
         start -= 1;
     }
-    let mut end = idx + 1;
-    while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+    let mut end = byte_idx + 1;
+    while end < bytes.len() && is_ident(bytes[end]) {
         end += 1;
     }
-    let s: String = chars[start..end].iter().collect();
-    if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+    let s = &line_str[start..end];
+    if s.as_bytes()[0].is_ascii_digit() {
         None
     } else {
-        Some(s)
+        Some(s.to_string())
     }
 }
 
@@ -226,6 +294,7 @@ fn handle_message<W: Write>(
                             "id": id,
                             "result": {
                                 "capabilities": {
+                                    "positionEncoding": "utf-16",
                                     "textDocumentSync": 1,
                                     "hoverProvider": true,
                                     "completionProvider": {}
@@ -469,5 +538,40 @@ mod tests {
         assert!(docs.contains_key("file:///a.mln"));
         assert!(handle_message(&close_msg, &mut docs, &mut out, &reg, &cfg).unwrap());
         assert!(!docs.contains_key("file:///a.mln"));
+    }
+
+    #[test]
+    fn utf16_positions_handle_non_bmp_and_do_not_clamp_past_eol() {
+        let reg = mln_std::std_registry();
+        // `🚀` is 4 UTF-8 bytes and 2 UTF-16 code units.
+        // Verify exact UTF-16 hover after non-BMP char on same line:
+        let line = "entry = \"🚀\" == \"x\" and ema(close, 2) > 0";
+        let ema_utf16 = line[..line.find("ema").unwrap()].encode_utf16().count();
+        assert_eq!(
+            hover_at(line, 0, ema_utf16 as u32, &reg).map(|h| h.symbol),
+            Some("ema".to_string())
+        );
+        // Past EOL (col == len and col == 99) must return None instead of clamping to last ident.
+        let bare = "ema";
+        assert!(hover_at(bare, 0, 2, &reg).is_some());
+        assert!(hover_at(bare, 0, 3, &reg).is_none());
+        assert!(hover_at(bare, 0, 99, &reg).is_none());
+
+        // Diagnostic column after non-BMP character uses UTF-16 code units.
+        let diag_src = "entry = \"🚀\" == \"x\" and bad_id\nexit = false\n";
+        let diags = lsp_diagnostics(diag_src, &reg, &CheckConfig::default());
+        let bad_byte = diag_src.find("bad_id").unwrap();
+        let expected_col = diag_src[..bad_byte].encode_utf16().count() as u32;
+        assert!(
+            diags.iter().any(|d| d.start_line == 0 && d.start_col == expected_col),
+            "expected col {expected_col}, got {diags:?}"
+        );
+
+        // CRLF line endings report exact UTF-16 line/col.
+        let crlf_src = "a = 1\r\nentry = ema(close, 2)\r\nexit = false\r\n";
+        assert_eq!(
+            hover_at(crlf_src, 1, 8, &reg).map(|h| h.symbol),
+            Some("ema".to_string())
+        );
     }
 }
