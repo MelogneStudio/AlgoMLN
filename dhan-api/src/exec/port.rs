@@ -87,6 +87,28 @@ fn throttle_backoff_for_attempt(attempt: u32) -> Duration {
     Duration::from_secs(secs.max(THROTTLE_INITIAL_BACKOFF.as_secs()))
 }
 
+fn persist_wal(
+    wal: &mut OrderWal,
+    risk: &mut RiskController,
+    outgoing: &mut VecDeque<ExecEvent>,
+    tracker: &OrderTracker,
+    context: &str,
+) -> Result<(), String> {
+    if let Err(e) = wal.append(tracker) {
+        let msg = format!(
+            "WAL persistence failed during {context} for local_id='{}': {e}",
+            tracker.local_id
+        );
+        eprintln!("CRITICAL: {msg}");
+        risk.lock_entries(&msg);
+        outgoing.push_back(ExecEvent::Halt {
+            reason: msg.clone(),
+        });
+        return Err(msg);
+    }
+    Ok(())
+}
+
 pub struct DhanExecutionPort {
     client: DhanTradingClient,
     correlation_gen: CorrelationGenerator,
@@ -161,12 +183,27 @@ impl DhanExecutionPort {
         };
 
         // Recover existing orders & sequence high-water mark from WAL on startup (Section 9)
-        let recovered_all = port
+        let recovery = port
             .wal
-            .recover_all()
+            .recover_all_detailed()
             .map_err(|e| format!("failed recovering WAL: {e}"))?;
+        if !recovery.corrupt_lines.is_empty() {
+            let lines: Vec<String> = recovery
+                .corrupt_lines
+                .iter()
+                .map(|(line_no, err)| format!("line {line_no}: {err}"))
+                .collect();
+            let reason = format!(
+                "WAL recovery found {} corrupt line(s): {}",
+                recovery.corrupt_lines.len(),
+                lines.join("; ")
+            );
+            eprintln!("CRITICAL: {reason}");
+            port.risk.lock_entries(&reason);
+            port.outgoing_events.push_back(ExecEvent::Halt { reason });
+        }
         let mut max_seq = 0u64;
-        for tracker in recovered_all.into_values() {
+        for tracker in recovery.orders.into_values() {
             max_seq = max_seq.max(tracker.request.local_seq);
             if tracker.state.is_open_or_pending() {
                 port.local_orders.insert(tracker.local_id.clone(), tracker);
@@ -279,7 +316,18 @@ impl DhanExecutionPort {
 
         let mut tracker = OrderTracker::new(req.clone(), correlation_id.clone());
         tracker.mark_submitting();
-        let _ = self.wal.append(&tracker);
+        if let Err(msg) = persist_wal(
+            &mut self.wal,
+            &mut self.risk,
+            &mut self.outgoing_events,
+            &tracker,
+            "submit_order",
+        ) {
+            // Never submit unpersisted entries; never block emergency exits on WAL failure.
+            if req.intent == OrderIntent::Entry {
+                return Err(msg);
+            }
+        }
         self.local_orders.insert(local_id.clone(), tracker);
 
         // Track bounded exit replace loop only for EXIT orders (Rule 1 & Rule 6)
@@ -371,7 +419,13 @@ impl DhanExecutionPort {
                         self.throttle_attempts.remove(&item.req.local_id);
                         if let Some(tracker) = self.local_orders.get_mut(&item.req.local_id) {
                             tracker.state = OrderState::Rejected;
-                            let _ = self.wal.append(tracker);
+                            let _ = persist_wal(
+                                &mut self.wal,
+                                &mut self.risk,
+                                &mut self.outgoing_events,
+                                tracker,
+                                "throttle_retry_reenqueue_rejected",
+                            );
                         }
                         self.outgoing_events.push_back(ExecEvent::Rejected {
                             local_id: item.req.local_id.clone(),
@@ -394,7 +448,13 @@ impl DhanExecutionPort {
                         self.throttle_attempts.remove(&item.req.local_id);
                         if let Some(tracker) = self.local_orders.get_mut(&item.req.local_id) {
                             tracker.state = OrderState::Unknown;
-                            let _ = self.wal.append(tracker);
+                            let _ = persist_wal(
+                                &mut self.wal,
+                                &mut self.risk,
+                                &mut self.outgoing_events,
+                                tracker,
+                                "throttle_lookup_exhausted",
+                            );
                         }
                         self.outgoing_events.push_back(ExecEvent::Unknown {
                             local_id: item.req.local_id.clone(),
@@ -433,7 +493,13 @@ impl DhanExecutionPort {
                     self.throttle_attempts.remove(&item.req.local_id);
                     if let Some(tracker) = self.local_orders.get_mut(&item.req.local_id) {
                         tracker.state = OrderState::Unknown;
-                        let _ = self.wal.append(tracker);
+                        let _ = persist_wal(
+                            &mut self.wal,
+                            &mut self.risk,
+                            &mut self.outgoing_events,
+                            tracker,
+                            "throttle_lookup_failed",
+                        );
                     }
                     self.outgoing_events.push_back(ExecEvent::Unknown {
                         local_id: item.req.local_id.clone(),
@@ -497,7 +563,13 @@ impl DhanExecutionPort {
                             self.throttle_attempts.remove(&req.local_id);
                             if let Some(tracker) = self.local_orders.get_mut(&req.local_id) {
                                 let sub_ev = tracker.mark_submitted(Some(resp.order_id));
-                                let _ = self.wal.append(tracker);
+                                let _ = persist_wal(
+                                    &mut self.wal,
+                                    &mut self.risk,
+                                    &mut self.outgoing_events,
+                                    tracker,
+                                    "place_order_submitted",
+                                );
                                 self.outgoing_events.push_back(sub_ev);
                             }
                         }
@@ -505,7 +577,13 @@ impl DhanExecutionPort {
                             self.throttle_attempts.remove(&req.local_id);
                             if let Some(tracker) = self.local_orders.get_mut(&req.local_id) {
                                 tracker.state = OrderState::Rejected;
-                                let _ = self.wal.append(tracker);
+                                let _ = persist_wal(
+                                    &mut self.wal,
+                                    &mut self.risk,
+                                    &mut self.outgoing_events,
+                                    tracker,
+                                    "place_order_auth_rejected",
+                                );
                                 self.risk.lock_entries(&format!("fatal auth: {msg}"));
                                 self.outgoing_events.push_back(ExecEvent::Halt {
                                     reason: format!("fatal auth: {msg}"),
@@ -526,7 +604,13 @@ impl DhanExecutionPort {
                             self.throttle_attempts.remove(&req.local_id);
                             if let Some(tracker) = self.local_orders.get_mut(&req.local_id) {
                                 tracker.state = OrderState::Rejected;
-                                let _ = self.wal.append(tracker);
+                                let _ = persist_wal(
+                                    &mut self.wal,
+                                    &mut self.risk,
+                                    &mut self.outgoing_events,
+                                    tracker,
+                                    "place_order_rejected",
+                                );
                                 if class.locks_entries() {
                                     self.risk.lock_entries(&format!("fatal rejection ({class:?}): {message}"));
                                     self.outgoing_events.push_back(ExecEvent::Halt {
@@ -564,7 +648,13 @@ impl DhanExecutionPort {
                                 self.throttle_attempts.remove(&req.local_id);
                                 if let Some(tracker) = self.local_orders.get_mut(&req.local_id) {
                                     tracker.state = OrderState::Unknown;
-                                    let _ = self.wal.append(tracker);
+                                    let _ = persist_wal(
+                                        &mut self.wal,
+                                        &mut self.risk,
+                                        &mut self.outgoing_events,
+                                        tracker,
+                                        "place_order_throttle_exhausted",
+                                    );
                                 }
                                 self.outgoing_events.push_back(ExecEvent::Unknown {
                                     local_id: req.local_id.clone(),
@@ -604,7 +694,13 @@ impl DhanExecutionPort {
                             self.throttle_attempts.remove(&req.local_id);
                             if let Some(tracker) = self.local_orders.get_mut(&req.local_id) {
                                 tracker.state = OrderState::Unknown;
-                                let _ = self.wal.append(tracker);
+                                let _ = persist_wal(
+                                    &mut self.wal,
+                                    &mut self.risk,
+                                    &mut self.outgoing_events,
+                                    tracker,
+                                    "place_order_unknown",
+                                );
                                 self.outgoing_events.push_back(ExecEvent::Unknown {
                                     local_id: req.local_id.clone(),
                                     reason: other.to_string(),
@@ -639,7 +735,13 @@ impl DhanExecutionPort {
                         Ok(()) if is_dry => {
                             if let Some(tracker) = self.local_orders.get_mut(&local_id) {
                                 tracker.state = OrderState::Cancelled;
-                                let _ = self.wal.append(tracker);
+                                let _ = persist_wal(
+                                    &mut self.wal,
+                                    &mut self.risk,
+                                    &mut self.outgoing_events,
+                                    tracker,
+                                    "cancel_order_dry",
+                                );
                                 self.outgoing_events.push_back(ExecEvent::Cancelled {
                                     local_id: local_id.clone(),
                                     remaining_qty: tracker.remaining_qty,
@@ -653,7 +755,13 @@ impl DhanExecutionPort {
                             if let Some(tracker) = self.local_orders.get_mut(&local_id) {
                                 if !tracker.state.is_terminal() {
                                     tracker.state = OrderState::Unknown;
-                                    let _ = self.wal.append(tracker);
+                                    let _ = persist_wal(
+                                        &mut self.wal,
+                                        &mut self.risk,
+                                        &mut self.outgoing_events,
+                                        tracker,
+                                        "cancel_order_failed",
+                                    );
                                     self.outgoing_events.push_back(ExecEvent::Unknown {
                                         local_id: local_id.clone(),
                                         reason: format!("cancel request failed: {e}"),
@@ -688,7 +796,13 @@ impl DhanExecutionPort {
             let tr_sec_id = tracker.request.security_id.clone();
             let evs = tracker.apply_update(update);
             let new_state = tracker.state;
-            let _ = self.wal.append(tracker);
+            let _ = persist_wal(
+                &mut self.wal,
+                &mut self.risk,
+                &mut self.outgoing_events,
+                tracker,
+                "apply_update",
+            );
 
             // Update local positions on fills
             for ev in &evs {
@@ -986,7 +1100,13 @@ impl DhanExecutionPort {
 
                     let mut new_tracker = OrderTracker::new(replace_req.clone(), new_cid.clone());
                     new_tracker.mark_submitting();
-                    let _ = self.wal.append(&new_tracker);
+                    let _ = persist_wal(
+                        &mut self.wal,
+                        &mut self.risk,
+                        &mut self.outgoing_events,
+                        &new_tracker,
+                        "exit_replacement_submit",
+                    );
                     self.local_orders.insert(new_local_id.clone(), new_tracker);
 
                     exit_loop.round += 1;
@@ -997,7 +1117,13 @@ impl DhanExecutionPort {
                     if let Err(err_msg) = self.queue.enqueue_place(replace_req) {
                         if let Some(tracker) = self.local_orders.get_mut(&new_local_id) {
                             tracker.state = OrderState::Rejected;
-                            let _ = self.wal.append(tracker);
+                            let _ = persist_wal(
+                                &mut self.wal,
+                                &mut self.risk,
+                                &mut self.outgoing_events,
+                                tracker,
+                                "exit_replacement_enqueue_rejected",
+                            );
                         }
                         self.outgoing_events.push_back(ExecEvent::Rejected {
                             local_id: new_local_id.clone(),
@@ -1758,5 +1884,41 @@ mod tests {
             port.local_orders()["EX-LOOP-1-R2"].state,
             OrderState::Rejected
         );
+    }
+
+    #[test]
+    fn test_corrupt_wal_line_on_startup_locks_entries_and_emits_halt() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_port_wal_corrupt_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("orders.wal");
+        {
+            let mut f = std::fs::File::create(&wal_path).unwrap();
+            writeln!(f, "{{truncated_record").unwrap();
+        }
+        let cfg = DhanExecutionPortConfig {
+            client_id: "1000000000".into(),
+            mode_config: ModeConfig::resolve(ExecutionMode::Dry, None).unwrap(),
+            risk_config: RiskRailsConfig::default(),
+            wal_path: Some(wal_path),
+            tick_sizes_paise: BTreeMap::new(),
+            run_tag: "WALCORR".into(),
+            exit_replace_config: ExitReplaceConfig::default(),
+        };
+        let mut port = DhanExecutionPort::new(cfg).unwrap();
+        assert!(port.risk().is_entries_locked());
+        let evs = port.drain_exec_events();
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, ExecEvent::Halt { reason } if reason.contains("corrupt"))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
