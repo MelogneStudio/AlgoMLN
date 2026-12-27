@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::process;
 
 use mln_check::CheckConfig;
@@ -7,7 +8,7 @@ use mln_cli::{
     check_source, dump_ir_source, format_source_cmd, hash_outputs, run_source_on_bars,
     run_source_timed,
 };
-use mln_exec::Bar;
+use mln_exec::{Bar, BarOutput};
 use mln_lang::{render, Severity};
 
 fn print_usage() {
@@ -24,6 +25,16 @@ fn read_file(path: &str) -> String {
             process::exit(2);
         }
     }
+}
+
+fn write_output_csv(path: &str, bars: &[Bar], out: &[BarOutput]) -> io::Result<()> {
+    let f = fs::File::create(path)?;
+    let mut w = io::BufWriter::new(f);
+    writeln!(w, "ts,entry,exit")?;
+    for (b, o) in bars.iter().zip(out.iter()) {
+        writeln!(w, "{},{},{}", b.timestamp, o.entry_signal, o.exit_signal)?;
+    }
+    w.flush()
 }
 
 fn main() {
@@ -143,12 +154,9 @@ fn main() {
                         let hash = hash_outputs(&out);
                         let t_write = std::time::Instant::now();
                         if let Some(ref op) = out_path {
-                            use std::io::Write;
-                            let mut f = fs::File::create(op).expect("create out");
-                            writeln!(f, "ts,entry,exit").unwrap();
-                            for (b, o) in bars.iter().zip(out.iter()) {
-                                writeln!(f, "{},{},{}", b.timestamp, o.entry_signal, o.exit_signal)
-                                    .unwrap();
+                            if let Err(e) = write_output_csv(op, &bars, &out) {
+                                eprintln!("error writing `{op}`: {e}");
+                                process::exit(1);
                             }
                         }
                         let write_ns = t_write.elapsed().as_nanos();
