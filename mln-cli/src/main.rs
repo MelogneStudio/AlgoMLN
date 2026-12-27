@@ -5,15 +5,15 @@ use std::process;
 
 use mln_check::CheckConfig;
 use mln_cli::{
-    check_source, dump_ir_source, format_source_cmd, hash_outputs, run_source_on_bars,
-    run_source_timed,
+    check_source, dump_ir_source, format_source_cmd, hash_outputs,
+    run_source_on_bars_with_calendar, run_source_timed_with_calendar,
 };
-use mln_exec::{Bar, BarOutput};
+use mln_exec::{Bar, BarOutput, SessionCalendar};
 use mln_lang::{render, Severity};
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  mln check <file.mln>\n  mln dump-ir [--no-opt] <file.mln>\n  mln run [--no-opt] <file.mln>\n  mln fmt <file.mln>"
+        "Usage:\n  mln check <file.mln>\n  mln dump-ir [--no-opt] <file.mln>\n  mln run [--no-opt] [--timings] [--tz-offset <secs>] [--csv <path>] [--out <path>] <file.mln>\n  mln fmt <file.mln>"
     );
 }
 
@@ -154,11 +154,26 @@ fn main() {
             let timings = args.iter().any(|a| a == "--timings");
             let mut csv_path: Option<String> = None;
             let mut out_path: Option<String> = None;
+            let mut tz_offset: i64 = 0;
             let mut strategy_path: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
                     "--no-opt" | "--timings" => {}
+                    "--tz-offset" => {
+                        i += 1;
+                        let Some(raw) = args.get(i) else {
+                            eprintln!("missing value for --tz-offset");
+                            process::exit(2);
+                        };
+                        tz_offset = match raw.parse::<i64>() {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("invalid --tz-offset `{raw}`: {e}");
+                                process::exit(2);
+                            }
+                        };
+                    }
                     "--csv" => {
                         i += 1;
                         csv_path = args.get(i).cloned();
@@ -177,6 +192,7 @@ fn main() {
                 }
                 i += 1;
             }
+            let calendar = SessionCalendar::with_offset(tz_offset);
             let Some(path) = strategy_path else {
                 print_usage();
                 process::exit(2);
@@ -207,7 +223,7 @@ fn main() {
             let load_ns = t_load.elapsed().as_nanos();
 
             if timings || csv_path.is_some() || out_path.is_some() {
-                match run_source_timed(&src, &bars, !no_opt, &cfg) {
+                match run_source_timed_with_calendar(&src, &bars, !no_opt, &cfg, calendar) {
                     Ok((out, compile_ns, exec_ns)) => {
                         let hash = hash_outputs(&out);
                         let t_write = std::time::Instant::now();
@@ -266,7 +282,7 @@ fn main() {
                     }
                 }
             } else {
-                match run_source_on_bars(&src, &bars, !no_opt, &cfg) {
+                match run_source_on_bars_with_calendar(&src, &bars, !no_opt, &cfg, calendar) {
                     Ok(out) => {
                         for (idx, b) in out.iter().enumerate() {
                             println!("bar {idx}: entry={} exit={}", b.entry_signal, b.exit_signal);
