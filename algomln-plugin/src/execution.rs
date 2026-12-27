@@ -382,6 +382,33 @@ impl TraderStateHandle {
             .count()
     }
 
+    fn reduce_only_capacity_locked(
+        st: &TraderState,
+        symbol: &str,
+        side: OrderSide,
+        exclude_intent_id: Option<u64>,
+    ) -> i64 {
+        let cur_pos = st.positions.get(symbol).copied().unwrap_or(0);
+        let open_reduce_qty: i64 = st
+            .orders
+            .iter()
+            .filter(|(&id, o)| {
+                exclude_intent_id != Some(id)
+                    && o.symbol == symbol
+                    && o.side == side
+                    && o.reduce_only
+                    && matches!(o.status, OrderStatus::Pending | OrderStatus::Open)
+            })
+            .fold(0i64, |acc, (_, o)| acc.saturating_add(o.quantity));
+        match side {
+            OrderSide::Buy if cur_pos < 0 => {
+                cur_pos.saturating_abs().saturating_sub(open_reduce_qty)
+            }
+            OrderSide::Sell if cur_pos > 0 => cur_pos.saturating_sub(open_reduce_qty),
+            _ => 0,
+        }
+    }
+
     /// Submits an [`OrderIntent`] to the trader, enforcing global kill switch, daily loss limit,
     /// `reduce_only` semantics, and the global rate bucket.
     pub fn submit(&self, intent: &OrderIntent, now_ms: i64) -> Result<(), ExecutionError> {
@@ -404,24 +431,8 @@ impl TraderStateHandle {
         }
 
         if intent.reduce_only {
-            let cur_pos = st.positions.get(&intent.symbol).copied().unwrap_or(0);
-            let open_reduce_qty: i64 = st
-                .orders
-                .values()
-                .filter(|o| {
-                    o.symbol == intent.symbol
-                        && o.side == intent.side
-                        && o.reduce_only
-                        && matches!(o.status, OrderStatus::Pending | OrderStatus::Open)
-                })
-                .fold(0i64, |acc, o| acc.saturating_add(o.quantity));
-            let capacity = match intent.side {
-                OrderSide::Buy if cur_pos < 0 => {
-                    cur_pos.saturating_abs().saturating_sub(open_reduce_qty)
-                }
-                OrderSide::Sell if cur_pos > 0 => cur_pos.saturating_sub(open_reduce_qty),
-                _ => 0,
-            };
+            let capacity =
+                Self::reduce_only_capacity_locked(&st, &intent.symbol, intent.side, None);
             if capacity <= 0 || intent.quantity > capacity {
                 return Err(ExecutionError::new(
                     "PL0608",
@@ -669,7 +680,7 @@ impl TraderStateHandle {
 
     pub fn modify(&self, intent_id: u64, changes: &OrderModify) -> Result<(), ExecutionError> {
         let mut st = self.inner.lock().unwrap();
-        let Some(order) = st.orders.get_mut(&intent_id) else {
+        let Some(order) = st.orders.get(&intent_id) else {
             return Err(ExecutionError::new(
                 "PL0609",
                 ABI_ERR_NOT_FOUND,
@@ -683,6 +694,45 @@ impl TraderStateHandle {
                 "order is not modifiable",
             ));
         }
+        let is_reduce_only = order.reduce_only;
+        let order_symbol = order.symbol.clone();
+        let order_side = order.side;
+        if !is_reduce_only && st.kill_switch_active {
+            return Err(ExecutionError::new(
+                "PL0611",
+                ABI_ERR_PERMISSION_DENIED,
+                "global kill switch active; only reduce_only exits allowed",
+            ));
+        }
+        if !is_reduce_only {
+            if let Some(limit) = st.daily_loss_limit_paise {
+                if st.daily_pnl_paise <= -limit {
+                    return Err(ExecutionError::new(
+                        "PL0608",
+                        ABI_ERR_PERMISSION_DENIED,
+                        "daily loss limit reached; entries blocked",
+                    ));
+                }
+            }
+        }
+        if is_reduce_only {
+            if let Some(new_qty) = changes.quantity {
+                let capacity = Self::reduce_only_capacity_locked(
+                    &st,
+                    &order_symbol,
+                    order_side,
+                    Some(intent_id),
+                );
+                if capacity <= 0 || new_qty > capacity {
+                    return Err(ExecutionError::new(
+                        "PL0608",
+                        ABI_ERR_PERMISSION_DENIED,
+                        "reduce_only order would increase or open a position",
+                    ));
+                }
+            }
+        }
+        let order = st.orders.get_mut(&intent_id).unwrap();
         if let Some(q) = changes.quantity {
             order.quantity = q;
         }
@@ -1442,6 +1492,11 @@ impl ExecutionService {
         raw: &RawOrderModify,
         mode: RunMode,
     ) -> Result<(), ExecutionError> {
+        let plugin_lock = {
+            let mut locks = self.submit_locks.lock().unwrap();
+            Arc::clone(locks.entry(plugin_id.to_string()).or_default())
+        };
+        let _guard = plugin_lock.lock().unwrap();
         let res = (|| {
             if mode == RunMode::Backtest && backtest_support == BacktestSupport::None {
                 return Err(ExecutionError::new(
@@ -1470,6 +1525,13 @@ impl ExecutionService {
                     "PL0609",
                     ABI_ERR_NOT_FOUND,
                     "order is not modifiable",
+                ));
+            }
+            if self.kill_switch_requested.load(Ordering::SeqCst) && !reduce_only {
+                return Err(ExecutionError::new(
+                    "PL0611",
+                    ABI_ERR_PERMISSION_DENIED,
+                    "kill switch active",
                 ));
             }
             let tick = self.trader.tick_size(&symbol);
@@ -1515,6 +1577,51 @@ impl ExecutionService {
                 }
                 None => None,
             };
+            let now_ms = self.clock.now_ms();
+            {
+                let mut pmap = self.plugins.lock().unwrap();
+                let pst = pmap.entry(plugin_id.to_string()).or_default();
+                if (pst.kill_switch_active || pst.paused) && !reduce_only {
+                    return Err(ExecutionError::new(
+                        "PL0611",
+                        ABI_ERR_PERMISSION_DENIED,
+                        if pst.kill_switch_active {
+                            "kill switch active"
+                        } else {
+                            "plugin execution is paused"
+                        },
+                    ));
+                }
+                if pst.disabled {
+                    return Err(ExecutionError::new(
+                        "PL0610",
+                        ABI_ERR_PERMISSION_DENIED,
+                        "plugin execution is disabled",
+                    ));
+                }
+                if let Some(limit) = pst.daily_loss_limit_paise {
+                    let pnl = self.trader.attributed_pnl_paise(plugin_id);
+                    if pnl <= -limit {
+                        pst.disabled = true;
+                        self.trader.cancel_all_for_plugin(plugin_id);
+                        if cap.on_fault == FaultAction::Flatten {
+                            pst.flattened = true;
+                            self.trader.flatten_all();
+                        }
+                        self.audit.record(
+                            plugin_id,
+                            "daily_loss_breach",
+                            ABI_ERR_PERMISSION_DENIED,
+                            format!("pnl={pnl} limit=-{limit} on_fault={:?}", cap.on_fault),
+                        );
+                        return Err(ExecutionError::new(
+                            "PL0610",
+                            ABI_ERR_PERMISSION_DENIED,
+                            "plugin daily loss limit reached",
+                        ));
+                    }
+                }
+            }
             if !reduce_only {
                 let eff_qty = quantity.unwrap_or(cur_qty);
                 if eff_qty as u64 > cap.max_order_qty {
@@ -1538,6 +1645,25 @@ impl ExecutionService {
                             "notional exceeds max_notional_paise",
                         ));
                     }
+                }
+            }
+            {
+                let mut pmap = self.plugins.lock().unwrap();
+                let pst = pmap.entry(plugin_id.to_string()).or_default();
+                let ok = if reduce_only {
+                    let generous = cap
+                        .max_orders_per_min
+                        .saturating_mul(REDUCE_ONLY_BURST_MULTIPLIER);
+                    pst.reduce_bucket.try_take(now_ms, generous.max(1))
+                } else {
+                    pst.entry_bucket.try_take(now_ms, cap.max_orders_per_min)
+                };
+                if !ok {
+                    return Err(ExecutionError::new(
+                        "PL0604",
+                        ABI_ERR_RATE_LIMITED,
+                        "plugin orders_per_min cap exceeded",
+                    ));
                 }
             }
             self.trader.modify(
@@ -1582,5 +1708,315 @@ fn parse_strict_i64(v: &serde_json::Value, field: &str) -> Result<i64, Execution
             ABI_ERR_INVALID_ARG,
             format!("{field} must be a JSON integer"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cap(max_orders_per_min: u32) -> ExecuteCap {
+        ExecuteCap {
+            max_order_qty: 100,
+            max_notional_paise: 100_000_000,
+            max_orders_per_min,
+            max_open_orders: 10,
+            symbols: vec!["INFY".into()],
+            on_fault: FaultAction::AlertOnly,
+        }
+    }
+
+    fn limit_intent(side: &str, qty: i64, price: i64, reduce_only: bool) -> RawOrderIntent {
+        RawOrderIntent {
+            symbol: "INFY".into(),
+            side: side.into(),
+            quantity: serde_json::json!(qty),
+            order_type: "LIMIT".into(),
+            price_paise: Some(serde_json::json!(price)),
+            trigger_paise: None,
+            product: "MIS".into(),
+            client_id: None,
+            reduce_only,
+            strategy_id: None,
+        }
+    }
+
+    fn modify_qty(qty: i64) -> RawOrderModify {
+        RawOrderModify {
+            quantity: Some(serde_json::json!(qty)),
+            price_paise: None,
+            trigger_paise: None,
+            strategy_id: None,
+        }
+    }
+
+    #[test]
+    fn order_modify_enforces_reduce_only_capacity() {
+        let trader = TraderStateHandle::default();
+        trader.set_last_price("INFY", 150_000);
+        trader.set_tick_size("INFY", 5);
+        trader.set_position("INFY", 10, 150_000);
+        let svc = ExecutionService::new(
+            trader.clone(),
+            AuditLog::new(),
+            HostClock::deterministic(RunMode::Paper, 1_000),
+        );
+        let cap = test_cap(20);
+
+        let ro1 = svc
+            .order_submit(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                &limit_intent("SELL", 4, 151_000, true),
+                RunMode::Paper,
+            )
+            .unwrap();
+        let ro2 = svc
+            .order_submit(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                &limit_intent("SELL", 3, 152_000, true),
+                RunMode::Paper,
+            )
+            .unwrap();
+
+        // Remaining capacity for ro1 excluding itself is 10 - 3 = 7.
+        assert!(svc
+            .order_modify(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                ro1,
+                &modify_qty(7),
+                RunMode::Paper,
+            )
+            .is_ok());
+        assert_eq!(
+            svc.order_modify(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                ro1,
+                &modify_qty(8),
+                RunMode::Paper,
+            )
+            .unwrap_err()
+            .code,
+            "PL0608"
+        );
+        // Existing quantity must remain unchanged after rejection.
+        let (_, _, qty_after, _, _, _) = trader.get_order_modify_context(ro1).unwrap();
+        assert_eq!(qty_after, 7);
+
+        // ro2 can only go up to 10 - 7 = 3.
+        assert_eq!(
+            svc.order_modify(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                ro2,
+                &modify_qty(4),
+                RunMode::Paper,
+            )
+            .unwrap_err()
+            .code,
+            "PL0608"
+        );
+    }
+
+    #[test]
+    fn order_modify_enforces_kill_switch_pause_daily_loss_and_rate_limit() {
+        let trader = TraderStateHandle::default();
+        trader.set_last_price("INFY", 150_000);
+        trader.set_tick_size("INFY", 5);
+        trader.set_position("INFY", 10, 150_000);
+        let svc = ExecutionService::new(
+            trader.clone(),
+            AuditLog::new(),
+            HostClock::deterministic(RunMode::Paper, 1_000),
+        );
+        let cap = test_cap(20);
+
+        let entry_id = svc
+            .order_submit(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                &limit_intent("BUY", 2, 149_000, false),
+                RunMode::Paper,
+            )
+            .unwrap();
+        let ro_id = svc
+            .order_submit(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                &limit_intent("SELL", 5, 151_000, true),
+                RunMode::Paper,
+            )
+            .unwrap();
+
+        // Global kill switch blocks non-reduce-only modify, still allows reduce_only within capacity.
+        svc.trigger_kill_switch(None);
+        assert_eq!(
+            svc.order_modify(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                entry_id,
+                &modify_qty(1),
+                RunMode::Paper,
+            )
+            .unwrap_err()
+            .code,
+            "PL0611"
+        );
+        assert!(svc
+            .order_modify(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                ro_id,
+                &modify_qty(4),
+                RunMode::Paper,
+            )
+            .is_ok());
+        svc.kill_switch_requested.store(false, Ordering::SeqCst);
+        trader.set_kill_switch(false);
+
+        // Global daily loss limit blocks non-reduce-only modify.
+        trader.set_daily_loss_limit(10_000);
+        trader.add_realized_pnl(-15_000);
+        assert_eq!(
+            svc.order_modify(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                entry_id,
+                &modify_qty(1),
+                RunMode::Paper,
+            )
+            .unwrap_err()
+            .code,
+            "PL0608"
+        );
+        trader.add_realized_pnl(15_000);
+
+        // Plugin pause blocks non-reduce-only modify (on a fresh open order since pause cancels).
+        let entry2 = svc
+            .order_submit(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                &limit_intent("BUY", 2, 149_000, false),
+                RunMode::Paper,
+            )
+            .unwrap();
+        svc.plugins
+            .lock()
+            .unwrap()
+            .entry("p1".into())
+            .or_default()
+            .paused = true;
+        assert_eq!(
+            svc.order_modify(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                entry2,
+                &modify_qty(1),
+                RunMode::Paper,
+            )
+            .unwrap_err()
+            .code,
+            "PL0611"
+        );
+        svc.resume_plugin("p1");
+
+        // Plugin daily loss breach disables plugin and blocks modify with PL0610.
+        let buy = RawOrderIntent {
+            symbol: "INFY".into(),
+            side: "BUY".into(),
+            quantity: serde_json::json!(1),
+            order_type: "MARKET".into(),
+            price_paise: None,
+            trigger_paise: None,
+            product: "MIS".into(),
+            client_id: None,
+            reduce_only: false,
+            strategy_id: None,
+        };
+        let sell = RawOrderIntent {
+            side: "SELL".into(),
+            ..buy.clone()
+        };
+        svc.order_submit("p1", &cap, BacktestSupport::Full, &buy, RunMode::Paper)
+            .unwrap();
+        trader.set_last_price("INFY", 140_000);
+        svc.order_submit("p1", &cap, BacktestSupport::Full, &sell, RunMode::Paper)
+            .unwrap();
+        svc.set_plugin_daily_loss_limit("p1", 1_000);
+        assert_eq!(
+            svc.order_modify(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                entry2,
+                &modify_qty(1),
+                RunMode::Paper,
+            )
+            .unwrap_err()
+            .code,
+            "PL0610"
+        );
+        assert!(svc.is_plugin_disabled("p1"));
+    }
+
+    #[test]
+    fn order_modify_enforces_rate_limit() {
+        let trader = TraderStateHandle::default();
+        trader.set_last_price("INFY", 150_000);
+        trader.set_tick_size("INFY", 5);
+        let svc = ExecutionService::new(
+            trader,
+            AuditLog::new(),
+            HostClock::deterministic(RunMode::Paper, 1_000),
+        );
+        let cap = test_cap(2);
+
+        let id = svc
+            .order_submit(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                &limit_intent("BUY", 2, 149_000, false),
+                RunMode::Paper,
+            )
+            .unwrap();
+        assert!(svc
+            .order_modify(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                id,
+                &modify_qty(3),
+                RunMode::Paper,
+            )
+            .is_ok());
+        assert_eq!(
+            svc.order_modify(
+                "p1",
+                &cap,
+                BacktestSupport::Full,
+                id,
+                &modify_qty(4),
+                RunMode::Paper,
+            )
+            .unwrap_err()
+            .code,
+            "PL0604"
+        );
     }
 }
