@@ -358,25 +358,76 @@ impl DhanExecutionPort {
 
     /// Cancel order according to Section 3:
     /// Cancel is a request; result arrives as an event.
+    /// Never sends a placeholder `"UNKNOWN"` order id; attempts correlation lookup when absent.
     pub fn cancel_order_request(&mut self, local_id: &str) -> Result<(), String> {
-        let tracker = self
-            .local_orders
-            .get(local_id)
-            .ok_or_else(|| format!("unknown local order id: {local_id}"))?;
+        let (cid, valid_dhan_id) = {
+            let tracker = self
+                .local_orders
+                .get(local_id)
+                .ok_or_else(|| format!("unknown local order id: {local_id}"))?;
 
-        if tracker.state.is_terminal() {
-            return Ok(()); // Absorbs late cancel
+            if tracker.state.is_terminal() {
+                return Ok(()); // Absorbs late cancel
+            }
+
+            let dhan_id = tracker
+                .dhan_order_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && *id != "UNKNOWN")
+                .map(str::to_string);
+            (tracker.correlation_id.clone(), dhan_id)
+        };
+
+        if let Some(dhan_id) = valid_dhan_id {
+            self.queue.enqueue_cancel(local_id.to_string(), dhan_id);
+            return Ok(());
         }
 
-        let dhan_id = tracker
-            .dhan_order_id
-            .clone()
-            .unwrap_or_else(|| "UNKNOWN".into());
+        if self.client.mode_config().mode == crate::exec::types::ExecutionMode::Dry {
+            return Err(format!(
+                "cancel pending: broker order id not yet assigned for '{local_id}'"
+            ));
+        }
 
-        self.queue
-            .enqueue_cancel(local_id.to_string(), dhan_id);
+        // Resolve the real broker order id via correlation lookup before sending DELETE.
+        let client = self.client.clone();
+        let lookup = Self::run_future(&self.rt, async {
+            client.get_order_by_correlation(&cid).await
+        });
 
-        Ok(())
+        match lookup {
+            Ok(Some(update)) => {
+                self.apply_update(&update);
+                let tracker = self
+                    .local_orders
+                    .get(local_id)
+                    .ok_or_else(|| format!("unknown local order id: {local_id}"))?;
+                if tracker.state.is_terminal() {
+                    return Ok(());
+                }
+                if let Some(resolved_id) = tracker
+                    .dhan_order_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty() && *id != "UNKNOWN")
+                    .map(str::to_string)
+                {
+                    self.queue.enqueue_cancel(local_id.to_string(), resolved_id);
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "cancel deferred: broker order id still unavailable for '{local_id}' (correlation_id='{cid}')"
+                    ))
+                }
+            }
+            Ok(None) => Err(format!(
+                "cancel pending: broker order id not yet assigned for '{local_id}' (correlation_id='{cid}')"
+            )),
+            Err(e) => Err(format!(
+                "cancel deferred: failed resolving broker order id for '{local_id}' by correlation_id '{cid}': {e}"
+            )),
+        }
     }
 
     /// Reconcile any throttled order submissions whose backoff has elapsed.
@@ -724,11 +775,18 @@ impl DhanExecutionPort {
                     local_id,
                     dhan_order_id,
                 } => {
+                    let trimmed_id = dhan_order_id.trim();
+                    if trimmed_id.is_empty() || trimmed_id == "UNKNOWN" {
+                        eprintln!(
+                            "WARNING: refusing to send cancel with invalid broker order id '{dhan_order_id}' for local_id='{local_id}'"
+                        );
+                        continue;
+                    }
                     let is_dry =
                         self.client.mode_config().mode == crate::exec::types::ExecutionMode::Dry;
                     let client = self.client.clone();
                     let res = Self::run_future(&self.rt, async {
-                        client.cancel_order(&dhan_order_id).await
+                        client.cancel_order(trimmed_id).await
                     });
 
                     match res {
@@ -1920,5 +1978,95 @@ mod tests {
             .iter()
             .any(|e| matches!(e, ExecEvent::Halt { reason } if reason.contains("corrupt"))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cancel_without_dhan_order_id_never_sends_unknown_or_poisons_order() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let delete_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let delete_paths_srv = Arc::clone(&delete_paths);
+        let return_order = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let return_order_srv = Arc::clone(&return_order);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("DELETE /v2/orders/") {
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    delete_paths_srv.lock().unwrap().push(path);
+                    (200, r#"{"orderStatus":"CANCELLED"}"#)
+                } else if first_line.starts_with("GET /v2/orders/external/") {
+                    if return_order_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                        (
+                            200,
+                            r#"{"orderId":"DH-RES-99","correlationId":"AMLN-CANC-0001","orderStatus":"PENDING","quantity":10,"filledQty":0,"remainingQuantity":10}"#,
+                        )
+                    } else {
+                        (404, "{}")
+                    }
+                } else {
+                    (200, "[]")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let cfg = DhanExecutionPortConfig {
+            client_id: "1000000000".into(),
+            mode_config: ModeConfig {
+                mode: ExecutionMode::Sandbox,
+                base_url: format!("http://{addr}/v2"),
+                token: Some("tok".into()),
+                live_trading_acknowledged: false,
+            },
+            risk_config: RiskRailsConfig::default(),
+            wal_path: None,
+            tick_sizes_paise: BTreeMap::new(),
+            run_tag: "CANC".into(),
+            exit_replace_config: ExitReplaceConfig::default(),
+        };
+        let mut port = DhanExecutionPort::new(cfg).unwrap();
+        let req = OrderRequest {
+            local_id: "C-NO-ID".into(),
+            security_id: "1333".into(),
+            side: Side::Buy,
+            quantity: 10,
+            kind: OrderKind::Limit { price_paise: 10000 },
+            intent: OrderIntent::Entry,
+            local_seq: 1,
+        };
+        port.submit_order(req).unwrap();
+        // Simulate the in-flight window after POST /orders was popped but before orderId arrived.
+        let _ = port.queue.pop_next();
+
+        // Case 1: correlation lookup returns 404 -> no DELETE /UNKNOWN, order stays Submitting, entries unlocked.
+        let err = port.cancel_order_request("C-NO-ID").unwrap_err();
+        assert!(err.contains("not yet assigned"), "unexpected err: {err}");
+        port.process_queue_step();
+        assert!(delete_paths.lock().unwrap().is_empty());
+        assert_eq!(port.local_orders()["C-NO-ID"].state, OrderState::Submitting);
+        assert!(!port.risk().is_entries_locked());
+
+        // Case 2: correlation lookup resolves DH-RES-99 -> DELETE /v2/orders/DH-RES-99 sent.
+        return_order.store(true, std::sync::atomic::Ordering::SeqCst);
+        port.cancel_order_request("C-NO-ID").unwrap();
+        port.process_queue_step();
+        let deletes = delete_paths.lock().unwrap();
+        assert_eq!(deletes.len(), 1);
+        assert_eq!(deletes[0], "/v2/orders/DH-RES-99");
     }
 }
