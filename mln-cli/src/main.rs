@@ -27,6 +27,78 @@ fn read_file(path: &str) -> String {
     }
 }
 
+fn parse_finite_f64(raw: &str, line_no: usize, field: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    let v = trimmed
+        .parse::<f64>()
+        .map_err(|e| format!("line {line_no}: invalid {field} `{trimmed}`: {e}"))?;
+    if !v.is_finite() {
+        return Err(format!("line {line_no}: non-finite {field} `{trimmed}`"));
+    }
+    Ok(v)
+}
+
+fn is_csv_header(line: &str) -> bool {
+    let first_col = line.split(',').next().unwrap_or("").trim();
+    matches!(
+        first_col.to_ascii_lowercase().as_str(),
+        "ts" | "timestamp" | "time" | "datetime" | "date"
+    )
+}
+
+fn parse_csv_bars(raw: &str) -> Result<Vec<Bar>, String> {
+    let mut out_bars = Vec::new();
+    let mut seen_first_non_empty = false;
+    for (ln, line) in raw.lines().enumerate() {
+        let line_no = ln + 1;
+        let line = if ln == 0 {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        } else {
+            line
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !seen_first_non_empty {
+            seen_first_non_empty = true;
+            if is_csv_header(line) {
+                continue;
+            }
+        }
+        let mut cols = line.split(',');
+        let ts_raw = cols
+            .next()
+            .ok_or_else(|| format!("line {line_no}: expected at least 6 CSV columns, got 0"))?;
+        let open_raw = cols
+            .next()
+            .ok_or_else(|| format!("line {line_no}: expected at least 6 CSV columns, got 1"))?;
+        let high_raw = cols
+            .next()
+            .ok_or_else(|| format!("line {line_no}: expected at least 6 CSV columns, got 2"))?;
+        let low_raw = cols
+            .next()
+            .ok_or_else(|| format!("line {line_no}: expected at least 6 CSV columns, got 3"))?;
+        let close_raw = cols
+            .next()
+            .ok_or_else(|| format!("line {line_no}: expected at least 6 CSV columns, got 4"))?;
+        let vol_raw = cols
+            .next()
+            .ok_or_else(|| format!("line {line_no}: expected at least 6 CSV columns, got 5"))?;
+
+        let ts_trimmed = ts_raw.trim();
+        let ts: i64 = ts_trimmed
+            .parse()
+            .map_err(|e| format!("line {line_no}: invalid timestamp `{ts_trimmed}`: {e}"))?;
+        let open = parse_finite_f64(open_raw, line_no, "open")?;
+        let high = parse_finite_f64(high_raw, line_no, "high")?;
+        let low = parse_finite_f64(low_raw, line_no, "low")?;
+        let close = parse_finite_f64(close_raw, line_no, "close")?;
+        let volume = parse_finite_f64(vol_raw, line_no, "volume")?;
+        out_bars.push(Bar::new(ts, open, high, low, close, volume));
+    }
+    Ok(out_bars)
+}
+
 fn write_output_csv(path: &str, bars: &[Bar], out: &[BarOutput]) -> io::Result<()> {
     let f = fs::File::create(path)?;
     let mut w = io::BufWriter::new(f);
@@ -113,27 +185,13 @@ fn main() {
             let t_load = std::time::Instant::now();
             let bars: Vec<Bar> = if let Some(ref cp) = csv_path {
                 let raw = read_file(cp);
-                let mut out_bars = Vec::new();
-                for (ln, line) in raw.lines().enumerate() {
-                    if ln == 0 && (line.starts_with("ts,") || line.starts_with("timestamp,")) {
-                        continue;
+                match parse_csv_bars(&raw) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("error parsing `{cp}`: {e}");
+                        process::exit(2);
                     }
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let cols: Vec<&str> = line.split(',').collect();
-                    if cols.len() < 6 {
-                        continue;
-                    }
-                    let ts: i64 = cols[0].trim().parse().unwrap_or(0);
-                    let open: f64 = cols[1].trim().parse().unwrap_or(f64::NAN);
-                    let high: f64 = cols[2].trim().parse().unwrap_or(f64::NAN);
-                    let low: f64 = cols[3].trim().parse().unwrap_or(f64::NAN);
-                    let close: f64 = cols[4].trim().parse().unwrap_or(f64::NAN);
-                    let volume: f64 = cols[5].trim().parse().unwrap_or(0.0);
-                    out_bars.push(Bar::new(ts, open, high, low, close, volume));
                 }
-                out_bars
             } else {
                 (0..10)
                     .map(|idx| Bar {
@@ -241,5 +299,38 @@ fn main() {
             print_usage();
             process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_csv_bars_handles_bom_and_case_insensitive_header() {
+        let csv = "\u{feff}Timestamp,Open,High,Low,Close,Volume\n1700000000,10,12,9,11,500\n\n1700000060,11,13,10,12,600\n";
+        let bars = parse_csv_bars(csv).unwrap();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].timestamp, 1_700_000_000);
+        assert_eq!(bars[1].volume, 600.0);
+    }
+
+    #[test]
+    fn parse_csv_bars_rejects_short_rows_and_bad_fields_with_line_numbers() {
+        let short = "ts,open,high,low,close,volume\n100,1,2,3\n";
+        let err_short = parse_csv_bars(short).unwrap_err();
+        assert!(err_short.contains("line 2"), "{err_short}");
+
+        let bad_ts = "ts,open,high,low,close,volume\nnot_a_ts,1,2,0,1.5,10\n";
+        let err_ts = parse_csv_bars(bad_ts).unwrap_err();
+        assert!(err_ts.contains("line 2") && err_ts.contains("timestamp"), "{err_ts}");
+
+        let bad_vol = "ts,open,high,low,close,volume\n100,1,2,0,1.5,abc\n";
+        let err_vol = parse_csv_bars(bad_vol).unwrap_err();
+        assert!(err_vol.contains("line 2") && err_vol.contains("volume"), "{err_vol}");
+
+        let nan_close = "ts,open,high,low,close,volume\n100,1,2,0,NaN,10\n";
+        let err_nan = parse_csv_bars(nan_close).unwrap_err();
+        assert!(err_nan.contains("line 2") && err_nan.contains("close"), "{err_nan}");
     }
 }
