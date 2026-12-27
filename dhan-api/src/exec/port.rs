@@ -70,6 +70,23 @@ pub struct DhanExecutionPortConfig {
     pub exit_replace_config: ExitReplaceConfig,
 }
 
+const THROTTLE_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const THROTTLE_MAX_BACKOFF: Duration = Duration::from_secs(30);
+const THROTTLE_MAX_RETRIES: u32 = 5;
+
+struct PendingThrottleRetry {
+    req: OrderRequest,
+    correlation_id: String,
+    attempts: u32,
+    retry_after: Instant,
+}
+
+fn throttle_backoff_for_attempt(attempt: u32) -> Duration {
+    let exp = attempt.saturating_sub(1).min(5);
+    let secs = (1u64 << exp).min(THROTTLE_MAX_BACKOFF.as_secs());
+    Duration::from_secs(secs.max(THROTTLE_INITIAL_BACKOFF.as_secs()))
+}
+
 pub struct DhanExecutionPort {
     client: DhanTradingClient,
     correlation_gen: CorrelationGenerator,
@@ -84,6 +101,9 @@ pub struct DhanExecutionPort {
     pending_safety_events: VecDeque<ExecEvent>,
     acked_orders: std::collections::BTreeSet<LocalOrderId>,
     emitted_fill_qtys: BTreeMap<LocalOrderId, u64>,
+    pending_throttle_retries: VecDeque<PendingThrottleRetry>,
+    throttle_attempts: BTreeMap<LocalOrderId, u32>,
+    queue_backoff_until: Option<Instant>,
     exit_replace_config: ExitReplaceConfig,
     active_exit_loops: BTreeMap<String, ActiveExitLoop>,
     seq_counter: u64,
@@ -131,6 +151,9 @@ impl DhanExecutionPort {
             pending_safety_events: VecDeque::new(),
             acked_orders: std::collections::BTreeSet::new(),
             emitted_fill_qtys: BTreeMap::new(),
+            pending_throttle_retries: VecDeque::new(),
+            throttle_attempts: BTreeMap::new(),
+            queue_backoff_until: None,
             exit_replace_config: config.exit_replace_config,
             active_exit_loops: BTreeMap::new(),
             seq_counter: 0,
@@ -308,8 +331,141 @@ impl DhanExecutionPort {
         Ok(())
     }
 
+    /// Reconcile any throttled order submissions whose backoff has elapsed.
+    /// Always checks broker state by correlation ID before allowing a resend.
+    fn process_throttle_retries(&mut self) {
+        let count = self.pending_throttle_retries.len();
+        let now = Instant::now();
+        for _ in 0..count {
+            let Some(mut item) = self.pending_throttle_retries.pop_front() else {
+                break;
+            };
+            if !self
+                .local_orders
+                .get(&item.req.local_id)
+                .is_some_and(|t| !t.state.is_terminal())
+            {
+                self.throttle_attempts.remove(&item.req.local_id);
+                continue;
+            }
+            if now < item.retry_after {
+                self.pending_throttle_retries.push_back(item);
+                continue;
+            }
+
+            let client = self.client.clone();
+            let cid = item.correlation_id.clone();
+            let lookup = Self::run_future(&self.rt, async {
+                client.get_order_by_correlation(&cid).await
+            });
+
+            match lookup {
+                Ok(Some(update)) => {
+                    // Broker already accepted the order; never resend.
+                    self.throttle_attempts.remove(&item.req.local_id);
+                    self.apply_update(&update);
+                }
+                Ok(None) => {
+                    // Broker confirmed no order exists for this correlation ID; safe to re-enqueue.
+                    if let Err(err_msg) = self.queue.enqueue_place(item.req.clone()) {
+                        self.throttle_attempts.remove(&item.req.local_id);
+                        if let Some(tracker) = self.local_orders.get_mut(&item.req.local_id) {
+                            tracker.state = OrderState::Rejected;
+                            let _ = self.wal.append(tracker);
+                        }
+                        self.outgoing_events.push_back(ExecEvent::Rejected {
+                            local_id: item.req.local_id.clone(),
+                            reason: format!("throttle retry rejected on re-enqueue: {err_msg}"),
+                            error_class: ErrorClass::Throttle,
+                        });
+                        if item.req.intent == OrderIntent::Exit {
+                            if let Some(exit_loop) =
+                                self.active_exit_loops.get_mut(&item.req.security_id)
+                            {
+                                if exit_loop.current_local_id == item.req.local_id {
+                                    exit_loop.phase = ExitLoopPhase::Terminal;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(crate::exec::rest::ExecRestError::Throttle(msg)) => {
+                    if item.attempts >= THROTTLE_MAX_RETRIES {
+                        self.throttle_attempts.remove(&item.req.local_id);
+                        if let Some(tracker) = self.local_orders.get_mut(&item.req.local_id) {
+                            tracker.state = OrderState::Unknown;
+                            let _ = self.wal.append(tracker);
+                        }
+                        self.outgoing_events.push_back(ExecEvent::Unknown {
+                            local_id: item.req.local_id.clone(),
+                            reason: format!(
+                                "throttle correlation lookup exhausted after {} attempts: {msg}",
+                                item.attempts
+                            ),
+                        });
+                        if item.req.intent == OrderIntent::Exit {
+                            if let Some(exit_loop) =
+                                self.active_exit_loops.get_mut(&item.req.security_id)
+                            {
+                                if exit_loop.current_local_id == item.req.local_id
+                                    && exit_loop.phase == ExitLoopPhase::AwaitingPending
+                                {
+                                    exit_loop.phase = ExitLoopPhase::Reconciling;
+                                }
+                            }
+                        }
+                    } else {
+                        item.attempts += 1;
+                        self.throttle_attempts
+                            .insert(item.req.local_id.clone(), item.attempts);
+                        let backoff = throttle_backoff_for_attempt(item.attempts);
+                        let until = Instant::now() + backoff;
+                        self.queue_backoff_until = Some(
+                            self.queue_backoff_until
+                                .map_or(until, |prev| prev.max(until)),
+                        );
+                        item.retry_after = until;
+                        self.pending_throttle_retries.push_back(item);
+                    }
+                }
+                Err(other) => {
+                    // Never resend blindly when correlation lookup failed.
+                    self.throttle_attempts.remove(&item.req.local_id);
+                    if let Some(tracker) = self.local_orders.get_mut(&item.req.local_id) {
+                        tracker.state = OrderState::Unknown;
+                        let _ = self.wal.append(tracker);
+                    }
+                    self.outgoing_events.push_back(ExecEvent::Unknown {
+                        local_id: item.req.local_id.clone(),
+                        reason: format!("throttle correlation lookup failed: {other}"),
+                    });
+                    if item.req.intent == OrderIntent::Exit {
+                        if let Some(exit_loop) =
+                            self.active_exit_loops.get_mut(&item.req.security_id)
+                        {
+                            if exit_loop.current_local_id == item.req.local_id
+                                && exit_loop.phase == ExitLoopPhase::AwaitingPending
+                            {
+                                exit_loop.phase = ExitLoopPhase::Reconciling;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Process ready items from the prioritized rate-limited submission queue.
     pub fn process_queue_step(&mut self) {
+        self.process_throttle_retries();
+        if self
+            .queue_backoff_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        self.queue_backoff_until = None;
+
         while !self.queue.is_empty() && self.queue.try_acquire_token() {
             let Some(action) = self.queue.pop_next() else {
                 break;
@@ -338,6 +494,7 @@ impl DhanExecutionPort {
 
                     match res {
                         Ok(resp) => {
+                            self.throttle_attempts.remove(&req.local_id);
                             if let Some(tracker) = self.local_orders.get_mut(&req.local_id) {
                                 let sub_ev = tracker.mark_submitted(Some(resp.order_id));
                                 let _ = self.wal.append(tracker);
@@ -345,6 +502,7 @@ impl DhanExecutionPort {
                             }
                         }
                         Err(crate::exec::rest::ExecRestError::Auth(msg)) => {
+                            self.throttle_attempts.remove(&req.local_id);
                             if let Some(tracker) = self.local_orders.get_mut(&req.local_id) {
                                 tracker.state = OrderState::Rejected;
                                 let _ = self.wal.append(tracker);
@@ -365,6 +523,7 @@ impl DhanExecutionPort {
                             }
                         }
                         Err(crate::exec::rest::ExecRestError::Rejected { class, message, .. }) => {
+                            self.throttle_attempts.remove(&req.local_id);
                             if let Some(tracker) = self.local_orders.get_mut(&req.local_id) {
                                 tracker.state = OrderState::Rejected;
                                 let _ = self.wal.append(tracker);
@@ -390,12 +549,59 @@ impl DhanExecutionPort {
                                 }
                             }
                         }
-                        Err(crate::exec::rest::ExecRestError::Throttle(_)) => {
-                            // Requeue throttled order
-                            let _ = self.queue.enqueue_place(req);
+                        Err(crate::exec::rest::ExecRestError::Throttle(msg)) => {
+                            // Never blindly re-enqueue POST /orders: back off >= 1s and
+                            // reconcile by correlation ID before resending.
+                            let attempts = {
+                                let entry = self
+                                    .throttle_attempts
+                                    .entry(req.local_id.clone())
+                                    .and_modify(|a| *a += 1)
+                                    .or_insert(1);
+                                *entry
+                            };
+                            if attempts > THROTTLE_MAX_RETRIES {
+                                self.throttle_attempts.remove(&req.local_id);
+                                if let Some(tracker) = self.local_orders.get_mut(&req.local_id) {
+                                    tracker.state = OrderState::Unknown;
+                                    let _ = self.wal.append(tracker);
+                                }
+                                self.outgoing_events.push_back(ExecEvent::Unknown {
+                                    local_id: req.local_id.clone(),
+                                    reason: format!(
+                                        "order throttled beyond {} retries: {msg}",
+                                        THROTTLE_MAX_RETRIES
+                                    ),
+                                });
+                                if req.intent == OrderIntent::Exit {
+                                    if let Some(exit_loop) =
+                                        self.active_exit_loops.get_mut(&req.security_id)
+                                    {
+                                        if exit_loop.current_local_id == req.local_id
+                                            && exit_loop.phase == ExitLoopPhase::AwaitingPending
+                                        {
+                                            exit_loop.phase = ExitLoopPhase::Reconciling;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let backoff = throttle_backoff_for_attempt(attempts);
+                                let until = Instant::now() + backoff;
+                                self.queue_backoff_until = Some(
+                                    self.queue_backoff_until
+                                        .map_or(until, |prev| prev.max(until)),
+                                );
+                                self.pending_throttle_retries.push_back(PendingThrottleRetry {
+                                    req,
+                                    correlation_id,
+                                    attempts,
+                                    retry_after: until,
+                                });
+                            }
                             break;
                         }
                         Err(other) => {
+                            self.throttle_attempts.remove(&req.local_id);
                             if let Some(tracker) = self.local_orders.get_mut(&req.local_id) {
                                 tracker.state = OrderState::Unknown;
                                 let _ = self.wal.append(tracker);
@@ -1231,5 +1437,181 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains(secret), "Debug leaked token: {dbg}");
         assert!(dbg.contains("[REDACTED]"), "Debug missing [REDACTED]: {dbg}");
+    }
+
+    #[test]
+    fn test_throttle_backs_off_and_reconciles_by_correlation_before_resend() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_srv = Arc::clone(&post_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.starts_with("POST /v2/orders") {
+                    post_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    (
+                        429,
+                        r#"{"errorCode":"DH-904","errorMessage":"rate limited"}"#,
+                    )
+                } else if req.starts_with("GET /v2/orders/external/") {
+                    // Simulate broker already accepting the order on correlation lookup.
+                    let cid = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .trim_start_matches("/v2/orders/external/");
+                    let json = format!(
+                        r#"{{"orderId":"DH-THROT-1","correlationId":"{cid}","orderStatus":"PENDING","quantity":10,"filledQty":0,"remainingQuantity":10}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    continue;
+                } else {
+                    (200, "[]")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let cfg = DhanExecutionPortConfig {
+            client_id: "1000000000".into(),
+            mode_config: ModeConfig {
+                mode: ExecutionMode::Sandbox,
+                base_url: format!("http://{addr}/v2"),
+                token: Some("tok".into()),
+                live_trading_acknowledged: false,
+            },
+            risk_config: RiskRailsConfig::default(),
+            wal_path: None,
+            tick_sizes_paise: BTreeMap::new(),
+            run_tag: "THROT".into(),
+            exit_replace_config: ExitReplaceConfig::default(),
+        };
+        let mut port = DhanExecutionPort::new(cfg).unwrap();
+        let req = OrderRequest {
+            local_id: "T-1".into(),
+            security_id: "1333".into(),
+            side: Side::Buy,
+            quantity: 10,
+            kind: OrderKind::Market,
+            intent: OrderIntent::Entry,
+            local_seq: 1,
+        };
+        port.submit_order(req).unwrap();
+        port.process_queue_step();
+
+        // Must NOT blindly re-enqueue; must schedule >= 1s backoff.
+        assert!(port.queue.is_empty());
+        assert_eq!(port.pending_throttle_retries.len(), 1);
+        assert!(port.queue_backoff_until.is_some());
+        assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+
+        // Immediate retry before backoff elapses must not hit POST /orders.
+        port.process_queue_step();
+        assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+
+        // Once backoff elapses, correlation lookup resolves existing order without resending.
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        port.pending_throttle_retries[0].retry_after = past;
+        port.queue_backoff_until = None;
+        port.process_queue_step();
+        assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(port.local_orders()["T-1"].state, OrderState::Open);
+        assert_eq!(
+            port.local_orders()["T-1"].dhan_order_id.as_deref(),
+            Some("DH-THROT-1")
+        );
+    }
+
+    #[test]
+    fn test_throttle_reenqueue_daily_cap_marks_rejected_not_stuck_submitting() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.starts_with("POST /v2/orders") {
+                    (429, r#"{"errorCode":"DH-904","errorMessage":"throttled"}"#)
+                } else if req.starts_with("GET /v2/orders/external/") {
+                    (404, "{}")
+                } else {
+                    (200, "[]")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let cfg = DhanExecutionPortConfig {
+            client_id: "1000000000".into(),
+            mode_config: ModeConfig {
+                mode: ExecutionMode::Sandbox,
+                base_url: format!("http://{addr}/v2"),
+                token: Some("tok".into()),
+                live_trading_acknowledged: false,
+            },
+            risk_config: RiskRailsConfig::default(),
+            wal_path: None,
+            tick_sizes_paise: BTreeMap::new(),
+            run_tag: "THROTCAP".into(),
+            exit_replace_config: ExitReplaceConfig::default(),
+        };
+        let mut port = DhanExecutionPort::new(cfg).unwrap();
+        let req = OrderRequest {
+            local_id: "T-CAP".into(),
+            security_id: "1333".into(),
+            side: Side::Buy,
+            quantity: 10,
+            kind: OrderKind::Market,
+            intent: OrderIntent::Entry,
+            local_seq: 1,
+        };
+        port.submit_order(req).unwrap();
+        port.process_queue_step();
+
+        // Simulate daily counter reaching 95% threshold before retry re-enqueue.
+        port.queue.set_daily_count(crate::exec::queue::STOP_ENTRIES_95_PCT);
+        port.pending_throttle_retries[0].retry_after =
+            Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        port.queue_backoff_until = None;
+        port.process_queue_step();
+
+        assert_eq!(port.local_orders()["T-CAP"].state, OrderState::Rejected);
+        let evs = port.drain_exec_events();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            ExecEvent::Rejected { local_id, error_class: ErrorClass::Throttle, .. } if local_id == "T-CAP"
+        )));
     }
 }
