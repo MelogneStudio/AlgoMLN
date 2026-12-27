@@ -67,16 +67,19 @@ impl<'a> Parser<'a> {
     fn nesting(&self) -> usize {
         self.paren_depth
     }
+    fn depth_exceeded<T>(&self) -> Result<T, FrontendError> {
+        let p = self.span();
+        Err(FrontendError::Parse {
+            code: "PARSE_DEPTH",
+            message: "nesting exceeds 128 levels".into(),
+            line: p.line,
+            column: p.column,
+            span: p,
+        })
+    }
     fn check_depth(&self) -> Result<(), FrontendError> {
-        if self.nesting() + self.depth > 128 {
-            let p = self.span();
-            Err(FrontendError::Parse {
-                code: "PARSE_DEPTH",
-                message: "nesting exceeds 128 levels".into(),
-                line: p.line,
-                column: p.column,
-                span: p,
-            })
+        if self.nesting() + self.depth > MAX_CONDITION_DEPTH {
+            self.depth_exceeded()
         } else {
             Ok(())
         }
@@ -421,15 +424,33 @@ impl<'a> Parser<'a> {
     }
     fn or(&mut self) -> Result<Condition, FrontendError> {
         let mut x = self.and()?;
+        let base_depth = self.depth;
+        let mut chain = 0usize;
         while self.take_word("OR") {
-            x = Condition::Or(Box::new(x), Box::new(self.and()?));
+            chain += 1;
+            if base_depth + chain + self.nesting() > MAX_CONDITION_DEPTH {
+                return self.depth_exceeded();
+            }
+            self.depth = base_depth + chain;
+            let rhs = self.and();
+            self.depth = base_depth;
+            x = Condition::Or(Box::new(x), Box::new(rhs?));
         }
         Ok(x)
     }
     fn and(&mut self) -> Result<Condition, FrontendError> {
         let mut x = self.not()?;
+        let base_depth = self.depth;
+        let mut chain = 0usize;
         while self.take_word("AND") {
-            x = Condition::And(Box::new(x), Box::new(self.not()?));
+            chain += 1;
+            if base_depth + chain + self.nesting() > MAX_CONDITION_DEPTH {
+                return self.depth_exceeded();
+            }
+            self.depth = base_depth + chain;
+            let rhs = self.not();
+            self.depth = base_depth;
+            x = Condition::And(Box::new(x), Box::new(rhs?));
         }
         Ok(x)
     }
@@ -439,15 +460,8 @@ impl<'a> Parser<'a> {
             while self.take_word("NOT") {
                 count += 1;
             }
-            if self.depth + count + self.nesting() > 128 {
-                let p = self.span();
-                return Err(FrontendError::Parse {
-                    code: "PARSE_DEPTH",
-                    message: "nesting exceeds 128 levels".into(),
-                    line: p.line,
-                    column: p.column,
-                    span: p,
-                });
+            if self.depth + count + self.nesting() > MAX_CONDITION_DEPTH {
+                return self.depth_exceeded();
             }
             self.depth += count;
             let mut c = self.not()?;
@@ -808,5 +822,30 @@ mod tests {
         let err = parse(&unterminated).unwrap_err();
         assert_eq!(err.code(), "PARSE_SYNTAX");
         assert_eq!(err.span(), Some(Span::new(0, 8, 1, 1)));
+    }
+
+    #[test]
+    fn and_or_chain_depth_limit_enforced() {
+        let ok_and = format!(
+            "TRADE_IN ABC\nWHEN {}close > 1\nBUY 1\n",
+            "close > 1 AND ".repeat(MAX_CONDITION_DEPTH)
+        );
+        assert!(parse(&lex(&ok_and).unwrap()).is_ok());
+
+        for op in ["AND", "OR"] {
+            let too_deep = format!(
+                "TRADE_IN ABC\nWHEN {}close > 1\nBUY 1\n",
+                format!("close > 1 {op} ").repeat(MAX_CONDITION_DEPTH + 1)
+            );
+            let err = parse(&lex(&too_deep).unwrap()).unwrap_err();
+            assert_eq!(err.code(), "PARSE_DEPTH", "{op}");
+        }
+
+        let huge = format!(
+            "TRADE_IN ABC\nWHEN {}close > 1\nBUY 1\n",
+            "close>1 AND ".repeat(20_000)
+        );
+        let err = parse(&lex(&huge).unwrap()).unwrap_err();
+        assert_eq!(err.code(), "PARSE_DEPTH");
     }
 }

@@ -68,18 +68,22 @@ impl Program {
                 _ => {}
             }
         }
-        fn condition(c: &Condition, max: &mut usize) {
-            match c {
-                Condition::Compare { left, right, .. } | Condition::Cross { left, right, .. } => {
-                    expr(left, max);
-                    expr(right, max);
+        fn condition(root: &Condition, max: &mut usize) {
+            let mut stack = vec![root];
+            while let Some(c) = stack.pop() {
+                match c {
+                    Condition::Compare { left, right, .. }
+                    | Condition::Cross { left, right, .. } => {
+                        expr(left, max);
+                        expr(right, max);
+                    }
+                    Condition::And(a, b) | Condition::Or(a, b) => {
+                        stack.push(b);
+                        stack.push(a);
+                    }
+                    Condition::Not(a) => stack.push(a),
+                    _ => {}
                 }
-                Condition::And(a, b) | Condition::Or(a, b) => {
-                    condition(a, max);
-                    condition(b, max);
-                }
-                Condition::Not(a) => condition(a, max),
-                _ => {}
             }
         }
         let mut max = 0;
@@ -165,30 +169,35 @@ impl Engine {
         let mut provider = PrecomputedProvider::new();
         let mut handles = HashMap::new();
         fn reg(
-            c: &Condition,
+            root: &Condition,
             p: &mut PrecomputedProvider,
             h: &mut HashMap<IndicatorSpec, IndicatorHandle>,
         ) -> Result<(), EngineError> {
-            match c {
-                Condition::Compare { left, right, .. } | Condition::Cross { left, right, .. } => {
-                    for e in [left, right] {
-                        if let NumericExpr::Indicator(i) = e {
-                            let s = IndicatorSpec::from_call(i)?;
-                            if let std::collections::hash_map::Entry::Vacant(entry) = h.entry(s) {
-                                let n = p.register(s)?;
-                                entry.insert(n);
+            let mut stack = vec![root];
+            while let Some(c) = stack.pop() {
+                match c {
+                    Condition::Compare { left, right, .. }
+                    | Condition::Cross { left, right, .. } => {
+                        for e in [left, right] {
+                            if let NumericExpr::Indicator(i) = e {
+                                let s = IndicatorSpec::from_call(i)?;
+                                if let std::collections::hash_map::Entry::Vacant(entry) = h.entry(s)
+                                {
+                                    let n = p.register(s)?;
+                                    entry.insert(n);
+                                }
                             }
                         }
                     }
-                    Ok(())
+                    Condition::And(a, b) | Condition::Or(a, b) => {
+                        stack.push(b);
+                        stack.push(a);
+                    }
+                    Condition::Not(a) => stack.push(a),
+                    _ => {}
                 }
-                Condition::And(a, b) | Condition::Or(a, b) => {
-                    reg(a, p, h)?;
-                    reg(b, p, h)
-                }
-                Condition::Not(a) => reg(a, p, h),
-                _ => Ok(()),
             }
+            Ok(())
         }
         for r in &program.strategy.rules {
             reg(&r.condition, &mut provider, &mut handles)?;
@@ -238,66 +247,116 @@ impl Engine {
         }
 
         fn compile_condition(
-            c: &Condition,
+            root: &Condition,
             handles: &HashMap<IndicatorSpec, IndicatorHandle>,
             cross_pairs: &mut Vec<(FastExpr, FastExpr)>,
             cross_map: &mut HashMap<(NumericExpr, NumericExpr), usize>,
             has_prev: &mut bool,
         ) -> Result<FastCondition, EngineError> {
-            match c {
-                Condition::Compare { left, op, right } => {
-                    let left = compile_expr(left, handles, has_prev)?;
-                    let right = compile_expr(right, handles, has_prev)?;
-                    Ok(FastCondition::Compare {
-                        left,
-                        op: *op,
-                        right,
-                    })
-                }
-                Condition::Cross {
-                    direction,
-                    left,
-                    right,
-                } => {
-                    let left_fast = compile_expr(left, handles, has_prev)?;
-                    let right_fast = compile_expr(right, handles, has_prev)?;
-                    let key = (left.clone(), right.clone());
-                    let cross_id = if let Some(&id) = cross_map.get(&key) {
-                        id
-                    } else {
-                        let id = cross_pairs.len();
-                        cross_pairs.push((left_fast, right_fast));
-                        cross_map.insert(key, id);
-                        id
-                    };
-                    Ok(FastCondition::Cross {
-                        cross_id,
-                        direction: *direction,
-                        left: left_fast,
-                        right: right_fast,
-                    })
-                }
-                Condition::And(a, b) => {
-                    let a = compile_condition(a, handles, cross_pairs, cross_map, has_prev)?;
-                    let b = compile_condition(b, handles, cross_pairs, cross_map, has_prev)?;
-                    Ok(FastCondition::And(Box::new(a), Box::new(b)))
-                }
-                Condition::Or(a, b) => {
-                    let a = compile_condition(a, handles, cross_pairs, cross_map, has_prev)?;
-                    let b = compile_condition(b, handles, cross_pairs, cross_map, has_prev)?;
-                    Ok(FastCondition::Or(Box::new(a), Box::new(b)))
-                }
-                Condition::Not(a) => {
-                    let a = compile_condition(a, handles, cross_pairs, cross_map, has_prev)?;
-                    Ok(FastCondition::Not(Box::new(a)))
-                }
-                Condition::InPosition => {
-                    Err(EngineError::InvalidProgram("in_position() is not supported by the engine"))
-                }
-                Condition::Between { .. } => {
-                    Err(EngineError::InvalidProgram("between() is not supported by the engine"))
+            enum CompileFrame<'a> {
+                Enter(&'a Condition, usize),
+                BuildAnd,
+                BuildOr,
+                BuildNot,
+            }
+            let mut frames = vec![CompileFrame::Enter(root, 0)];
+            let mut values = Vec::new();
+            while let Some(frame) = frames.pop() {
+                match frame {
+                    CompileFrame::Enter(c, depth) => {
+                        if depth > MAX_CONDITION_DEPTH {
+                            return Err(EngineError::InvalidProgram(
+                                "condition nesting exceeds maximum depth",
+                            ));
+                        }
+                        match c {
+                            Condition::Compare { left, op, right } => {
+                                let left = compile_expr(left, handles, has_prev)?;
+                                let right = compile_expr(right, handles, has_prev)?;
+                                values.push(FastCondition::Compare {
+                                    left,
+                                    op: *op,
+                                    right,
+                                });
+                            }
+                            Condition::Cross {
+                                direction,
+                                left,
+                                right,
+                            } => {
+                                let left_fast = compile_expr(left, handles, has_prev)?;
+                                let right_fast = compile_expr(right, handles, has_prev)?;
+                                let key = (left.clone(), right.clone());
+                                let cross_id = if let Some(&id) = cross_map.get(&key) {
+                                    id
+                                } else {
+                                    let id = cross_pairs.len();
+                                    cross_pairs.push((left_fast, right_fast));
+                                    cross_map.insert(key, id);
+                                    id
+                                };
+                                values.push(FastCondition::Cross {
+                                    cross_id,
+                                    direction: *direction,
+                                    left: left_fast,
+                                    right: right_fast,
+                                });
+                            }
+                            Condition::And(a, b) => {
+                                frames.push(CompileFrame::BuildAnd);
+                                frames.push(CompileFrame::Enter(b, depth + 1));
+                                frames.push(CompileFrame::Enter(a, depth + 1));
+                            }
+                            Condition::Or(a, b) => {
+                                frames.push(CompileFrame::BuildOr);
+                                frames.push(CompileFrame::Enter(b, depth + 1));
+                                frames.push(CompileFrame::Enter(a, depth + 1));
+                            }
+                            Condition::Not(a) => {
+                                frames.push(CompileFrame::BuildNot);
+                                frames.push(CompileFrame::Enter(a, depth + 1));
+                            }
+                            Condition::InPosition => {
+                                return Err(EngineError::InvalidProgram(
+                                    "in_position() is not supported by the engine",
+                                ));
+                            }
+                            Condition::Between { .. } => {
+                                return Err(EngineError::InvalidProgram(
+                                    "between() is not supported by the engine",
+                                ));
+                            }
+                        }
+                    }
+                    CompileFrame::BuildAnd => {
+                        let b = values
+                            .pop()
+                            .ok_or(EngineError::InvalidProgram("invalid condition stack state"))?;
+                        let a = values
+                            .pop()
+                            .ok_or(EngineError::InvalidProgram("invalid condition stack state"))?;
+                        values.push(FastCondition::And(Box::new(a), Box::new(b)));
+                    }
+                    CompileFrame::BuildOr => {
+                        let b = values
+                            .pop()
+                            .ok_or(EngineError::InvalidProgram("invalid condition stack state"))?;
+                        let a = values
+                            .pop()
+                            .ok_or(EngineError::InvalidProgram("invalid condition stack state"))?;
+                        values.push(FastCondition::Or(Box::new(a), Box::new(b)));
+                    }
+                    CompileFrame::BuildNot => {
+                        let a = values
+                            .pop()
+                            .ok_or(EngineError::InvalidProgram("invalid condition stack state"))?;
+                        values.push(FastCondition::Not(Box::new(a)));
+                    }
                 }
             }
+            values
+                .pop()
+                .ok_or(EngineError::InvalidProgram("empty condition stack"))
         }
 
         let mut compiled_rules = Vec::new();
@@ -636,6 +695,34 @@ mod tests {
             Err(EngineError::InvalidProgram(_)) => {}
             _ => panic!("expected InvalidProgram error"),
         }
+    }
+
+    #[test]
+    fn deep_condition_tree_rejected_by_engine_and_safe_in_warmup() {
+        let leaf = || Condition::Compare {
+            left: NumericExpr::Indicator(IndicatorCall {
+                kind: IndicatorKind::Sma,
+                period: 10,
+                multiplier: None,
+            }),
+            op: CompareOp::Gt,
+            right: NumericExpr::Literal(
+                crate::source::NumericLiteral::parse("1".into(), crate::source::Span::default())
+                    .unwrap(),
+            ),
+        };
+        let mut cond = leaf();
+        for _ in 0..20_000 {
+            cond = Condition::And(Box::new(cond), Box::new(leaf()));
+        }
+        let mut strategy = program("TRADE_IN ABC\nWHEN close > 100\nBUY 1\n").strategy;
+        strategy.rules[0].condition = cond;
+        let p = Program::new(strategy);
+        assert_eq!(p.warmup_bars(), 10);
+        assert!(matches!(
+            Engine::new(&p, "ABC".into()),
+            Err(EngineError::InvalidProgram(_))
+        ));
     }
 
     proptest::proptest! {

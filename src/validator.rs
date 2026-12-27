@@ -97,55 +97,70 @@ fn percent_valid(x: &Decimal) -> bool {
     let hundred = crate::source::NumericLiteral::parse("100".into(), x.span).unwrap();
     x.value.coefficient != "0" && !x.value.negative && x.compare_value(&hundred).is_le()
 }
-fn condition(c: &Condition, span: crate::source::Span, d: &mut Vec<Diagnostic>) {
-    match c {
-        Condition::And(a, b) | Condition::Or(a, b) => {
-            condition(a, span, d);
-            condition(b, span, d)
-        }
-        Condition::Not(a) => condition(a, span, d),
-        Condition::InPosition => d.push(Diagnostic {
-            code: "VAL_UNSUPPORTED_PREDICATE",
-            message: "in_position() is parsed but not yet supported by the engine".into(),
-            span: Some(span),
-        }),
-        Condition::Cross { left, right, .. } => {
-            let a = matches!(left, NumericExpr::Indicator(_));
-            let b = matches!(right, NumericExpr::Indicator(_));
-            if (!a && !matches!(left, NumericExpr::Price(_)))
-                || (!b && !matches!(right, NumericExpr::Price(_)))
-                || (!a && !b)
-            {
-                d.push(diag(
-                    "VAL_CROSS_TYPES",
-                    "crossovers require at least one indicator and otherwise price fields",
-                ));
+fn condition(root: &Condition, span: crate::source::Span, d: &mut Vec<Diagnostic>) {
+    let mut stack = vec![(root, 0usize)];
+    let mut depth_reported = false;
+    while let Some((c, depth)) = stack.pop() {
+        if depth > MAX_CONDITION_DEPTH {
+            if !depth_reported {
+                depth_reported = true;
+                d.push(Diagnostic {
+                    code: "VAL_CONDITION_DEPTH",
+                    message: "condition nesting exceeds maximum depth of 128".into(),
+                    span: Some(span),
+                });
             }
-            validate_expr(left, d);
-            validate_expr(right, d);
+            continue;
         }
-        Condition::Compare { left, right, .. } => {
-            validate_expr(left, d);
-            validate_expr(right, d);
-        }
-        Condition::Between { start, end } => {
-            d.push(Diagnostic {
+        match c {
+            Condition::And(a, b) | Condition::Or(a, b) => {
+                stack.push((b, depth + 1));
+                stack.push((a, depth + 1));
+            }
+            Condition::Not(a) => stack.push((a, depth + 1)),
+            Condition::InPosition => d.push(Diagnostic {
                 code: "VAL_UNSUPPORTED_PREDICATE",
-                message: "between() is parsed but not yet supported by the engine".into(),
+                message: "in_position() is parsed but not yet supported by the engine".into(),
                 span: Some(span),
-            });
-            if start.hour > 23 || end.hour > 23 || start.minute > 59 || end.minute > 59 {
+            }),
+            Condition::Cross { left, right, .. } => {
+                let a = matches!(left, NumericExpr::Indicator(_));
+                let b = matches!(right, NumericExpr::Indicator(_));
+                if (!a && !matches!(left, NumericExpr::Price(_)))
+                    || (!b && !matches!(right, NumericExpr::Price(_)))
+                    || (!a && !b)
+                {
+                    d.push(diag(
+                        "VAL_CROSS_TYPES",
+                        "crossovers require at least one indicator and otherwise price fields",
+                    ));
+                }
+                validate_expr(left, d);
+                validate_expr(right, d);
+            }
+            Condition::Compare { left, right, .. } => {
+                validate_expr(left, d);
+                validate_expr(right, d);
+            }
+            Condition::Between { start, end } => {
                 d.push(Diagnostic {
-                    code: "VAL_TIME",
-                    message: "time must be within 00:00..23:59".into(),
+                    code: "VAL_UNSUPPORTED_PREDICATE",
+                    message: "between() is parsed but not yet supported by the engine".into(),
                     span: Some(span),
                 });
-            } else if (start.hour, start.minute) > (end.hour, end.minute) {
-                d.push(Diagnostic {
-                    code: "VAL_TIME_ORDER",
-                    message: "start time must not follow end time".into(),
-                    span: Some(span),
-                });
+                if start.hour > 23 || end.hour > 23 || start.minute > 59 || end.minute > 59 {
+                    d.push(Diagnostic {
+                        code: "VAL_TIME",
+                        message: "time must be within 00:00..23:59".into(),
+                        span: Some(span),
+                    });
+                } else if (start.hour, start.minute) > (end.hour, end.minute) {
+                    d.push(Diagnostic {
+                        code: "VAL_TIME_ORDER",
+                        message: "start time must not follow end time".into(),
+                        span: Some(span),
+                    });
+                }
             }
         }
     }
@@ -243,5 +258,29 @@ mod tests {
     fn indicator_lookback_exceeding_max_is_rejected() {
         let err = crate::compile("TRADE_IN ABC\nWHEN sma(100001) > 10\nBUY 1\n").unwrap_err();
         assert_eq!(err.code(), "VAL_INDICATOR_PERIOD_TOO_LARGE");
+    }
+
+    #[test]
+    fn deep_condition_tree_returns_validation_error_without_overflow() {
+        let leaf = || Condition::Compare {
+            left: NumericExpr::Price(PriceField::Close),
+            op: CompareOp::Gt,
+            right: NumericExpr::Literal(
+                crate::source::NumericLiteral::parse("1".into(), crate::source::Span::default())
+                    .unwrap(),
+            ),
+        };
+        let mut cond = leaf();
+        for _ in 0..20_000 {
+            cond = Condition::And(Box::new(cond), Box::new(leaf()));
+        }
+        let mut strategy = parse(&lex("TRADE_IN ABC\nWHEN close > 1\nBUY 1\n").unwrap()).unwrap();
+        strategy.rules[0].condition = cond;
+        let err = validate(&strategy).unwrap_err();
+        assert_eq!(err.code(), "VAL_CONDITION_DEPTH");
+        match err {
+            FrontendError::Validation(ds) => assert_eq!(ds.len(), 1),
+            _ => panic!("expected validation error"),
+        }
     }
 }

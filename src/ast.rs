@@ -40,6 +40,9 @@ pub struct Rule {
 }
 pub type RuleNode = Rule;
 
+/// Maximum supported nesting/chain depth for [`Condition`] trees.
+pub const MAX_CONDITION_DEPTH: usize = 128;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Condition {
     Compare {
@@ -62,6 +65,37 @@ pub enum Condition {
     },
 }
 pub type ConditionNode = Condition;
+
+impl Drop for Condition {
+    fn drop(&mut self) {
+        if !matches!(
+            self,
+            Condition::And(..) | Condition::Or(..) | Condition::Not(..)
+        ) {
+            return;
+        }
+        let mut stack = Vec::new();
+        fn push_children(c: &mut Condition, stack: &mut Vec<Condition>) {
+            match c {
+                Condition::And(a, b) | Condition::Or(a, b) => {
+                    stack.push(std::mem::replace(a.as_mut(), Condition::InPosition));
+                    stack.push(std::mem::replace(b.as_mut(), Condition::InPosition));
+                }
+                Condition::Not(a) => {
+                    stack.push(std::mem::replace(a.as_mut(), Condition::InPosition));
+                }
+                Condition::Compare { .. }
+                | Condition::Cross { .. }
+                | Condition::InPosition
+                | Condition::Between { .. } => {}
+            }
+        }
+        push_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            push_children(&mut node, &mut stack);
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NumericExpr {
