@@ -326,16 +326,32 @@ fn handle_message<W: Write>(
                 }
             }
             "textDocument/didChange" => {
-                if let Some(uri) = msg
-                    .pointer("/params/textDocument/uri")
-                    .and_then(|v| v.as_str())
-                {
-                    if let Some(text) = msg
-                        .pointer("/params/contentChanges/0/text")
-                        .and_then(|v| v.as_str())
-                    {
-                        docs.insert(uri.to_string(), text.to_string());
-                        let diags = lsp_diagnostics(text, registry, config);
+                if let (Some(uri), Some(changes)) = (
+                    msg.pointer("/params/textDocument/uri")
+                        .and_then(|v| v.as_str()),
+                    msg.pointer("/params/contentChanges")
+                        .and_then(|v| v.as_array()),
+                ) {
+                    let mut next_doc = docs.get(uri).cloned().unwrap_or_default();
+                    let mut err_msg: Option<String> = None;
+                    for (idx, change) in changes.iter().enumerate() {
+                        if let Err(e) = apply_content_change(&mut next_doc, change) {
+                            err_msg = Some(format!("contentChanges[{idx}]: {e}"));
+                            break;
+                        }
+                    }
+                    if let Some(e) = err_msg {
+                        write_lsp_message(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "window/logMessage",
+                                "params": { "type": 1, "message": format!("didChange rejected for {uri}: {e}") }
+                            }),
+                        )?;
+                    } else {
+                        let diags = lsp_diagnostics(&next_doc, registry, config);
+                        docs.insert(uri.to_string(), next_doc);
                         publish_diags(writer, uri, &diags)?;
                     }
                 }
@@ -406,6 +422,66 @@ fn handle_message<W: Write>(
             }
         }
     Ok(true)
+}
+
+fn utf16_pos_to_byte_offset(src: &str, target_line: u32, target_col: u32) -> Option<usize> {
+    let (line_start, line_end) = line_byte_bounds(src, target_line)?;
+    let line_str = &src[line_start..line_end];
+    let mut utf16: u32 = 0;
+    for (byte_idx, ch) in line_str.char_indices() {
+        if utf16 == target_col {
+            return Some(line_start + byte_idx);
+        }
+        let width = ch.len_utf16() as u32;
+        if target_col > utf16 && target_col < utf16.saturating_add(width) {
+            return None;
+        }
+        utf16 = utf16.saturating_add(width);
+    }
+    Some(line_end)
+}
+
+fn apply_content_change(doc: &mut String, change: &Value) -> Result<(), String> {
+    let text = change
+        .get("text")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing string `text`".to_string())?;
+    let Some(range) = change.get("range") else {
+        doc.clear();
+        doc.push_str(text);
+        return Ok(());
+    };
+    let read_pos = |field: &str| -> Result<(u32, u32), String> {
+        let pos = range
+            .get(field)
+            .ok_or_else(|| format!("range missing `{field}`"))?;
+        let line_u64 = pos
+            .get("line")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("range.{field}.line must be a non-negative integer"))?;
+        let col_u64 = pos
+            .get("character")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("range.{field}.character must be a non-negative integer"))?;
+        let line = u32::try_from(line_u64)
+            .map_err(|_| format!("range.{field}.line overflows u32"))?;
+        let col = u32::try_from(col_u64)
+            .map_err(|_| format!("range.{field}.character overflows u32"))?;
+        Ok((line, col))
+    };
+    let (sl, sc) = read_pos("start")?;
+    let (el, ec) = read_pos("end")?;
+    let start_byte = utf16_pos_to_byte_offset(doc, sl, sc)
+        .ok_or_else(|| format!("invalid start position ({sl}, {sc})"))?;
+    let end_byte = utf16_pos_to_byte_offset(doc, el, ec)
+        .ok_or_else(|| format!("invalid end position ({el}, {ec})"))?;
+    if start_byte > end_byte {
+        return Err(format!(
+            "range start ({sl}, {sc}) is after end ({el}, {ec})"
+        ));
+    }
+    doc.replace_range(start_byte..end_byte, text);
+    Ok(())
 }
 
 fn publish_diags<W: Write>(writer: &mut W, uri: &str, diags: &[LspDiagnostic]) -> io::Result<()> {
@@ -573,5 +649,97 @@ mod tests {
             hover_at(crlf_src, 1, 8, &reg).map(|h| h.symbol),
             Some("ema".to_string())
         );
+    }
+
+    #[test]
+    fn did_change_applies_sequential_and_incremental_utf16_edits_atomically() {
+        let reg = mln_std::std_registry();
+        let cfg = CheckConfig::default();
+        let mut docs = HashMap::new();
+        let mut out = Vec::new();
+        let uri = "file:///b.mln";
+
+        let open_msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "text": "entry = \"🚀\" == \"a\"\nexit = false\n" } }
+        });
+        handle_message(&open_msg, &mut docs, &mut out, &reg, &cfg).unwrap();
+
+        // Incremental UTF-16 edit replacing `"a"` (cols 16..19 after 2-unit emoji) with `"b"`,
+        // followed by a second edit appending a comment on line 1.
+        let inc_msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri },
+                "contentChanges": [
+                    {
+                        "range": {
+                            "start": { "line": 0, "character": 16 },
+                            "end": { "line": 0, "character": 19 }
+                        },
+                        "text": "\"b\""
+                    },
+                    {
+                        "range": {
+                            "start": { "line": 1, "character": 12 },
+                            "end": { "line": 1, "character": 12 }
+                        },
+                        "text": " # ok"
+                    }
+                ]
+            }
+        });
+        handle_message(&inc_msg, &mut docs, &mut out, &reg, &cfg).unwrap();
+        assert_eq!(
+            docs.get(uri).map(String::as_str),
+            Some("entry = \"🚀\" == \"b\"\nexit = false # ok\n")
+        );
+
+        // Multiple full-document changes apply sequentially (last wins).
+        let multi_full = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri },
+                "contentChanges": [
+                    { "text": "entry = false\nexit = false\n" },
+                    { "text": "entry = true\nexit = false\n" }
+                ]
+            }
+        });
+        handle_message(&multi_full, &mut docs, &mut out, &reg, &cfg).unwrap();
+        assert_eq!(
+            docs.get(uri).map(String::as_str),
+            Some("entry = true\nexit = false\n")
+        );
+
+        // Invalid range (splitting surrogate pair / reversed range) leaves doc untouched.
+        let bad_edit = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri },
+                "contentChanges": [
+                    { "text": "entry = false\nexit = false\n" },
+                    {
+                        "range": {
+                            "start": { "line": 99, "character": 0 },
+                            "end": { "line": 99, "character": 1 }
+                        },
+                        "text": "x"
+                    }
+                ]
+            }
+        });
+        out.clear();
+        handle_message(&bad_edit, &mut docs, &mut out, &reg, &cfg).unwrap();
+        assert_eq!(
+            docs.get(uri).map(String::as_str),
+            Some("entry = true\nexit = false\n")
+        );
+        let logged = String::from_utf8(out).unwrap();
+        assert!(logged.contains("window/logMessage"));
     }
 }
