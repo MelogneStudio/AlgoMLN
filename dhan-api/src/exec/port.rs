@@ -1021,6 +1021,33 @@ impl DhanExecutionPort {
         }
     }
 
+    /// Execute MAX_DAILY_LOSS breach orchestration using this port's WAL and sequence counter.
+    pub fn execute_max_daily_loss_breach(&mut self) -> Vec<ExecEvent> {
+        let client = self.client.clone();
+        let rt = &self.rt;
+        let reconciler = &self.reconciler;
+        let risk = &mut self.risk;
+        let local_orders = &mut self.local_orders;
+        let local_positions = &mut self.local_positions;
+        let wal = &mut self.wal;
+        let seq_counter = &mut self.seq_counter;
+        let evs = Self::run_future(rt, async {
+            reconciler
+                .execute_max_daily_loss_breach_with_wal(
+                    &client,
+                    risk,
+                    local_orders,
+                    local_positions,
+                    Some(wal),
+                    Some(seq_counter),
+                    crate::exec::reconciler::DEFAULT_BREACH_CANCEL_CONFIRM_TIMEOUT,
+                )
+                .await
+        });
+        self.outgoing_events.extend(evs.clone());
+        evs
+    }
+
     /// Snapshot returns open orders, positions, and trades (Section 3).
     pub fn snapshot(&self) -> (Vec<OrderTracker>, BTreeMap<String, i64>) {
         let open_orders = self
