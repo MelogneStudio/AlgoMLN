@@ -278,7 +278,13 @@ async fn run_feed_loop(
                 }
                 if let Some(max) = config.max_reconnect_attempts {
                     if reconnect_attempt > max {
-                        let _ = tx.send(FeedEvent::Disconnected { reason: None });
+                        let _ = send_event_with_backpressure(
+                            &tx,
+                            FeedEvent::Disconnected { reason: None },
+                            config.channel_capacity,
+                            &mut metrics,
+                            &mut last_drop_log,
+                        );
                         break;
                     }
                 }
@@ -315,7 +321,13 @@ async fn run_feed_loop(
             }
             if let Some(max) = config.max_reconnect_attempts {
                 if reconnect_attempt > max {
-                    let _ = tx.send(FeedEvent::Disconnected { reason: None });
+                    let _ = send_event_with_backpressure(
+                        &tx,
+                        FeedEvent::Disconnected { reason: None },
+                        config.channel_capacity,
+                        &mut metrics,
+                        &mut last_drop_log,
+                    );
                     break;
                 }
             }
@@ -329,7 +341,15 @@ async fn run_feed_loop(
         }
 
         reconnect_attempt = 0;
-        let _ = tx.send(FeedEvent::Connected);
+        if !send_event_with_backpressure(
+            &tx,
+            FeedEvent::Connected,
+            config.channel_capacity,
+            &mut metrics,
+            &mut last_drop_log,
+        ) {
+            return;
+        }
 
         let mut watchdog = FeedWatchdog::new(
             config.session_window,
@@ -342,8 +362,17 @@ async fn run_feed_loop(
 
         loop {
             if shutdown.load(Ordering::SeqCst) {
-                let _ = write.close().await;
-                let _ = tx.send(FeedEvent::Disconnected { reason: None });
+                if let Some(r) = recorder.as_mut() {
+                    let _ = r.flush();
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(1), write.close()).await;
+                let _ = send_event_with_backpressure(
+                    &tx,
+                    FeedEvent::Disconnected { reason: None },
+                    config.channel_capacity,
+                    &mut metrics,
+                    &mut last_drop_log,
+                );
                 return;
             }
 
@@ -365,7 +394,22 @@ async fn run_feed_loop(
 
                     match msg {
                         Message::Ping(data) => {
-                            let _ = write.send(Message::Pong(data)).await;
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                write.send(Message::Pong(data)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    eprintln!("failed to send pong: {e}");
+                                    break;
+                                }
+                                Err(_) => {
+                                    eprintln!("timed out sending pong; reconnecting...");
+                                    break;
+                                }
+                            }
                         }
                         Message::Pong(_) => {
                             // Heartbeat ok
@@ -543,6 +587,12 @@ async fn run_feed_loop(
                     }
                 }
                 _ = ticker.tick() => {
+                    if let Some(r) = recorder.as_mut() {
+                        if let Err(e) = r.flush() {
+                            eprintln!("WARNING: failed to flush record file: {e}");
+                        }
+                    }
+
                     // Update shared metrics
                     if let Ok(mut lock) = shared_metrics.try_lock() {
                         *lock = metrics.clone();

@@ -27,8 +27,17 @@ impl RecordWriter {
             let _ = write!(hex, "{:02x}", b);
         }
         writeln!(self.writer, r#"{{"t": {:.6}, "hex": "{}"}}"#, t, hex)?;
-        self.writer.flush()?;
         Ok(())
+    }
+
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl Drop for RecordWriter {
+    fn drop(&mut self) {
+        let _ = self.writer.flush();
     }
 }
 
