@@ -109,6 +109,105 @@ fn persist_wal(
     Ok(())
 }
 
+struct ExecRuntime {
+    tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce(&tokio::runtime::Handle) + Send>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    rt: Option<tokio::runtime::Runtime>,
+}
+
+impl ExecRuntime {
+    fn new() -> Result<Self, String> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // Single persistent worker thread avoids per-call OS thread spawns and
+            // avoids block_in_place panics on current_thread / Runtime::block_on threads.
+            let (tx, rx) =
+                std::sync::mpsc::channel::<Box<dyn FnOnce(&tokio::runtime::Handle) + Send>>();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+            let worker = std::thread::Builder::new()
+                .name("dhan-exec-rt".into())
+                .spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => {
+                            let _ = ready_tx.send(Ok(()));
+                            rt
+                        }
+                        Err(e) => {
+                            let _ =
+                                ready_tx.send(Err(format!("failed creating exec runtime: {e}")));
+                            return;
+                        }
+                    };
+                    let handle = rt.handle().clone();
+                    while let Ok(job) = rx.recv() {
+                        job(&handle);
+                    }
+                })
+                .map_err(|e| format!("failed spawning exec runtime thread: {e}"))?;
+            match ready_rx.recv() {
+                Ok(Ok(())) => Ok(Self {
+                    tx: Some(tx),
+                    worker: Some(worker),
+                    rt: None,
+                }),
+                Ok(Err(e)) => {
+                    let _ = worker.join();
+                    Err(e)
+                }
+                Err(_) => {
+                    let _ = worker.join();
+                    Err("exec runtime worker exited during startup".into())
+                }
+            }
+        } else {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed creating tokio runtime: {e}"))?;
+            Ok(Self {
+                tx: None,
+                worker: None,
+                rt: Some(rt),
+            })
+        }
+    }
+
+    fn block_on<F>(&self, f: F) -> Result<F::Output, String>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if let Some(ref rt) = self.rt {
+            Ok(rt.block_on(f))
+        } else if let Some(ref tx) = self.tx {
+            let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel(1);
+            let job: Box<dyn FnOnce(&tokio::runtime::Handle) + Send> = Box::new(move |handle| {
+                let out = handle.block_on(f);
+                let _ = resp_tx.send(out);
+            });
+            tx.send(job)
+                .map_err(|_| "exec runtime worker stopped".to_string())?;
+            resp_rx
+                .recv()
+                .map_err(|_| "exec runtime worker disconnected before replying".to_string())
+        } else {
+            Err("no tokio runtime available for DhanExecutionPort".into())
+        }
+    }
+}
+
+impl Drop for ExecRuntime {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 pub struct DhanExecutionPort {
     client: DhanTradingClient,
     correlation_gen: CorrelationGenerator,
@@ -129,7 +228,7 @@ pub struct DhanExecutionPort {
     exit_replace_config: ExitReplaceConfig,
     active_exit_loops: BTreeMap<String, ActiveExitLoop>,
     seq_counter: u64,
-    rt: Option<tokio::runtime::Runtime>,
+    rt: ExecRuntime,
 }
 
 impl DhanExecutionPort {
@@ -146,18 +245,7 @@ impl DhanExecutionPort {
             OrderWal::memory()
         };
 
-        // If tokio runtime is already present on thread, handle it, else create a multi-thread runtime
-        let rt = if tokio::runtime::Handle::try_current().is_ok() {
-            None
-        } else {
-            Some(
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                    .map_err(|e| format!("failed creating tokio runtime: {e}"))?,
-            )
-        };
+        let rt = ExecRuntime::new()?;
 
         let mut port = Self {
             client,
@@ -212,26 +300,33 @@ impl DhanExecutionPort {
         port.seq_counter = max_seq;
 
         // Run startup check
-        Self::run_future(&port.rt, async {
-            port.client.startup_check().await
-        }).map_err(|e| format!("startup check failed: {e}"))?;
+        let startup_client = port.client.clone();
+        Self::run_rest_future(&port.rt, async move {
+            startup_client.startup_check().await
+        })
+        .map_err(|e| format!("startup check failed: {e}"))?;
 
         // Reconcile open orders with broker on startup
         let client = port.client.clone();
+        let reconciler = port.reconciler.clone();
         let mut risk = std::mem::replace(&mut port.risk, RiskController::new(RiskRailsConfig::default()));
         let mut local_orders = std::mem::take(&mut port.local_orders);
         let mut local_positions = std::mem::take(&mut port.local_positions);
 
-        let evs = Self::run_future(&port.rt, async {
-            port.reconciler
-                .reconcile(
-                    &client,
-                    &mut risk,
-                    &mut local_orders,
-                    &mut local_positions,
-                )
-                .await
-        });
+        let (risk, local_orders, local_positions, evs) = port
+            .rt
+            .block_on(async move {
+                let evs = reconciler
+                    .reconcile(
+                        &client,
+                        &mut risk,
+                        &mut local_orders,
+                        &mut local_positions,
+                    )
+                    .await;
+                (risk, local_orders, local_positions, evs)
+            })
+            .map_err(|e| format!("startup reconcile runtime error: {e}"))?;
         port.risk = risk;
         port.local_orders = local_orders;
         port.local_positions = local_positions;
@@ -240,19 +335,19 @@ impl DhanExecutionPort {
         Ok(port)
     }
 
-    fn run_future<F: std::future::Future>(rt_opt: &Option<tokio::runtime::Runtime>, f: F) -> F::Output
+    fn run_rest_future<F, T>(
+        rt: &ExecRuntime,
+        f: F,
+    ) -> Result<T, crate::exec::rest::ExecRestError>
     where
-        F: Send,
-        F::Output: Send,
+        F: std::future::Future<Output = Result<T, crate::exec::rest::ExecRestError>>
+            + Send
+            + 'static,
+        T: Send + 'static,
     {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            std::thread::scope(|s| {
-                s.spawn(|| handle.block_on(f)).join().unwrap()
-            })
-        } else if let Some(ref rt) = rt_opt {
-            rt.block_on(f)
-        } else {
-            panic!("no tokio runtime available for DhanExecutionPort");
+        match rt.block_on(f) {
+            Ok(res) => res,
+            Err(err) => Err(crate::exec::rest::ExecRestError::Transport(err)),
         }
     }
 
@@ -392,8 +487,9 @@ impl DhanExecutionPort {
 
         // Resolve the real broker order id via correlation lookup before sending DELETE.
         let client = self.client.clone();
-        let lookup = Self::run_future(&self.rt, async {
-            client.get_order_by_correlation(&cid).await
+        let cid_lookup = cid.clone();
+        let lookup = Self::run_rest_future(&self.rt, async move {
+            client.get_order_by_correlation(&cid_lookup).await
         });
 
         match lookup {
@@ -454,7 +550,7 @@ impl DhanExecutionPort {
 
             let client = self.client.clone();
             let cid = item.correlation_id.clone();
-            let lookup = Self::run_future(&self.rt, async {
+            let lookup = Self::run_rest_future(&self.rt, async move {
                 client.get_order_by_correlation(&cid).await
             });
 
@@ -603,9 +699,11 @@ impl DhanExecutionPort {
                         .unwrap_or_else(|| self.correlation_gen.generate(self.seq_counter));
 
                     let client = self.client.clone();
-                    let res = Self::run_future(&self.rt, async {
+                    let req_c = req.clone();
+                    let cid_c = correlation_id.clone();
+                    let res = Self::run_rest_future(&self.rt, async move {
                         client
-                            .place_order(&req, &correlation_id, Some(tick))
+                            .place_order(&req_c, &cid_c, Some(tick))
                             .await
                     });
 
@@ -785,8 +883,9 @@ impl DhanExecutionPort {
                     let is_dry =
                         self.client.mode_config().mode == crate::exec::types::ExecutionMode::Dry;
                     let client = self.client.clone();
-                    let res = Self::run_future(&self.rt, async {
-                        client.cancel_order(trimmed_id).await
+                    let id_c = trimmed_id.to_string();
+                    let res = Self::run_rest_future(&self.rt, async move {
+                        client.cancel_order(&id_c).await
                     });
 
                     match res {
@@ -975,10 +1074,13 @@ impl DhanExecutionPort {
 
                     let client = self.client.clone();
                     let cancel_res = if let Some(ref did) = dhan_id_opt {
-                        Self::run_future(&self.rt, async { client.cancel_order(did).await })
+                        let did_c = did.clone();
+                        Self::run_rest_future(&self.rt, async move {
+                            client.cancel_order(&did_c).await
+                        })
                     } else if let Some(t) = self.local_orders.get(&old_order_id) {
                         let cid = t.correlation_id.clone();
-                        Self::run_future(&self.rt, async {
+                        Self::run_rest_future(&self.rt, async move {
                             if let Ok(Some(norm)) = client.get_order_by_correlation(&cid).await {
                                 if let Some(ref did) = norm.dhan_order_id {
                                     return client.cancel_order(did).await;
@@ -1014,6 +1116,7 @@ impl DhanExecutionPort {
                 if exit_loop.phase == ExitLoopPhase::Reconciling {
                     // Run reconcile first (Rule 7)
                     let client = self.client.clone();
+                    let reconciler = self.reconciler.clone();
                     let mut risk = std::mem::replace(
                         &mut self.risk,
                         RiskController::new(RiskRailsConfig::default()),
@@ -1021,26 +1124,36 @@ impl DhanExecutionPort {
                     let mut local_orders = std::mem::take(&mut self.local_orders);
                     let mut local_positions = std::mem::take(&mut self.local_positions);
 
-                    let evs = Self::run_future(&self.rt, async {
-                        self.reconciler
+                    match self.rt.block_on(async move {
+                        let evs = reconciler
                             .reconcile(
                                 &client,
                                 &mut risk,
                                 &mut local_orders,
                                 &mut local_positions,
                             )
-                            .await
-                    });
-                    self.risk = risk;
-                    self.local_orders = local_orders;
-                    self.local_positions = local_positions;
-                    self.outgoing_events.extend(evs);
+                            .await;
+                        (risk, local_orders, local_positions, evs)
+                    }) {
+                        Ok((risk, local_orders, local_positions, evs)) => {
+                            self.risk = risk;
+                            self.local_orders = local_orders;
+                            self.local_positions = local_positions;
+                            self.outgoing_events.extend(evs);
+                        }
+                        Err(err) => {
+                            self.risk.lock_entries(&format!("reconcile runtime error: {err}"));
+                            self.outgoing_events.push_back(ExecEvent::Halt {
+                                reason: format!("reconcile runtime error: {err}"),
+                            });
+                        }
+                    }
                 } else {
                     // Query broker order status via correlation lookup
                     if let Some(tracker) = self.local_orders.get(&old_order_id) {
                         let client = self.client.clone();
                         let cid = tracker.correlation_id.clone();
-                        let lookup = Self::run_future(&self.rt, async {
+                        let lookup = Self::run_rest_future(&self.rt, async move {
                             client.get_order_by_correlation(&cid).await
                         });
                         if let Ok(Some(update)) = lookup {
@@ -1085,7 +1198,7 @@ impl DhanExecutionPort {
 
                         if self.risk.config().allow_emergency_delete_all_positions {
                             let client = self.client.clone();
-                            let _ = Self::run_future(&self.rt, async {
+                            let _ = Self::run_rest_future(&self.rt, async move {
                                 client.delete_all_positions().await
                             });
                         }
@@ -1096,7 +1209,7 @@ impl DhanExecutionPort {
 
                     // Rule 4: Size replacement from broker-confirmed position snapshot
                     let client = self.client.clone();
-                    let broker_positions = match Self::run_future(&self.rt, async {
+                    let broker_positions = match Self::run_rest_future(&self.rt, async move {
                         client.get_positions().await
                     }) {
                         Ok(positions) => positions,
@@ -1208,28 +1321,46 @@ impl DhanExecutionPort {
     /// Execute MAX_DAILY_LOSS breach orchestration using this port's WAL and sequence counter.
     pub fn execute_max_daily_loss_breach(&mut self) -> Vec<ExecEvent> {
         let client = self.client.clone();
-        let rt = &self.rt;
-        let reconciler = &self.reconciler;
-        let risk = &mut self.risk;
-        let local_orders = &mut self.local_orders;
-        let local_positions = &mut self.local_positions;
-        let wal = &mut self.wal;
-        let seq_counter = &mut self.seq_counter;
-        let evs = Self::run_future(rt, async {
-            reconciler
+        let reconciler = self.reconciler.clone();
+        let mut risk = std::mem::replace(
+            &mut self.risk,
+            RiskController::new(RiskRailsConfig::default()),
+        );
+        let mut local_orders = std::mem::take(&mut self.local_orders);
+        let mut local_positions = std::mem::take(&mut self.local_positions);
+        let mut wal = std::mem::replace(&mut self.wal, OrderWal::memory());
+        let mut seq_counter = self.seq_counter;
+        match self.rt.block_on(async move {
+            let evs = reconciler
                 .execute_max_daily_loss_breach_with_wal(
                     &client,
-                    risk,
-                    local_orders,
-                    local_positions,
-                    Some(wal),
-                    Some(seq_counter),
+                    &mut risk,
+                    &mut local_orders,
+                    &mut local_positions,
+                    Some(&mut wal),
+                    Some(&mut seq_counter),
                     crate::exec::reconciler::DEFAULT_BREACH_CANCEL_CONFIRM_TIMEOUT,
                 )
-                .await
-        });
-        self.outgoing_events.extend(evs.clone());
-        evs
+                .await;
+            (risk, local_orders, local_positions, wal, seq_counter, evs)
+        }) {
+            Ok((risk, local_orders, local_positions, wal, seq_counter, evs)) => {
+                self.risk = risk;
+                self.local_orders = local_orders;
+                self.local_positions = local_positions;
+                self.wal = wal;
+                self.seq_counter = self.seq_counter.max(seq_counter);
+                self.outgoing_events.extend(evs.clone());
+                evs
+            }
+            Err(err) => {
+                let msg = format!("MAX_DAILY_LOSS breach runtime error: {err}");
+                self.risk.lock_entries(&msg);
+                let ev = ExecEvent::Halt { reason: msg };
+                self.outgoing_events.push_back(ev.clone());
+                vec![ev]
+            }
+        }
     }
 
     /// Snapshot returns open orders, positions, and trades (Section 3).

@@ -23,6 +23,7 @@ fn append_wal_warn(wal: &mut Option<&mut OrderWal>, tracker: &OrderTracker) {
     }
 }
 
+#[derive(Clone)]
 pub struct Reconciler {
     correlation_gen: CorrelationGenerator,
 }
