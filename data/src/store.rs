@@ -16,7 +16,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 pub struct Store {
@@ -84,6 +87,78 @@ impl Store {
         Ok(out)
     }
 
+    pub(crate) fn stage_series_partitions(
+        &self,
+        id: &str,
+        tf: Tf,
+        bars: &[Bar],
+    ) -> Result<StagedSeries, DataError> {
+        Self::validate_id(id)?;
+        let mut groups: BTreeMap<PathBuf, BTreeMap<i64, Bar>> = BTreeMap::new();
+        for b in bars {
+            groups
+                .entry(self.partition(id, tf, b.ts))
+                .or_default()
+                .insert(b.ts, b.clone());
+        }
+        let mut staged = StagedSeries {
+            parts: Vec::with_capacity(groups.len()),
+            installed: Vec::new(),
+        };
+        for (target_path, row_map) in groups {
+            if let Some(p) = target_path.parent() {
+                fs::create_dir_all(p)?;
+            }
+            let rows: Vec<Bar> = row_map.into_values().collect();
+            let tmp_path = unique_tmp_path(&target_path, "tmp");
+            let sum = write_parquet_file(&tmp_path, &rows)?;
+            let first_ts = rows.first().unwrap().ts;
+            let last_ts = rows.last().unwrap().ts;
+            let row_count = rows.len();
+            staged.parts.push(StagedPartition {
+                tmp_path,
+                target_path: target_path.clone(),
+                meta: PartitionMeta {
+                    path: target_path,
+                    checksum: sum,
+                    first_ts,
+                    last_ts,
+                    rows: row_count,
+                },
+            });
+        }
+        Ok(staged)
+    }
+
+    pub(crate) fn remove_superseded_files(
+        &self,
+        id: &str,
+        tf: Tf,
+        old_paths: &[PathBuf],
+        keep_paths: &std::collections::HashSet<String>,
+    ) {
+        let norm = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        for old in old_paths {
+            if !keep_paths.contains(&norm(old)) {
+                let _ = fs::remove_file(old);
+            }
+        }
+        if Self::validate_id(id).is_ok() {
+            let dir = self.root.join("candles").join(id).join(tf.as_str());
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && p.extension().and_then(|x| x.to_str()) == Some("parquet")
+                        && !keep_paths.contains(&norm(&p))
+                    {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+
     fn write_one(&self, path: &Path, bars: &[Bar]) -> Result<(String, i64, i64, usize), DataError> {
         if let Some(p) = path.parent() {
             fs::create_dir_all(p)?;
@@ -112,66 +187,12 @@ impl Store {
             map.insert(b.ts, b.clone());
         }
         let rows: Vec<_> = map.into_values().collect();
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("ts", DataType::Int64, false),
-            Field::new("open", DataType::Float64, false),
-            Field::new("high", DataType::Float64, false),
-            Field::new("low", DataType::Float64, false),
-            Field::new("close", DataType::Float64, false),
-            Field::new("volume", DataType::Float64, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int64Array::from(
-                    rows.iter().map(|x| x.ts).collect::<Vec<_>>(),
-                )),
-                Arc::new(Float64Array::from(
-                    rows.iter().map(|x| x.open).collect::<Vec<_>>(),
-                )),
-                Arc::new(Float64Array::from(
-                    rows.iter().map(|x| x.high).collect::<Vec<_>>(),
-                )),
-                Arc::new(Float64Array::from(
-                    rows.iter().map(|x| x.low).collect::<Vec<_>>(),
-                )),
-                Arc::new(Float64Array::from(
-                    rows.iter().map(|x| x.close).collect::<Vec<_>>(),
-                )),
-                Arc::new(Float64Array::from(
-                    rows.iter().map(|x| x.volume).collect::<Vec<_>>(),
-                )),
-            ],
-        )
-        .map_err(|e| DataError::Invalid(e.to_string()))?;
-        let tmp = path.with_extension(format!(
-            "parquet.tmp-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
-        let file = File::create(&tmp)?;
-        let sync_file = file.try_clone()?;
-        let mut hasher = Sha256::new();
-        let props = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .build();
-        {
-            let hw = HashingWriter {
-                inner: file,
-                hasher: &mut hasher,
-            };
-            let mut writer = ArrowWriter::try_new(hw, schema, Some(props))
-                .map_err(|e| DataError::Invalid(e.to_string()))?;
-            writer
-                .write(&batch)
-                .map_err(|e| DataError::Invalid(e.to_string()))?;
-            writer
-                .close()
-                .map_err(|e| DataError::Invalid(e.to_string()))?;
+        let tmp = unique_tmp_path(path, "tmp");
+        let sum = write_parquet_file(&tmp, &rows)?;
+        if let Err(e) = atomic_replace(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        sync_file.sync_all()?;
-        atomic_replace(&tmp, path)?;
-        let sum = format!("{:x}", hasher.finalize());
         Ok((
             sum,
             rows.first().unwrap().ts,
@@ -279,6 +300,159 @@ pub(crate) fn atomic_replace(from: &Path, to: &Path) -> Result<(), DataError> {
 pub(crate) fn atomic_replace(from: &Path, to: &Path) -> Result<(), DataError> {
     fs::rename(from, to)?;
     Ok(())
+}
+
+pub(crate) struct StagedPartition {
+    pub(crate) tmp_path: PathBuf,
+    pub(crate) target_path: PathBuf,
+    pub(crate) meta: PartitionMeta,
+}
+
+struct InstalledBackup {
+    target_path: PathBuf,
+    backup_path: Option<PathBuf>,
+}
+
+/// Holds staged Parquet temp files and backups of overwritten partitions.
+/// Dropping without calling `finalize()` rolls back any installed replacements
+/// and removes unconsumed temp files.
+pub(crate) struct StagedSeries {
+    pub(crate) parts: Vec<StagedPartition>,
+    installed: Vec<InstalledBackup>,
+}
+
+impl StagedSeries {
+    pub(crate) fn install_all(&mut self) -> Result<(), DataError> {
+        for part in &self.parts {
+            let backup_path = if part.target_path.exists() {
+                let bak = unique_tmp_path(&part.target_path, "bak");
+                if fs::hard_link(&part.target_path, &bak).is_err() {
+                    if let Err(e) = fs::copy(&part.target_path, &bak) {
+                        let _ = fs::remove_file(&bak);
+                        self.rollback();
+                        return Err(e.into());
+                    }
+                }
+                Some(bak)
+            } else {
+                None
+            };
+            if let Err(e) = atomic_replace(&part.tmp_path, &part.target_path) {
+                if let Some(bak) = backup_path {
+                    let _ = fs::remove_file(&bak);
+                }
+                self.rollback();
+                return Err(e);
+            }
+            self.installed.push(InstalledBackup {
+                target_path: part.target_path.clone(),
+                backup_path,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollback(&mut self) {
+        for entry in self.installed.drain(..).rev() {
+            if let Some(bak) = entry.backup_path {
+                let _ = atomic_replace(&bak, &entry.target_path);
+            } else {
+                let _ = fs::remove_file(&entry.target_path);
+            }
+        }
+    }
+
+    pub(crate) fn finalize(mut self) {
+        for entry in self.installed.drain(..) {
+            if let Some(bak) = entry.backup_path {
+                let _ = fs::remove_file(&bak);
+            }
+        }
+        self.parts.clear();
+    }
+}
+
+impl Drop for StagedSeries {
+    fn drop(&mut self) {
+        self.rollback();
+        for part in &self.parts {
+            let _ = fs::remove_file(&part.tmp_path);
+        }
+    }
+}
+
+fn unique_tmp_path(target: &Path, tag: &str) -> PathBuf {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    target.with_extension(format!(
+        "parquet.{tag}-{}-{}-{}",
+        std::process::id(),
+        seq,
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ))
+}
+
+fn write_parquet_file(tmp: &Path, rows: &[Bar]) -> Result<String, DataError> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("open", DataType::Float64, false),
+        Field::new("high", DataType::Float64, false),
+        Field::new("low", DataType::Float64, false),
+        Field::new("close", DataType::Float64, false),
+        Field::new("volume", DataType::Float64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(
+                rows.iter().map(|x| x.ts).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(
+                rows.iter().map(|x| x.open).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(
+                rows.iter().map(|x| x.high).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(
+                rows.iter().map(|x| x.low).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(
+                rows.iter().map(|x| x.close).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(
+                rows.iter().map(|x| x.volume).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .map_err(|e| DataError::Invalid(e.to_string()))?;
+    let res = (|| -> Result<String, DataError> {
+        let file = File::create(tmp)?;
+        let sync_file = file.try_clone()?;
+        let mut hasher = Sha256::new();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        {
+            let hw = HashingWriter {
+                inner: file,
+                hasher: &mut hasher,
+            };
+            let mut writer = ArrowWriter::try_new(hw, schema, Some(props))
+                .map_err(|e| DataError::Invalid(e.to_string()))?;
+            writer
+                .write(&batch)
+                .map_err(|e| DataError::Invalid(e.to_string()))?;
+            writer
+                .close()
+                .map_err(|e| DataError::Invalid(e.to_string()))?;
+        }
+        sync_file.sync_all()?;
+        Ok(format!("{:x}", hasher.finalize()))
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    res
 }
 
 struct HashingWriter<'a, W> {

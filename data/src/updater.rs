@@ -326,24 +326,35 @@ impl Updater {
                             staged.extend(complete);
                         }
 
-                        // Staging succeeded without error; now safe to purge old files and catalog entries
-                        self.catalog
-                            .conn
-                            .execute("UPDATE series SET needs_refresh=1 WHERE id=?1", [sid])?;
-                        self.store.remove_series_files(security_id, tf)?;
-                        let parts = if staged.is_empty() {
-                            Vec::new()
-                        } else {
-                            self.store.write_partitions(security_id, tf, &staged)?
-                        };
+                        // Stage new partition files to temp files before modifying DB or deleting
+                        // any existing historical Parquet files.
+                        let mut staged_series = self
+                            .store
+                            .stage_series_partitions(security_id, tf, &staged)?;
+                        let keep_paths: std::collections::HashSet<String> = staged_series
+                            .parts
+                            .iter()
+                            .map(|sp| sp.target_path.to_string_lossy().replace('\\', "/"))
+                            .collect();
                         let tx = self
                             .catalog
                             .conn
                             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                        let old_paths: Vec<std::path::PathBuf> = {
+                            let mut q =
+                                tx.prepare("SELECT path FROM partitions WHERE series_id=?1")?;
+                            let rows = q
+                                .query_map([sid], |r| r.get::<_, String>(0))?
+                                .collect::<Result<Vec<_>, _>>()?;
+                            rows.into_iter()
+                                .map(|rel| self.store.root.join(rel))
+                                .collect()
+                        };
                         tx.execute("DELETE FROM partitions WHERE series_id=?1", [sid])?;
                         tx.execute("DELETE FROM coverage WHERE series_id=?1", [sid])?;
                         tx.execute("DELETE FROM sessions WHERE series_id=?1", [sid])?;
-                        for part in &parts {
+                        for sp in &staged_series.parts {
+                            let part = &sp.meta;
                             let rel = part
                                 .path
                                 .strip_prefix(&self.store.root)
@@ -383,7 +394,16 @@ impl Updater {
                                 params![sid, first, last],
                             )?;
                         }
-                        tx.commit()?;
+                        // Install staged temp files (with backups for rollback) only after all DB
+                        // statements succeeded, then commit; delete superseded files only after commit.
+                        staged_series.install_all()?;
+                        if let Err(e) = tx.commit() {
+                            staged_series.rollback();
+                            return Err(e.into());
+                        }
+                        staged_series.finalize();
+                        self.store
+                            .remove_superseded_files(security_id, tf, &old_paths, &keep_paths);
                         return Ok(());
                     }
                     if kind == "revised" && !diffs.is_empty() {
@@ -680,6 +700,209 @@ mod tests {
             assert_eq!(bars.len(), 5, "d0 must not be deleted by corporate action rebuild");
             assert!(bars.iter().all(|b| (b.close - 51.0).abs() < 1e-6));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corporate_action_rebuild_preserves_existing_files_on_db_commit_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_corp_action_fail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("catalog.sqlite");
+        let d0 = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let d1 = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 1, 6).unwrap();
+        let d3 = NaiveDate::from_ymd_opt(2026, 1, 7).unwrap();
+        let d4 = NaiveDate::from_ymd_opt(2026, 1, 8).unwrap();
+
+        let (part_path, orig_bytes, orig_checksum) = {
+            let mut u = Updater {
+                client: Box::new(MockCorpActionApi {
+                    calls: Default::default(),
+                    all_dates: vec![d0, d2, d3],
+                    scale: 1.0,
+                }),
+                catalog: Catalog::open(&db).unwrap(),
+                store: Store::new(&dir),
+                max_retries: 0,
+                margin_seconds: 0,
+                reference_symbol_id: None,
+                budget_cap: DEFAULT_BUDGET_CAP,
+            };
+            u.update("1001", Tf::D1, "EQUITY", d0, d0).unwrap();
+            u.update("1001", Tf::D1, "EQUITY", d2, d3).unwrap();
+            let sid = u.catalog.series("1001", Tf::D1).unwrap();
+            let (rel, sum): (String, String) = u
+                .catalog
+                .conn
+                .query_row(
+                    "SELECT path, checksum FROM partitions WHERE series_id=?1",
+                    [sid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let full = dir.join(rel);
+            let bytes = std::fs::read(&full).unwrap();
+            (full, bytes, sum)
+        };
+
+        // Simulate DB failure when replacing partitions during corporate-action rebuild.
+        let cat = Catalog::open(&db).unwrap();
+        cat.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_part_insert BEFORE INSERT ON partitions \
+                 BEGIN SELECT RAISE(ABORT, 'simulated db failure'); END;",
+            )
+            .unwrap();
+        let mut u = Updater {
+            client: Box::new(MockCorpActionApi {
+                calls: Default::default(),
+                all_dates: vec![d0, d1, d2, d3, d4],
+                scale: 0.5,
+            }),
+            catalog: cat,
+            store: Store::new(&dir),
+            max_retries: 0,
+            margin_seconds: 0,
+            reference_symbol_id: None,
+            budget_cap: DEFAULT_BUDGET_CAP,
+        };
+        let res = u.update("1001", Tf::D1, "EQUITY", d1, d4);
+        assert!(res.is_err(), "rebuild must fail when DB trigger aborts");
+
+        // Existing Parquet file and catalog row must remain intact with no temp/backup leftovers.
+        assert!(part_path.exists(), "existing parquet file must survive failed rebuild");
+        assert_eq!(std::fs::read(&part_path).unwrap(), orig_bytes);
+        let sid = u.catalog.series("1001", Tf::D1).unwrap();
+        let (rows, sum, needs_refresh): (i64, String, i64) = u
+            .catalog
+            .conn
+            .query_row(
+                "SELECT p.rows, p.checksum, s.needs_refresh FROM partitions p \
+                 JOIN series s ON s.id=p.series_id WHERE p.series_id=?1",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(rows, 3);
+        assert_eq!(sum, orig_checksum);
+        assert_eq!(needs_refresh, 0);
+
+        let leftovers: Vec<_> = std::fs::read_dir(part_path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp-") || n.contains(".bak-"))
+            .collect();
+        assert!(leftovers.is_empty(), "expected no leftover tmp/bak files, got {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corporate_action_rebuild_removes_superseded_partition_only_after_commit() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_corp_action_superseded_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("catalog.sqlite");
+        let old_yr = NaiveDate::from_ymd_opt(2025, 12, 31).unwrap();
+        let d1 = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 1, 6).unwrap();
+        let d3 = NaiveDate::from_ymd_opt(2026, 1, 7).unwrap();
+        let d4 = NaiveDate::from_ymd_opt(2026, 1, 8).unwrap();
+
+        // Initial load spans 2025 and 2026 partitions.
+        let old_2025_path = {
+            let mut u = Updater {
+                client: Box::new(MockCorpActionApi {
+                    calls: Default::default(),
+                    all_dates: vec![old_yr, d2, d3],
+                    scale: 1.0,
+                }),
+                catalog: Catalog::open(&db).unwrap(),
+                store: Store::new(&dir),
+                max_retries: 0,
+                margin_seconds: 0,
+                reference_symbol_id: None,
+                budget_cap: DEFAULT_BUDGET_CAP,
+            };
+            u.update("1001", Tf::D1, "EQUITY", old_yr, old_yr).unwrap();
+            u.update("1001", Tf::D1, "EQUITY", d2, d3).unwrap();
+            dir.join("candles").join("1001").join("1d").join("2025.parquet")
+        };
+        assert!(old_2025_path.exists());
+
+        // Rebuild returns only 2026 bars (2025 is superseded) -> commit succeeds and deletes 2025.parquet.
+        let mut u = Updater {
+            client: Box::new(MockCorpActionApi {
+                calls: Default::default(),
+                all_dates: vec![d1, d2, d3, d4],
+                scale: 0.5,
+            }),
+            catalog: Catalog::open(&db).unwrap(),
+            store: Store::new(&dir),
+            max_retries: 0,
+            margin_seconds: 0,
+            reference_symbol_id: None,
+            budget_cap: DEFAULT_BUDGET_CAP,
+        };
+        u.update("1001", Tf::D1, "EQUITY", d1, d4).unwrap();
+        assert!(!old_2025_path.exists(), "superseded 2025 partition must be deleted after commit");
+        let new_2026_path = dir.join("candles").join("1001").join("1d").join("2026.parquet");
+        let bars = read_bars(&new_2026_path).unwrap();
+        assert_eq!(bars.len(), 4);
+        assert!(bars.iter().all(|b| (b.close - 51.0).abs() < 1e-6));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corporate_action_rebuild_preserves_old_file_when_stage_write_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_corp_action_stage_fail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(&dir);
+        // Block the target directory with a regular file so stage_series_partitions fails cleanly.
+        let blocker = dir.join("candles").join("1001").join("1d");
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(&blocker, b"sentinel").unwrap();
+        let ts = NaiveDate::from_ymd_opt(2026, 1, 5)
+            .unwrap()
+            .and_hms_opt(9, 15, 0)
+            .unwrap()
+            .and_local_timezone(Kolkata)
+            .single()
+            .unwrap()
+            .timestamp();
+        let bar = Bar {
+            ts,
+            open: 10.0,
+            high: 11.0,
+            low: 9.0,
+            close: 10.5,
+            volume: 100.0,
+        };
+        assert!(store.stage_series_partitions("1001", Tf::D1, &[bar]).is_err());
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"sentinel");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
