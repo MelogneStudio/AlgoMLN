@@ -668,3 +668,37 @@ fn recursive_plugin_expanders_hit_depth_limit() {
         );
     }
 }
+
+#[test]
+fn hoisting_plugin_inside_at_timeframe_rejected_e0702() {
+    let mut reg = PluginRegistry::new();
+    reg.install_plugin(manifest("cross", "1.0.0", "h1", &[Capability::RegisterDsl]))
+        .unwrap();
+    reg.register_dsl(
+        "cross",
+        DslRegistration {
+            comparators: vec![crosses_above_comparator()],
+            suffixes: vec![bps_suffix()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let ext = reg.syntax_extensions();
+
+    // Hoisting comparator inside `@ 1d` must be rejected instead of leaking onto the base clock.
+    let bad = parse_with_extensions("entry = (close crosses_above open) @ 1d\nexit = false\n", &ext);
+    assert!(bad.diags.is_empty(), "{:?}", bad.diags);
+    let expanded_bad = expand_program(&bad.program, &reg);
+    assert!(
+        expanded_bad.diags.iter().any(|d| d.code == "E0702"),
+        "expected E0702 when hoisting inside `@ 1d`, got {:?}",
+        expanded_bad.diags
+    );
+
+    // Pure (non-hoisting) suffix inside `@ 1d` continues to expand normally.
+    let ok = parse_with_extensions("entry = (close > 10bps) @ 1d\nexit = false\n", &ext);
+    assert!(ok.diags.is_empty(), "{:?}", ok.diags);
+    let expanded_ok = expand_program(&ok.program, &reg);
+    assert!(expanded_ok.diags.is_empty(), "{:?}", expanded_ok.diags);
+}

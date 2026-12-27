@@ -580,13 +580,33 @@ fn expand_expr(
             name: name.clone(),
             span: *span,
         },
-        Expr::At { base, tf, span } => Expr::At {
-            base: Box::new(expand_expr(
-                base, registry, hygiene, hoisted, diags, depth, steps,
-            )),
-            tf: *tf,
-            span: *span,
-        },
+        Expr::At { base, tf, span } => {
+            let mut inner_hoisted = Vec::new();
+            let expanded_base = expand_expr(
+                base,
+                registry,
+                hygiene,
+                &mut inner_hoisted,
+                diags,
+                depth,
+                steps,
+            );
+            if !inner_hoisted.is_empty() {
+                diags.push(Diagnostic::error(
+                    "E0702",
+                    format!(
+                        "plugin expansion inside `@ {tf}` cannot hoist statements onto the base clock"
+                    ),
+                    *span,
+                ));
+                return Expr::Error(*span);
+            }
+            Expr::At {
+                base: Box::new(expanded_base),
+                tf: *tf,
+                span: *span,
+            }
+        }
     }
 }
 
