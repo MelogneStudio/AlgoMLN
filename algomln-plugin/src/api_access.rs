@@ -199,6 +199,18 @@ pub struct ApiAccessService {
     cancelled: Mutex<HashMap<u64, CancelState>>,
 }
 
+struct HandleGuard<'a> {
+    svc: &'a ApiAccessService,
+    plugin_id: &'a str,
+    handle: u64,
+}
+
+impl Drop for HandleGuard<'_> {
+    fn drop(&mut self) {
+        self.svc.release_handle(self.plugin_id, self.handle);
+    }
+}
+
 impl ApiAccessService {
     pub fn new(
         resolver: Arc<dyn DnsResolver>,
@@ -334,7 +346,8 @@ impl ApiAccessService {
         self.execute_with_handle(plugin_id, cap, req, handle)
     }
 
-    /// Executes an already-allocated request handle synchronously and releases it.
+    /// Executes an already-allocated request handle synchronously and releases it
+    /// (including on early error returns or panics).
     pub fn execute_with_handle(
         &self,
         plugin_id: &str,
@@ -342,9 +355,12 @@ impl ApiAccessService {
         req: &HttpRequest,
         handle: u64,
     ) -> Result<HttpResponse, ApiAccessError> {
-        let res = self.execute_inner(plugin_id, cap, req, handle);
-        self.release_handle(plugin_id, handle);
-        res
+        let _guard = HandleGuard {
+            svc: self,
+            plugin_id,
+            handle,
+        };
+        self.execute_inner(plugin_id, cap, req, handle)
     }
 
     /// Dispatches an already-allocated request handle asynchronously, invoking `on_done`
@@ -359,13 +375,63 @@ impl ApiAccessService {
     ) where
         F: FnOnce(u64, Result<HttpResponse, ApiAccessError>) + Send + 'static,
     {
+        self.dispatch_with_spawner(plugin_id, cap, req, handle, on_done, |name, job| {
+            std::thread::Builder::new().name(name).spawn(job).map(|_| ())
+        });
+    }
+
+    fn dispatch_with_spawner<F, S>(
+        self: &Arc<Self>,
+        plugin_id: String,
+        cap: ApiAccessCap,
+        req: HttpRequest,
+        handle: u64,
+        on_done: F,
+        spawner: S,
+    ) where
+        F: FnOnce(u64, Result<HttpResponse, ApiAccessError>) + Send + 'static,
+        S: FnOnce(String, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    {
         let svc = Arc::clone(self);
-        let _ = std::thread::Builder::new()
-            .name(format!("algomln-http-{handle}"))
-            .spawn(move || {
-                let res = svc.execute_with_handle(&plugin_id, &cap, &req, handle);
-                on_done(handle, res);
+        let plugin_id_for_err = plugin_id.clone();
+        let on_done_slot = Arc::new(Mutex::new(Some(on_done)));
+        let on_done_spawn = Arc::clone(&on_done_slot);
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                svc.execute_with_handle(&plugin_id, &cap, &req, handle)
+            }))
+            .unwrap_or_else(|_| {
+                Err(ApiAccessError::new(
+                    "PL0711",
+                    crate::abi::ABI_ERR_INTERNAL,
+                    "HTTP worker panicked",
+                ))
             });
+            if let Some(cb) = on_done_spawn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                cb(handle, res);
+            }
+        });
+        if let Err(err) = spawner(format!("algomln-http-{handle}"), job) {
+            self.release_handle(&plugin_id_for_err, handle);
+            if let Some(cb) = on_done_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                cb(
+                    handle,
+                    Err(ApiAccessError::new(
+                        "PL0711",
+                        crate::abi::ABI_ERR_INTERNAL,
+                        format!("HTTP worker thread spawn failed: {err}"),
+                    )),
+                );
+            }
+        }
     }
 
     fn execute_inner(
@@ -589,10 +655,7 @@ impl ApiAccessService {
                     ApiAccessError::new("PL0709", crate::abi::ABI_ERR_INVALID_ARG, "bad Location")
                 })?;
                 let parsed = reqwest::Url::parse(loc_str)
-                    .or_else(|_| {
-                        let base = reqwest::Url::parse(&url).unwrap();
-                        base.join(loc_str)
-                    })
+                    .or_else(|_| reqwest::Url::parse(&url).and_then(|base| base.join(loc_str)))
                     .map_err(|_| {
                         ApiAccessError::new(
                             "PL0709",
@@ -1198,6 +1261,94 @@ mod tests {
         );
         for denied in ["CONNECT", "TRACE", "PROPFIND"] {
             assert_eq!(validate_method(denied, &cap).unwrap_err().code, "PL0704");
+        }
+    }
+
+    #[test]
+    fn handle_guard_releases_in_flight_slot_on_panic() {
+        let svc = ApiAccessService::new(
+            Arc::new(SystemDnsResolver),
+            KeyStoreService::default(),
+            AuditLog::new(),
+            ApiAccessConfig::default(),
+        )
+        .unwrap();
+        let cap = cap_with_methods(&["GET"]);
+        let mut handles = Vec::new();
+        for _ in 0..MAX_IN_FLIGHT_PER_PLUGIN {
+            handles.push(svc.allocate_handle("p1", &cap, RunMode::Live).unwrap());
+        }
+        assert_eq!(
+            svc.allocate_handle("p1", &cap, RunMode::Live)
+                .unwrap_err()
+                .code,
+            "PL0710"
+        );
+
+        let h0 = handles.remove(0);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = HandleGuard {
+                svc: &svc,
+                plugin_id: "p1",
+                handle: h0,
+            };
+            panic!("boom");
+        }));
+
+        // Slot released despite unwind.
+        let replacement = svc.allocate_handle("p1", &cap, RunMode::Live).unwrap();
+        handles.push(replacement);
+        for h in handles {
+            svc.release_handle("p1", h);
+        }
+    }
+
+    #[test]
+    fn dispatch_spawn_failure_releases_handle_and_notifies_callback() {
+        let svc = Arc::new(
+            ApiAccessService::new(
+                Arc::new(SystemDnsResolver),
+                KeyStoreService::default(),
+                AuditLog::new(),
+                ApiAccessConfig::default(),
+            )
+            .unwrap(),
+        );
+        let cap = cap_with_methods(&["GET"]);
+        let mut handles = Vec::new();
+        for _ in 0..MAX_IN_FLIGHT_PER_PLUGIN {
+            handles.push(svc.allocate_handle("p1", &cap, RunMode::Live).unwrap());
+        }
+        let target = handles.remove(0);
+        let req = HttpRequest {
+            method: "GET".to_string(),
+            host: "api.example.com".to_string(),
+            port: Some(443),
+            use_http_dev: false,
+            path_and_query: "/".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            auth: None,
+            timeout_ms: None,
+        };
+        let seen = Arc::new(Mutex::new(None));
+        let seen_cb = Arc::clone(&seen);
+        svc.dispatch_with_spawner(
+            "p1".to_string(),
+            cap.clone(),
+            req,
+            target,
+            move |h, res| {
+                *seen_cb.lock().unwrap() = Some((h, res.unwrap_err().code));
+            },
+            |_name, _job| Err(std::io::Error::new(std::io::ErrorKind::Other, "no threads")),
+        );
+
+        assert_eq!(*seen.lock().unwrap(), Some((target, "PL0711")));
+        let replacement = svc.allocate_handle("p1", &cap, RunMode::Live).unwrap();
+        handles.push(replacement);
+        for h in handles {
+            svc.release_handle("p1", h);
         }
     }
 }
