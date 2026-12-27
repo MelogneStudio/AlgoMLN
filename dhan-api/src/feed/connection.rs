@@ -359,6 +359,7 @@ async fn run_feed_loop(
         let mut ltt_detector = LttDetector::new(config.ltt_detector_config.clone());
         let mut ticker = tokio::time::interval(Duration::from_millis(1000));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut disconnect_emitted = false;
 
         loop {
             if shutdown.load(Ordering::SeqCst) {
@@ -567,6 +568,7 @@ async fn run_feed_loop(
                                 Packet::Disconnect { reason } => {
                                     eprintln!("received feed disconnect code: {reason}");
                                     let _ = tx.try_send(FeedEvent::Disconnected { reason: Some(reason) });
+                                    disconnect_emitted = true;
                                     if reason == 805 {
                                         // Spec: Code 805 means more than 5 connections exist, so do not retry in a loop
                                         eprintln!("fatal error: Dhan code 805 (connection limit exceeded)");
@@ -614,7 +616,9 @@ async fn run_feed_loop(
             }
         }
 
-        let _ = tx.try_send(FeedEvent::Disconnected { reason: None });
+        if !disconnect_emitted {
+            let _ = tx.try_send(FeedEvent::Disconnected { reason: None });
+        }
         metrics.reconnects += 1;
         reconnect_attempt += 1;
         if let Ok(mut lock) = shared_metrics.try_lock() {
