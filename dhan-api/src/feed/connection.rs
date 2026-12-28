@@ -567,6 +567,11 @@ async fn run_feed_loop(
                                 }
                                 Packet::Disconnect { reason } => {
                                     eprintln!("received feed disconnect code: {reason}");
+                                    if let Some(r) = recorder.as_mut() {
+                                        if let Err(e) = r.flush() {
+                                            eprintln!("WARNING: failed to flush record file: {e}");
+                                        }
+                                    }
                                     let _ = tx.try_send(FeedEvent::Disconnected { reason: Some(reason) });
                                     disconnect_emitted = true;
                                     if reason == 805 {
