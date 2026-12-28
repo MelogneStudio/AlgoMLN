@@ -313,7 +313,14 @@ fn select_and_configure_backend() -> GraphicsBackendChoice {
         wgpu_settings.backends = wgpu::Backends::VULKAN;
         GraphicsBackendChoice::VulkanTransparent
     } else {
-        wgpu_settings.backends = wgpu::Backends::DX12;
+        #[cfg(windows)]
+        {
+            wgpu_settings.backends = wgpu::Backends::DX12;
+        }
+        #[cfg(not(windows))]
+        {
+            wgpu_settings.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        }
         GraphicsBackendChoice::SolidFallback
     };
 
