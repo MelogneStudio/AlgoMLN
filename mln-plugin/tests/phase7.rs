@@ -790,7 +790,13 @@ exit = close < nest.emit_bps()
     let expanded = expand_program(&parsed.program, &reg);
     assert!(expanded.diags.is_empty(), "{:?}", expanded.diags);
     let dumped = dump(&expanded.program);
-    assert!(!dumped.contains("bps"), "suffix in hoisted statement was not expanded: {dumped}");
+    assert!(
+        dumped.contains("(* 10 0.0001)")
+            && dumped.contains("(* 25 0.0001)")
+            && !dumped.contains("10bps")
+            && !dumped.contains("25bps"),
+        "suffix in hoisted statement was not expanded: {dumped}"
+    );
     let checked = check(&expanded.program, &std_registry(), &CheckConfig::default());
     assert!(checked.diags.is_empty(), "{:?}", checked.diags);
 }
