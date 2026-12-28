@@ -38,3 +38,51 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  viewer-screenshot:
+    name: Viewer screenshot (ubuntu-latest, Xvfb + lavapipe)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux GUI, Vulkan software, and Xvfb dependencies
+        run: >
+          sudo apt-get update &&
+          sudo apt-get install -y
+          pkg-config libfontconfig1-dev libfreetype6-dev libxkbcommon-dev
+          libxkbcommon-x11-0 libxcb1 libxcb-render0 libxcb-shape0 libxcb-xfixes0
+          xvfb mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri scrot
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build algomln-cli with viewer UI
+        run: cargo build -p algomln-cli --features viewer
+      - name: Generate sample backtest run
+        run: |
+          mkdir -p /tmp/ci-data /tmp/ci-run
+          { echo "ts,open,high,low,close,volume"; sed -n '2,2500p' sample-data/nifty_1min.csv | sed 's/$/,1000/'; } > /tmp/ci-data/NIFTY.csv
+          ./target/debug/algomln-cli run sample-files/nifty_sma_cross.algomln \
+            --data /tmp/ci-data --tf 1m --from 2024-05-03 --to 2024-05-10 \
+            --csv-tz +05:30 --out /tmp/ci-run
+      - name: Launch viewer under Xvfb and capture screenshot
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          RUST_BACKTRACE: "1"
+        run: |
+          mkdir -p /tmp/viewer-artifacts
+          xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+            ./target/debug/algomln-cli view /tmp/ci-run --data /tmp/ci-data \
+              > /tmp/viewer-artifacts/viewer.log 2>&1 &
+            PID=$!
+            sleep 5
+            scrot -z /tmp/viewer-artifacts/viewer.png
+            kill "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+          '
+          ls -la /tmp/viewer-artifacts
+          cat /tmp/viewer-artifacts/viewer.log
+      - name: Upload viewer screenshot artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: viewer-screenshot
+          path: /tmp/viewer-artifacts/
+          if-no-files-found: warn
