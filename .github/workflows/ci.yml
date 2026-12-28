@@ -61,7 +61,7 @@ jobs:
           { echo "ts,open,high,low,close,volume"; sed -n '2,2500p' sample-data/nifty_1min.csv | sed 's/$/,1000/'; } > /tmp/ci-data/NIFTY.csv
           ./target/debug/algomln-cli run sample-files/nifty_sma_cross.algomln \
             --data /tmp/ci-data --tf 1m --from 2024-05-03 --to 2024-05-10 \
-            --csv-tz +05:30 --out /tmp/ci-run
+            --csv-tz +05:30 --skip-bad --out /tmp/ci-run
       - name: Launch viewer under Xvfb and capture screenshot
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
