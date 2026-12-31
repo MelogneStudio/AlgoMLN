@@ -759,10 +759,10 @@ mod tests {
         ext.comparators.insert("near".into());
 
         for src in [
-            "score s weight 1:\n  points 1 if close near open near low\n",
-            "portfolio:\n  rank close near open near low\n",
-            "state st:\n  init = 0\n  reset = close near open near low\n",
-            "on close near open near low:\n  x = 1\n",
+            "score s weight 1:\n    points 1 if close near open near low\n",
+            "portfolio:\n    rank close near open near low\n",
+            "state st:\n    init = 0\n    reset = close near open near low\n",
+            "on close near open near low:\n    x = 1\n",
             "x = (close near open near low).flag\n",
             "x = (close near open near low)@5m\n",
         ] {
@@ -781,7 +781,7 @@ mod tests {
             keyword: "guard".into(),
             clauses: vec![],
             expand: "template".into(),
-            template: Some("on enter:\n  {{body}}\n".into()),
+            template: Some("on enter:\n    {{body}}\n".into()),
         };
         let block = PluginBlock {
             keyword: mln_lang::Ident {
