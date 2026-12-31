@@ -25,6 +25,8 @@ pub struct OrderUpdateWsConfig {
     pub url: String,
     pub client_id: String,
     pub token: String,
+    /// Optional dynamic token provider consulted on every reconnect attempt.
+    pub token_provider: Option<std::sync::Arc<dyn crate::token::TokenProvider>>,
     pub staleness_timeout: Duration,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
@@ -36,6 +38,7 @@ impl Default for OrderUpdateWsConfig {
             url: DEFAULT_WS_ORDER_UPDATE_URL.into(),
             client_id: String::new(),
             token: String::new(),
+            token_provider: None,
             staleness_timeout: DEFAULT_STALENESS_TIMEOUT,
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
@@ -102,6 +105,33 @@ pub fn spawn_order_update_ws(
                 break;
             }
 
+            let active_token = match config.token_provider.as_ref() {
+                Some(provider) => match provider.access_token() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        if !send_event_or_shutdown(
+                            &conn_event_tx,
+                            WsConnectionEvent::Disconnected(format!(
+                                "failed refreshing token: {}",
+                                redact_token_in_message(&e.to_string(), &config.token)
+                            )),
+                            &mut shutdown_rx,
+                            "disconnect",
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                        if !sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                            return;
+                        }
+                        backoff = (backoff * 2).min(config.max_backoff);
+                        continue;
+                    }
+                },
+                None => config.token.clone(),
+            };
+
             // Attempt connection with timeout
             let connect_res = match tokio::time::timeout(
                 DEFAULT_CONNECT_TIMEOUT,
@@ -109,7 +139,7 @@ pub fn spawn_order_update_ws(
             )
             .await
             {
-                Ok(res) => res.map_err(|e| redact_token_in_message(&e.to_string(), &config.token)),
+                Ok(res) => res.map_err(|e| redact_token_in_message(&e.to_string(), &active_token)),
                 Err(_) => Err(format!(
                     "connect timeout after {}s",
                     DEFAULT_CONNECT_TIMEOUT.as_secs()
@@ -122,7 +152,7 @@ pub fn spawn_order_update_ws(
                         "LoginReq": {
                             "MsgCode": 42,
                             "ClientId": config.client_id,
-                            "Token": config.token,
+                            "Token": active_token,
                         },
                         "UserType": "SELF"
                     });
@@ -136,7 +166,7 @@ pub fn spawn_order_update_ws(
                         Ok(Ok(())) => None,
                         Ok(Err(e)) => Some(format!(
                             "failed sending auth frame: {}",
-                            redact_token_in_message(&e.to_string(), &config.token)
+                            redact_token_in_message(&e.to_string(), &active_token)
                         )),
                         Err(_) => Some("timed out sending auth frame".to_string()),
                     };
@@ -224,7 +254,7 @@ pub fn spawn_order_update_ws(
                                     Ok(Err(e)) => {
                                         let msg = format!(
                                             "ping send failed: {}",
-                                            redact_token_in_message(&e.to_string(), &config.token)
+                                            redact_token_in_message(&e.to_string(), &active_token)
                                         );
                                         if !send_event_or_shutdown(
                                             &conn_event_tx,
@@ -284,7 +314,7 @@ pub fn spawn_order_update_ws(
                                             Ok(Err(e)) => {
                                                 let msg = format!(
                                                     "pong send failed: {}",
-                                                    redact_token_in_message(&e.to_string(), &config.token)
+                                                    redact_token_in_message(&e.to_string(), &active_token)
                                                 );
                                                 if !send_event_or_shutdown(
                                                     &conn_event_tx,
