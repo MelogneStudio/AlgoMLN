@@ -540,7 +540,7 @@ impl Manifest {
                     ConfigType::Str => "str",
                 },
             );
-            let _ = writeln!(out, "default = {}", cfg.default);
+            let _ = writeln!(out, "default = {}", format_toml_value(&cfg.default));
             if let Some(min) = cfg.min {
                 let _ = writeln!(out, "min = {min}");
             }
@@ -666,11 +666,48 @@ fn escape_toml_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
     out.push('"');
     out
+}
+
+fn format_toml_value(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::String(s) => escape_toml_str(s),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Array(items) => {
+            let rendered: Vec<String> = items.iter().map(format_toml_value).collect();
+            format!("[{}]", rendered.join(", "))
+        }
+        serde_json::Value::Object(map) => {
+            let fields: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{} = {}", format_toml_key(k), format_toml_value(v)))
+                .collect();
+            format!("{{ {} }}", fields.join(", "))
+        }
+        serde_json::Value::Null => escape_toml_str(""),
+    }
+}
+
+fn format_toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        key.to_string()
+    } else {
+        escape_toml_str(key)
+    }
 }
 
 fn write_toml_str(out: &mut String, key: &str, val: &str) {
@@ -680,4 +717,65 @@ fn write_toml_str(out: &mut String, key: &str, val: &str) {
 fn write_toml_str_list(out: &mut String, key: &str, vals: &[String]) {
     let quoted: Vec<String> = vals.iter().map(|s| escape_toml_str(s)).collect();
     let _ = writeln!(out, "{key} = [{}]", quoted.join(", "));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_toml_escapes_control_chars_and_formats_config_values() {
+        let m = Manifest {
+            schema: SUPPORTED_SCHEMA,
+            plugin: PluginMeta {
+                id: "toml-test".into(),
+                name: "Test\x00\x07\x08\x0c".into(),
+                version: "1.0.0".into(),
+                description: None,
+                entrypoint: "plugin.wasm".into(),
+                sha256: Some("00".repeat(32)),
+                min_host: None,
+            },
+            capabilities: Capabilities::default(),
+            config: vec![
+                ConfigEntry {
+                    key: "msg".into(),
+                    ty: ConfigType::Str,
+                    default: serde_json::json!("a\x01b\"c"),
+                    min: None,
+                    max: None,
+                    label: "Message".into(),
+                },
+                ConfigEntry {
+                    key: "meta".into(),
+                    ty: ConfigType::Str,
+                    default: serde_json::json!({"k": "v"}),
+                    min: None,
+                    max: None,
+                    label: "Meta".into(),
+                },
+                ConfigEntry {
+                    key: "empty".into(),
+                    ty: ConfigType::Str,
+                    default: serde_json::Value::Null,
+                    min: None,
+                    max: None,
+                    label: "Empty".into(),
+                },
+            ],
+            limits: Limits::default(),
+            backtest: None,
+            dsl: DslSection::default(),
+            visual: VisualSection::default(),
+        };
+        let toml_text = m.to_canonical_toml();
+        assert!(toml_text.contains(r#""Test\u0000\u0007\b\f""#));
+        assert!(toml_text.contains(r#"default = "a\u0001b\"c""#));
+        assert!(toml_text.contains(r#"default = { k = "v" }"#));
+        assert!(toml_text.contains(r#"default = """#));
+        let parsed: toml_edit::DocumentMut = toml_text
+            .parse()
+            .expect("canonical TOML must parse cleanly");
+        assert_eq!(parsed["plugin"]["id"].as_str(), Some("toml-test"));
+    }
 }
