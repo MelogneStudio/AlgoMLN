@@ -1153,25 +1153,37 @@ fn is_blocked_ipv4(v4: Ipv4Addr) -> bool {
         || (o[0] == 169 && o[1] == 254) // 169.254.0.0/16
         || (o[0] == 172 && (16..=31).contains(&o[1])) // 172.16.0.0/12
         || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // 192.0.2.0/24 (TEST-NET-1)
         || (o[0] == 192 && o[1] == 168) // 192.168.0.0/16
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // 198.51.100.0/24 (TEST-NET-2)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // 203.0.113.0/24 (TEST-NET-3)
         || o[0] >= 224 // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
 }
 
 fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
-    if v6.is_unspecified() || v6.is_loopback() {
+    if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() {
         return true;
     }
     if let Some(v4) = v6.to_ipv4_mapped() {
         return is_blocked_ipv4(v4);
     }
     let seg = v6.segments();
+    // Deprecated IPv4-compatible ::/96 -> check embedded IPv4
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+        let embedded = Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
+        return is_blocked_ipv4(embedded);
+    }
     // fe80::/10 link-local
     if (seg[0] & 0xffc0) == 0xfe80 {
         return true;
     }
     // fc00::/7 unique local
     if (seg[0] & 0xfe00) == 0xfc00 {
+        return true;
+    }
+    // Local-use NAT64 64:ff9b:1::/48 (RFC 8215)
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
         return true;
     }
     // NAT64 64:ff9b::/96 -> check embedded IPv4
@@ -1183,6 +1195,18 @@ fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
         && seg[5] == 0
     {
         let embedded = Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
+        return is_blocked_ipv4(embedded);
+    }
+    // 6to4 2002::/16 -> check embedded IPv4
+    if seg[0] == 0x2002 {
+        let embedded = Ipv4Addr::from(((seg[1] as u32) << 16) | (seg[2] as u32));
+        return is_blocked_ipv4(embedded);
+    }
+    // Teredo 2001:0000::/32 -> check inverted embedded IPv4
+    if seg[0] == 0x2001 && seg[1] == 0x0000 {
+        let embedded = Ipv4Addr::from(
+            (((seg[6] ^ 0xffff) as u32) << 16) | ((seg[7] ^ 0xffff) as u32),
+        );
         return is_blocked_ipv4(embedded);
     }
     false
@@ -1349,6 +1373,30 @@ mod tests {
         handles.push(replacement);
         for h in handles {
             svc.release_handle("p1", h);
+        }
+    }
+
+    #[test]
+    fn is_blocked_ip_blocks_extended_ipv6_and_doc_ipv4_ranges() {
+        for addr in [
+            "192.0.2.1",
+            "198.51.100.5",
+            "203.0.113.9",
+            "ff02::1",
+            "64:ff9b:1::1",
+            "2002:7f00:0001::", // 6to4 -> 127.0.0.1
+            "2002:0a00:0001::", // 6to4 -> 10.0.0.1
+            "2001:0000:4136:e378:8000:63bf:80ff:fffe", // Teredo -> ~80ff:fffe = 127.0.0.1
+            "::127.0.0.1",
+            "::10.0.0.1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(is_blocked_ip(ip), "expected {addr} to be blocked");
+        }
+        // Public addresses remain allowed.
+        for addr in ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!is_blocked_ip(ip), "expected {addr} to be allowed");
         }
     }
 }
