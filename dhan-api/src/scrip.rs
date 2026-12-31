@@ -94,8 +94,8 @@ pub fn parse_scrip_master_detailed<R: std::io::Read>(
 
     for row in csv.records() {
         let r = row.map_err(|e| ApiError::Malformed(e.to_string()))?;
-        let exch = r.get(exchange).unwrap_or("");
-        let inst = r.get(instrument).unwrap_or("");
+        let exch = r.get(exchange).unwrap_or("").trim();
+        let inst = r.get(instrument).unwrap_or("").trim();
 
         if exch == "NSE" && (inst == "FUTSTK" || inst == "OPTSTK") {
             if let Some(und_id) = r.get(underlying_security_id) {
@@ -124,6 +124,7 @@ pub fn parse_scrip_master_detailed<R: std::io::Read>(
             let raw: f64 = r
                 .get(tick)
                 .ok_or_else(|| ApiError::Malformed("missing TICK_SIZE in record".into()))?
+                .trim()
                 .parse()
                 .map_err(|_| ApiError::Malformed("invalid TICK_SIZE".into()))?;
             if !raw.is_finite() || raw <= 0.0 || raw > i64::MAX as f64 {
@@ -135,6 +136,7 @@ pub fn parse_scrip_master_detailed<R: std::io::Read>(
             let lot_raw: f64 = r
                 .get(lot)
                 .ok_or_else(|| ApiError::Malformed("missing LOT_SIZE in record".into()))?
+                .trim()
                 .parse()
                 .map_err(|_| ApiError::Malformed("invalid LOT_SIZE".into()))?;
             if !lot_raw.is_finite()
