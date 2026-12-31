@@ -13,10 +13,10 @@ use toml_edit::{DocumentMut, Item};
 
 use crate::error::{Diagnostic, Severity};
 use crate::manifest::{
-    ApiAccessCap, BacktestSection, Capabilities, ConfigEntry, DslExtendCap, DslSection, ExecuteCap,
-    HostCeilings, KeyStoreCap, Limits, LogCap, Manifest, MarketDataCap, PluginMeta, PluginStateCap,
-    PortfolioReadCap, TimersCap, ToastCap, TradesReadCap, VisualSection, MAX_MANIFEST_BYTES,
-    MAX_MODULE_BYTES, SUPPORTED_SCHEMA,
+    ApiAccessCap, BacktestSection, Capabilities, ConfigEntry, ConfigType, DslExtendCap, DslSection,
+    ExecuteCap, HostCeilings, KeyStoreCap, Limits, LogCap, Manifest, MarketDataCap, PluginMeta,
+    PluginStateCap, PortfolioReadCap, TimersCap, ToastCap, TradesReadCap, VisualSection,
+    MAX_MANIFEST_BYTES, MAX_MODULE_BYTES, SUPPORTED_SCHEMA,
 };
 
 const CORE_DSL_RESERVED: &[&str] = &[
@@ -199,6 +199,7 @@ pub fn parse_manifest_from_str(
 
     let capabilities = parse_capabilities(&raw.capabilities, &mut errors);
     validate_capabilities(&raw.plugin.id, &capabilities, opts, &mut errors);
+    validate_config(&raw.config, &mut errors);
     validate_dsl_section(&raw.plugin.id, &capabilities, &raw.dsl, opts, &mut errors);
     validate_limits(&raw.limits, &opts.ceilings, &mut errors);
 
@@ -569,6 +570,111 @@ fn validate_api_host(host: &str, errors: &mut Vec<Diagnostic>) {
     }
 }
 
+fn validate_config(entries: &[ConfigEntry], errors: &mut Vec<Diagnostic>) {
+    let mut seen_keys = HashSet::new();
+    for entry in entries {
+        if entry.key.trim().is_empty() {
+            errors.push(Diagnostic::error("PL0101", "config key must not be empty"));
+        } else if !seen_keys.insert(entry.key.as_str()) {
+            errors.push(Diagnostic::error(
+                "PL0101",
+                format!("duplicate config key `{}`", entry.key),
+            ));
+        }
+        if let Some(min) = entry.min {
+            if !min.is_finite() {
+                errors.push(Diagnostic::error(
+                    "PL0101",
+                    format!("config `{}` has non-finite min", entry.key),
+                ));
+            }
+        }
+        if let Some(max) = entry.max {
+            if !max.is_finite() {
+                errors.push(Diagnostic::error(
+                    "PL0101",
+                    format!("config `{}` has non-finite max", entry.key),
+                ));
+            }
+        }
+        if let (Some(min), Some(max)) = (entry.min, entry.max) {
+            if min.is_finite() && max.is_finite() && min > max {
+                errors.push(Diagnostic::error(
+                    "PL0101",
+                    format!("config `{}` has min ({min}) > max ({max})", entry.key),
+                ));
+            }
+        }
+        match entry.ty {
+            ConfigType::Int => match entry.default.as_i64() {
+                Some(i) => {
+                    let f = i as f64;
+                    if let Some(min) = entry.min {
+                        if min.is_finite() && f < min {
+                            errors.push(Diagnostic::error(
+                                "PL0101",
+                                format!("config `{}` default ({i}) < min ({min})", entry.key),
+                            ));
+                        }
+                    }
+                    if let Some(max) = entry.max {
+                        if max.is_finite() && f > max {
+                            errors.push(Diagnostic::error(
+                                "PL0101",
+                                format!("config `{}` default ({i}) > max ({max})", entry.key),
+                            ));
+                        }
+                    }
+                }
+                None => errors.push(Diagnostic::error(
+                    "PL0101",
+                    format!("config `{}` default must be an integer", entry.key),
+                )),
+            },
+            ConfigType::Float => match entry.default.as_f64() {
+                Some(f) if f.is_finite() => {
+                    if let Some(min) = entry.min {
+                        if min.is_finite() && f < min {
+                            errors.push(Diagnostic::error(
+                                "PL0101",
+                                format!("config `{}` default ({f}) < min ({min})", entry.key),
+                            ));
+                        }
+                    }
+                    if let Some(max) = entry.max {
+                        if max.is_finite() && f > max {
+                            errors.push(Diagnostic::error(
+                                "PL0101",
+                                format!("config `{}` default ({f}) > max ({max})", entry.key),
+                            ));
+                        }
+                    }
+                }
+                _ => errors.push(Diagnostic::error(
+                    "PL0101",
+                    format!("config `{}` default must be a finite float", entry.key),
+                )),
+            },
+            ConfigType::Bool => {
+                if !entry.default.is_boolean() {
+                    errors.push(Diagnostic::error(
+                        "PL0101",
+                        format!("config `{}` default must be a bool", entry.key),
+                    ));
+                }
+            }
+            ConfigType::Str => {
+                if !entry.default.is_string() {
+                    errors.push(Diagnostic::error(
+                        "PL0101",
+                        format!("config `{}` default must be a string", entry.key),
+                    ));
+                }
+            }
+        }
+    }
+}
+
 fn validate_dsl_section(
     plugin_id: &str,
     caps: &Capabilities,
@@ -579,13 +685,26 @@ fn validate_dsl_section(
     if dsl.is_empty() {
         return;
     }
-    if caps.dsl_extend.is_none() {
+    let Some(dsl_extend) = caps.dsl_extend.as_ref() else {
         errors.push(Diagnostic::error(
             "PL0501",
             "`[[dsl.*]]` tables require the `dsl_extend` capability",
         ));
         return;
-    }
+    };
+
+    let check_declared = |full: &str, bare: &str, errors: &mut Vec<Diagnostic>| {
+        let declared = dsl_extend.names.iter().any(|n| n == full || n == bare)
+            || dsl_extend.aliases.iter().any(|a| a == full || a == bare);
+        if !declared {
+            errors.push(Diagnostic::error(
+                "PL0116",
+                format!(
+                    "DSL entry `{full}` must be declared in `[capabilities.dsl_extend]` names or aliases"
+                ),
+            ));
+        }
+    };
 
     let check_collision = |full: &str, bare: &str, errors: &mut Vec<Diagnostic>| {
         if CORE_DSL_RESERVED.contains(&bare)
@@ -600,6 +719,7 @@ fn validate_dsl_section(
         }
     };
 
+    let mut seen_funcs = HashSet::new();
     for f in &dsl.functions {
         let bare = if let Some((ns, rest)) = f.name.split_once('.') {
             if ns != plugin_id || rest.is_empty() || rest.contains('.') {
@@ -613,6 +733,13 @@ fn validate_dsl_section(
         } else {
             f.name.as_str()
         };
+        if !seen_funcs.insert(f.name.as_str()) {
+            errors.push(Diagnostic::error(
+                "PL0111",
+                format!("duplicate DSL function `{}`", f.name),
+            ));
+        }
+        check_declared(&f.name, bare, errors);
         check_collision(&f.name, bare, errors);
         if !matches!(f.returns.as_str(), "series" | "bool") {
             errors.push(Diagnostic::error(
@@ -631,6 +758,18 @@ fn validate_dsl_section(
                 ));
             }
         }
+        if let Err(d) = crate::dsl_runtime::parse_warmup_expr(&f.warmup, &f.params, &f.name) {
+            errors.push(d);
+        }
+        if let Err(d) = crate::dsl_runtime::parse_fixed_state_size(&f.state) {
+            errors.push(d);
+        }
+        if !matches!(f.nan.as_str(), "propagate" | "stateful") {
+            errors.push(Diagnostic::error(
+                "PL0502",
+                format!("invalid nan rule `{}` on `{}`", f.nan, f.name),
+            ));
+        }
         if !matches!(f.cost.as_str(), "constant" | "log" | "linear") {
             errors.push(Diagnostic::error(
                 "PL0502",
@@ -645,11 +784,26 @@ fn validate_dsl_section(
         }
     }
 
+    let mut seen_cmps = HashSet::new();
     for c in &dsl.comparators {
+        if !seen_cmps.insert(c.name.as_str()) {
+            errors.push(Diagnostic::error(
+                "PL0111",
+                format!("duplicate DSL comparator `{}`", c.name),
+            ));
+        }
+        check_declared(&c.name, &c.name, errors);
         check_collision(&c.name, &c.name, errors);
     }
 
+    let mut seen_suffixes = HashSet::new();
     for s in &dsl.suffixes {
+        if !seen_suffixes.insert(s.suffix.as_str()) {
+            errors.push(Diagnostic::error(
+                "PL0111",
+                format!("duplicate DSL suffix `{}`", s.suffix),
+            ));
+        }
         if matches!(s.suffix.as_str(), "m" | "h" | "d" | "w") {
             errors.push(Diagnostic::error(
                 "PL0111",
@@ -659,15 +813,24 @@ fn validate_dsl_section(
                 ),
             ));
         }
+        check_declared(&s.suffix, &s.suffix, errors);
         check_collision(&s.suffix, &s.suffix, errors);
     }
 
+    let mut seen_blocks = HashSet::new();
     for b in &dsl.blocks {
         let bare = if let Some((_, rest)) = b.keyword.split_once('.') {
             rest
         } else {
             b.keyword.as_str()
         };
+        if !seen_blocks.insert(b.keyword.as_str()) {
+            errors.push(Diagnostic::error(
+                "PL0111",
+                format!("duplicate DSL block `{}`", b.keyword),
+            ));
+        }
+        check_declared(&b.keyword, bare, errors);
         check_collision(&b.keyword, bare, errors);
         if b.expand != "template" {
             errors.push(Diagnostic::error(
@@ -954,5 +1117,71 @@ fn toml_val_to_json(val: &toml_edit::Value) -> Result<JsonValue, String> {
             }
             Ok(JsonValue::Object(map))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_header() -> &'static str {
+        r#"schema = 1
+[plugin]
+id = "cfg-test"
+name = "Cfg Test"
+version = "1.0.0"
+entrypoint = "plugin.wasm"
+"#
+    }
+
+    #[test]
+    fn parse_manifest_validates_config_entries() {
+        let bad_dup = format!(
+            "{}\n[[config]]\nkey = 'k'\ntype = 'int'\ndefault = 1\nlabel = 'A'\n\
+             [[config]]\nkey = 'k'\ntype = 'int'\ndefault = 2\nlabel = 'B'\n",
+            base_header()
+        );
+        assert!(parse_manifest_from_str(&bad_dup, &LoaderOptions::default()).is_err());
+
+        let bad_range = format!(
+            "{}\n[[config]]\nkey = 'k'\ntype = 'int'\ndefault = 5\nmin = 10\nmax = 2\nlabel = 'A'\n",
+            base_header()
+        );
+        assert!(parse_manifest_from_str(&bad_range, &LoaderOptions::default()).is_err());
+
+        let bad_type = format!(
+            "{}\n[[config]]\nkey = 'k'\ntype = 'int'\ndefault = 'oops'\nlabel = 'A'\n",
+            base_header()
+        );
+        assert!(parse_manifest_from_str(&bad_type, &LoaderOptions::default()).is_err());
+
+        let good = format!(
+            "{}\n[[config]]\nkey = 'k'\ntype = 'int'\ndefault = 5\nmin = 0\nmax = 10\nlabel = 'A'\n",
+            base_header()
+        );
+        assert!(parse_manifest_from_str(&good, &LoaderOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn parse_manifest_validates_dsl_cross_checks_and_metadata() {
+        let undeclared = format!(
+            "{}\n[capabilities.dsl_extend]\nnames = []\n\
+             [[dsl.functions]]\nname = 'cfg-test.fn1'\nreturns = 'series'\nexport = 'op_fn1'\n",
+            base_header()
+        );
+        let errs = parse_manifest_from_str(&undeclared, &LoaderOptions::default()).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "PL0116"));
+
+        let bad_meta = format!(
+            "{}\n[capabilities.dsl_extend]\nnames = ['cfg-test.fn1']\n\
+             [[dsl.functions]]\nname = 'cfg-test.fn1'\nreturns = 'series'\n\
+             warmup = 'missing_param'\nstate = 'bad_state'\nnan = 'oops'\nexport = 'op_fn1'\n\
+             [[dsl.functions]]\nname = 'cfg-test.fn1'\nreturns = 'series'\nexport = 'op_fn1'\n",
+            base_header()
+        );
+        let errs = parse_manifest_from_str(&bad_meta, &LoaderOptions::default()).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "PL0502"));
+        assert!(errs.iter().any(|d| d.code == "PL0503"));
+        assert!(errs.iter().any(|d| d.code == "PL0111"));
     }
 }
