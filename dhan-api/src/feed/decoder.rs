@@ -89,6 +89,11 @@ fn read_i16(buf: &[u8], offset: usize) -> i16 {
 }
 
 #[inline]
+fn read_u16(buf: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([buf[offset], buf[offset + 1]])
+}
+
+#[inline]
 fn read_i32(buf: &[u8], offset: usize) -> i32 {
     i32::from_le_bytes([
         buf[offset],
@@ -124,14 +129,14 @@ pub fn decode(buf: &[u8]) -> Result<(Header, Packet), DecodeError> {
     }
 
     let code = buf[0];
-    let len = read_i16(buf, 1);
-    let len_usize = if len < 0 { 0 } else { len as usize };
+    let len = read_u16(buf, 1);
+    let len_usize = len as usize;
     let segment = buf[3];
     let security_id = read_i32(buf, 4);
 
     let header = Header {
         code,
-        len: len.max(0) as u16,
+        len,
         segment,
         security_id,
     };
