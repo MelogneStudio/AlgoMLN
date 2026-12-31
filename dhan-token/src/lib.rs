@@ -163,9 +163,15 @@ impl TokenInfo {
             _ => return Err(TokenError::BadJson("payload is not a JSON object".into())),
         };
 
-        // Extract dhanClientId (string or number normalized to string)
+        // Extract dhanClientId (string or number normalized to string; reject empty/whitespace)
         let client_id = match map.get("dhanClientId") {
-            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err(TokenError::MissingClientId);
+                }
+                trimmed.to_string()
+            }
             Some(serde_json::Value::Number(n)) => n.to_string(),
             _ => return Err(TokenError::MissingClientId),
         };
@@ -404,6 +410,12 @@ mod tests {
         let err = TokenInfo::parse(&token).unwrap_err();
         assert_eq!(err, TokenError::MissingClientId);
         assert_eq!(err.code(), "TOKEN_MISSING_CLIENT_ID");
+
+        // Empty or whitespace-only dhanClientId must be rejected.
+        for bad_cid in ["", "   \t\n "] {
+            let tok = make_test_jwt(serde_json::json!(bad_cid), Some(serde_json::json!(1750000000)));
+            assert_eq!(TokenInfo::parse(&tok).unwrap_err(), TokenError::MissingClientId);
+        }
     }
 
     #[test]
