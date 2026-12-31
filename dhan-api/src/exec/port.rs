@@ -291,9 +291,43 @@ impl DhanExecutionPort {
             port.outgoing_events.push_back(ExecEvent::Halt { reason });
         }
         let mut max_seq = 0u64;
+        let is_dry = port.client.mode_config().mode == crate::exec::types::ExecutionMode::Dry;
         for tracker in recovery.orders.into_values() {
             max_seq = max_seq.max(tracker.request.local_seq);
+            // Rebuild expected local positions from recovered fills in live/sandbox modes so
+            // startup reconcile does not falsely report a mismatch on legitimate restarts.
+            if !is_dry && tracker.cum_traded_qty > 0 {
+                let qty_i64 = i64::try_from(tracker.cum_traded_qty).unwrap_or(i64::MAX);
+                let signed = match tracker.request.side {
+                    Side::Buy => qty_i64,
+                    Side::Sell => qty_i64.saturating_neg(),
+                };
+                let entry = port
+                    .local_positions
+                    .entry(tracker.request.security_id.clone())
+                    .or_default();
+                *entry = entry.saturating_add(signed);
+            }
             if tracker.state.is_open_or_pending() {
+                if tracker.request.intent == OrderIntent::Exit {
+                    let (phase, timer_started_at) = match tracker.state {
+                        OrderState::Open | OrderState::PartiallyFilled => {
+                            (ExitLoopPhase::TimerRunning, Some(Instant::now()))
+                        }
+                        _ => (ExitLoopPhase::AwaitingPending, None),
+                    };
+                    port.active_exit_loops.insert(
+                        tracker.request.security_id.clone(),
+                        ActiveExitLoop {
+                            symbol: tracker.request.security_id.clone(),
+                            original_local_id: tracker.local_id.clone(),
+                            current_local_id: tracker.local_id.clone(),
+                            round: 1,
+                            timer_started_at,
+                            phase,
+                        },
+                    );
+                }
                 port.local_orders.insert(tracker.local_id.clone(), tracker);
             }
         }
@@ -1096,7 +1130,26 @@ impl DhanExecutionPort {
                         ))
                     };
 
+                    let is_dry =
+                        self.client.mode_config().mode == crate::exec::types::ExecutionMode::Dry;
                     match cancel_res {
+                        Ok(()) if is_dry => {
+                            if let Some(tracker) = self.local_orders.get_mut(&old_order_id) {
+                                tracker.state = OrderState::Cancelled;
+                                let _ = persist_wal(
+                                    &mut self.wal,
+                                    &mut self.risk,
+                                    &mut self.outgoing_events,
+                                    tracker,
+                                    "exit_timeout_cancel_dry",
+                                );
+                                self.outgoing_events.push_back(ExecEvent::Cancelled {
+                                    local_id: old_order_id.clone(),
+                                    remaining_qty: tracker.remaining_qty,
+                                });
+                            }
+                            exit_loop.phase = ExitLoopPhase::AwaitingCancelConfirm;
+                        }
                         Ok(()) => {
                             // Rule 2: Do NOT send the replacement until the old order is confirmed terminal
                             exit_loop.phase = ExitLoopPhase::AwaitingCancelConfirm;
@@ -2199,5 +2252,88 @@ mod tests {
         let deletes = delete_paths.lock().unwrap();
         assert_eq!(deletes.len(), 1);
         assert_eq!(deletes[0], "/v2/orders/DH-RES-99");
+    }
+
+    #[test]
+    fn test_dry_mode_exit_timeout_does_not_hang_in_awaiting_cancel_confirm() {
+        let mut port = make_dry_port();
+        let req = OrderRequest {
+            local_id: "DRY-EX-1".into(),
+            security_id: "1333".into(),
+            side: Side::Sell,
+            quantity: 10,
+            kind: OrderKind::Market,
+            intent: OrderIntent::Exit,
+            local_seq: 1,
+        };
+        port.submit_order(req).unwrap();
+        port.process_queue_step();
+        port.apply_update(&NormalizedOrderUpdate {
+            source: crate::exec::normalize::UpdateSource::Rest,
+            dhan_order_id: Some("DRY-1".into()),
+            correlation_id: Some(port.local_orders()["DRY-EX-1"].correlation_id.clone()),
+            status: crate::exec::normalize::NormalizedStatus::Open,
+            quantity: 10,
+            cum_traded_qty: 0,
+            remaining_qty: 10,
+            avg_price_paise: None,
+            last_traded_price_paise: None,
+            side: Some(Side::Sell),
+            reject_reason: None,
+            update_time: None,
+        });
+        port.trigger_exit_timeout_for_test("1333");
+        port.check_exit_timeouts();
+        assert_eq!(port.local_orders()["DRY-EX-1"].state, OrderState::Cancelled);
+        assert_eq!(
+            port.active_exit_loops()["1333"].phase,
+            ExitLoopPhase::Terminal
+        );
+    }
+
+    #[test]
+    fn test_wal_recovery_rebuilds_active_exit_loops() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_wal_exit_loop_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let wal_path = dir.join("orders.wal");
+        {
+            let mut wal = OrderWal::open(&wal_path).unwrap();
+            let req = OrderRequest {
+                local_id: "EX-REC-1".into(),
+                security_id: "1333".into(),
+                side: Side::Sell,
+                quantity: 10,
+                kind: OrderKind::Limit { price_paise: 10000 },
+                intent: OrderIntent::Exit,
+                local_seq: 7,
+            };
+            let mut t = OrderTracker::new(req, "AMLN-EXREC-0007".into());
+            t.state = OrderState::Open;
+            t.dhan_order_id = Some("DH-EXREC-1".into());
+            wal.append(&t).unwrap();
+        }
+        let cfg = DhanExecutionPortConfig {
+            client_id: "1000000000".into(),
+            mode_config: ModeConfig::resolve(ExecutionMode::Dry, None).unwrap(),
+            risk_config: RiskRailsConfig::default(),
+            wal_path: Some(wal_path),
+            tick_sizes_paise: BTreeMap::new(),
+            run_tag: "EXREC".into(),
+            exit_replace_config: ExitReplaceConfig::default(),
+        };
+        let port = DhanExecutionPort::new(cfg).unwrap();
+        let loop_state = port
+            .active_exit_loops()
+            .get("1333")
+            .expect("recovered exit loop");
+        assert_eq!(loop_state.current_local_id, "EX-REC-1");
+        assert_eq!(loop_state.phase, ExitLoopPhase::TimerRunning);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
