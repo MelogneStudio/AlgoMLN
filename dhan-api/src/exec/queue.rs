@@ -79,6 +79,13 @@ pub struct SubmissionQueue {
     refill_rate_per_sec: f64,
     last_refill: Instant,
     daily_count: u64,
+    daily_ist_day: i64,
+}
+
+const IST_OFFSET_SECS: i64 = 19_800;
+
+fn current_ist_day() -> i64 {
+    (chrono::Utc::now().timestamp() + IST_OFFSET_SECS).div_euclid(86400)
 }
 
 impl Default for SubmissionQueue {
@@ -89,14 +96,32 @@ impl Default for SubmissionQueue {
 
 impl SubmissionQueue {
     pub fn new(refill_rate_per_sec: f64, bucket_capacity: f64) -> Self {
+        let safe_rate = if refill_rate_per_sec.is_finite() && refill_rate_per_sec > 0.0 {
+            refill_rate_per_sec
+        } else {
+            1.0
+        };
+        let safe_cap = if bucket_capacity.is_finite() && bucket_capacity >= 0.0 {
+            bucket_capacity
+        } else {
+            1.0
+        };
         Self {
             heap: BinaryHeap::new(),
             seq_counter: 0,
-            tokens: bucket_capacity,
-            bucket_capacity,
-            refill_rate_per_sec,
+            tokens: safe_cap,
+            bucket_capacity: safe_cap,
+            refill_rate_per_sec: safe_rate,
             last_refill: Instant::now(),
             daily_count: 0,
+            daily_ist_day: current_ist_day(),
+        }
+    }
+
+    pub fn maybe_reset_for_ist_day(&mut self, ist_day: i64) {
+        if ist_day > self.daily_ist_day {
+            self.daily_ist_day = ist_day;
+            self.daily_count = 0;
         }
     }
 
@@ -106,6 +131,11 @@ impl SubmissionQueue {
 
     pub fn set_daily_count(&mut self, count: u64) {
         self.daily_count = count;
+    }
+
+    /// Decrements `daily_count` by 1 (saturating) when a popped order was not accepted (e.g., throttled).
+    pub fn refund_daily_count(&mut self) {
+        self.daily_count = self.daily_count.saturating_sub(1);
     }
 
     pub fn can_submit_entry(&self) -> bool {
@@ -172,23 +202,35 @@ impl SubmissionQueue {
     /// Time until next token is available.
     pub fn wait_duration(&mut self) -> Duration {
         self.refill();
-        if self.tokens >= 1.0 {
+        if self.tokens >= 1.0
+            || !self.refill_rate_per_sec.is_finite()
+            || self.refill_rate_per_sec <= 0.0
+        {
             Duration::ZERO
         } else {
-            let deficit = 1.0 - self.tokens;
-            Duration::from_secs_f64(deficit / self.refill_rate_per_sec)
+            let deficit = (1.0 - self.tokens).max(0.0);
+            let secs = deficit / self.refill_rate_per_sec;
+            if secs.is_finite() && secs > 0.0 {
+                Duration::from_secs_f64(secs)
+            } else {
+                Duration::ZERO
+            }
         }
     }
 
     /// Pop the next highest priority item if token is consumed.
     /// Drops entries if daily limit has reached the 95% stop-entries threshold.
+    /// Counts only order placements (not cancels) against `daily_count` and resets on IST rollover.
     pub fn pop_next(&mut self) -> Option<QueueAction> {
+        self.maybe_reset_for_ist_day(current_ist_day());
         while let Some(item) = self.heap.pop() {
             if item.priority == Priority::Entry && !self.can_submit_entry() {
                 // Entries are locked at 95% safety threshold; discard pending entry
                 continue;
             }
-            self.daily_count += 1;
+            if matches!(item.priority, Priority::Entry | Priority::Exit) {
+                self.daily_count += 1;
+            }
             return Some(item.action);
         }
         None
@@ -204,5 +246,45 @@ impl SubmissionQueue {
         } else {
             CounterStatus::Normal
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::types::{OrderKind, Side};
+
+    #[test]
+    fn test_zero_refill_rate_does_not_panic_and_ist_rollover_resets_count() {
+        let mut q = SubmissionQueue::new(0.0, 1.0);
+        assert!(q.try_acquire_token());
+        assert!(q.wait_duration() <= Duration::from_secs(1));
+
+        q.set_daily_count(WARN_80_PCT);
+        // Cancels must not increment daily order count.
+        q.enqueue_cancel("C1".into(), "DH-1".into());
+        let _ = q.pop_next().unwrap();
+        assert_eq!(q.daily_count(), WARN_80_PCT);
+
+        // Placement increments count; refund decrements it.
+        q.enqueue_place(OrderRequest {
+            local_id: "E1".into(),
+            security_id: "1333".into(),
+            side: Side::Buy,
+            quantity: 1,
+            kind: OrderKind::Market,
+            intent: OrderIntent::Entry,
+            local_seq: 1,
+        })
+        .unwrap();
+        let _ = q.pop_next().unwrap();
+        assert_eq!(q.daily_count(), WARN_80_PCT + 1);
+        q.refund_daily_count();
+        assert_eq!(q.daily_count(), WARN_80_PCT);
+
+        // IST day advance resets counter.
+        let next_day = q.daily_ist_day + 1;
+        q.maybe_reset_for_ist_day(next_day);
+        assert_eq!(q.daily_count(), 0);
     }
 }
