@@ -538,7 +538,7 @@ mod tests {
             cb.handle_tick(&Tick {
                 security_id: 2885,
                 price_paise: 10000,
-                time_utc: off_ts + (i as i64),
+                time_utc: off_ts + ((i % 3600) as i64),
                 volume: None,
                 recv_ns: 0,
             });
