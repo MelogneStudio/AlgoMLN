@@ -88,7 +88,15 @@ pub fn parse_rupees_to_paise(val: &serde_json::Value) -> Option<i64> {
     if let Some(i) = val.as_i64() {
         i.checked_mul(100)
     } else if let Some(f) = val.as_f64() {
-        Some(rupees_to_paise_half_up(f))
+        if !f.is_finite() {
+            return None;
+        }
+        let mag = rupees_to_paise_half_up(f.abs());
+        if f < 0.0 {
+            mag.checked_neg()
+        } else {
+            Some(mag)
+        }
     } else {
         None
     }
@@ -160,20 +168,18 @@ pub fn parse_rest_order(val: &serde_json::Value) -> Result<NormalizedOrderUpdate
         .as_object()
         .ok_or_else(|| "REST order payload must be a JSON object".to_string())?;
 
-    let dhan_order_id = obj
-        .get("orderId")
-        .and_then(|v| v.as_str().or_else(|| v.as_i64().map(|_| "")))
-        .map(|s| {
-            if s.is_empty() {
-                obj.get("orderId").unwrap().to_string()
-            } else {
-                s.to_string()
-            }
-        });
+    let dhan_order_id = obj.get("orderId").and_then(|v| {
+        v.as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| v.as_i64().map(|n| n.to_string()))
+            .or_else(|| v.as_u64().map(|n| n.to_string()))
+    });
 
     let correlation_id = obj
         .get("correlationId")
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
 
@@ -253,6 +259,7 @@ pub fn parse_ws_order(val: &serde_json::Value) -> Result<NormalizedOrderUpdate, 
         .get("CorrelationId")
         .or_else(|| obj.get("correlationId"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
 
@@ -381,5 +388,35 @@ mod tests {
         });
         let norm2 = parse_ws_order(&ws_u64).expect("parse direct ws order");
         assert_eq!(norm2.dhan_order_id.as_deref(), Some("9876543210"));
+    }
+
+    #[test]
+    fn test_normalize_negative_float_u64_order_id_and_trimmed_cid() {
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!(-10.50)), Some(-1050));
+        assert_eq!(parse_rupees_to_paise(&serde_json::json!(-0.999)), Some(-100));
+
+        let rest = serde_json::json!({
+            "orderId": (i64::MAX as u64) + 1,
+            "correlationId": "  AMLN-1-2  ",
+            "orderStatus": "PENDING",
+            "quantity": 10
+        });
+        let norm = parse_rest_order(&rest).unwrap();
+        assert_eq!(
+            norm.dhan_order_id.as_deref(),
+            Some("9223372036854775808")
+        );
+        assert_eq!(norm.correlation_id.as_deref(), Some("AMLN-1-2"));
+
+        let ws = serde_json::json!({
+            "OrderNo": 123,
+            "CorrelationId": "  AMLN-WS-9  ",
+            "Status": "PENDING",
+            "Quantity": 10
+        });
+        assert_eq!(
+            parse_ws_order(&ws).unwrap().correlation_id.as_deref(),
+            Some("AMLN-WS-9")
+        );
     }
 }
