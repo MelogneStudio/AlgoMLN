@@ -197,11 +197,26 @@ fn mock_http_200_with_error_body_does_not_swallow() {
         "/charts/intraday",
     );
     match call(&body) {
-        Err(ApiError::DataApi { code, message }) => {
-            assert_eq!(code, "DH-901");
-            assert_eq!(message, "data error on 200");
+        Err(ApiError::Auth(msg)) => {
+            assert!(msg.contains("data error on 200"), "got {msg}");
         }
-        res => panic!("expected DataApi error, got {res:?}"),
+        res => panic!("expected Auth error for DH-901, got {res:?}"),
+    }
+    server.join().unwrap();
+
+    let (body, server) = mock(
+        vec![(
+            200,
+            r#"{"errorCode":"DH-905","errorMessage":"bad request params"}"#,
+        )],
+        "/charts/intraday",
+    );
+    match call(&body) {
+        Err(ApiError::DataApi { code, message }) => {
+            assert_eq!(code, "DH-905");
+            assert_eq!(message, "bad request params");
+        }
+        res => panic!("expected DataApi error for DH-905, got {res:?}"),
     }
     server.join().unwrap();
 
