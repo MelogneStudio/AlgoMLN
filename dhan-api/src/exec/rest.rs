@@ -73,17 +73,28 @@ pub struct DhanTradingClient {
     http: Client,
 }
 
+const MAX_EXEC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
 impl DhanTradingClient {
-    pub fn new(mode_config: ModeConfig, client_id: String) -> Self {
+    pub fn try_new(mode_config: ModeConfig, client_id: String) -> Result<Self, ExecRestError> {
         let http = Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
-            .unwrap_or_else(|_| Client::new());
-        Self {
+            .map_err(|e| {
+                ExecRestError::Transport(format!(
+                    "failed to build HTTP client with 10s timeout: {e}"
+                ))
+            })?;
+        Ok(Self {
             mode_config,
             client_id,
             http,
-        }
+        })
+    }
+
+    pub fn new(mode_config: ModeConfig, client_id: String) -> Self {
+        Self::try_new(mode_config, client_id)
+            .expect("failed to build DhanTradingClient HTTP client with 10s timeout")
     }
 
     pub fn mode_config(&self) -> &ModeConfig {
@@ -137,7 +148,7 @@ impl DhanTradingClient {
                     ));
                 }
                 if !resp.status().is_success() {
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = read_body_text(resp, "startup_check(sandbox)", false).await?;
                     return Err(ExecRestError::Auth(format!(
                         "sandbox startup check failed: {text}"
                     )));
@@ -160,7 +171,7 @@ impl DhanTradingClient {
                     ));
                 }
                 if !resp.status().is_success() {
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = read_body_text(resp, "startup_check(live)", false).await?;
                     return Err(ExecRestError::Auth(format!(
                         "live startup check failed: {text}"
                     )));
@@ -197,8 +208,24 @@ impl DhanTradingClient {
         let price_rupees = match req.kind {
             OrderKind::Market => 0.0,
             OrderKind::Limit { price_paise } => {
+                if price_paise <= 0 {
+                    return Err(ExecRestError::Rejected {
+                        class: ErrorClass::OurBug,
+                        message: format!("invalid non-positive limit price_paise: {price_paise}"),
+                        raw_body: None,
+                    });
+                }
                 let tick = tick_size_paise.unwrap_or(5).max(1);
                 let rounded_paise = round_to_nearest_tick(price_paise, tick);
+                if rounded_paise <= 0 {
+                    return Err(ExecRestError::Rejected {
+                        class: ErrorClass::OurBug,
+                        message: format!(
+                            "limit price_paise {price_paise} rounded to non-positive {rounded_paise}"
+                        ),
+                        raw_body: None,
+                    });
+                }
                 rounded_paise as f64 / 100.0
             }
         };
@@ -927,14 +954,22 @@ impl DhanTradingClient {
     }
 }
 
-/// Read response body text without swallowing transport/decode errors.
+/// Read response body text with a hard byte cap, without swallowing transport/decode errors.
 async fn read_body_text(
-    resp: reqwest::Response,
+    mut resp: reqwest::Response,
     endpoint: &str,
     mutating: bool,
 ) -> Result<String, ExecRestError> {
     let status = resp.status();
-    resp.text().await.map_err(|e| {
+    if let Some(len) = resp.content_length() {
+        if len > MAX_EXEC_RESPONSE_BYTES as u64 {
+            return Err(ExecRestError::Malformed(format!(
+                "{endpoint} response body {len} bytes exceeds limit of {MAX_EXEC_RESPONSE_BYTES} bytes"
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
         if mutating && (status.is_success() || e.is_timeout() || e.is_connect()) {
             ExecRestError::UnknownOutcome {
                 class: ErrorClass::UnknownOutcome,
@@ -944,6 +979,26 @@ async fn read_body_text(
         } else {
             ExecRestError::Transport(format!(
                 "{endpoint} failed reading response body (HTTP {status}): {e}"
+            ))
+        }
+    })? {
+        if buf.len().saturating_add(chunk.len()) > MAX_EXEC_RESPONSE_BYTES {
+            return Err(ExecRestError::Malformed(format!(
+                "{endpoint} response body exceeds limit of {MAX_EXEC_RESPONSE_BYTES} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| {
+        if mutating && status.is_success() {
+            ExecRestError::UnknownOutcome {
+                class: ErrorClass::UnknownOutcome,
+                message: format!("{endpoint} returned invalid UTF-8 body (HTTP {status}): {e}"),
+                raw_body: None,
+            }
+        } else {
+            ExecRestError::Malformed(format!(
+                "{endpoint} returned invalid UTF-8 body (HTTP {status}): {e}"
             ))
         }
     })
@@ -1050,10 +1105,16 @@ fn is_failure_status(json: &serde_json::Value) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("failure") || s.eq_ignore_ascii_case("error"))
 }
 
-/// Round price in paise to the nearest instrument tick size (half-up).
+/// Round a positive price in paise to the nearest instrument tick size (half-up).
+/// Returns `0` for non-positive prices and uses `i128` math to prevent overflow.
 pub fn round_to_nearest_tick(price_paise: i64, tick_paise: i64) -> i64 {
-    let tick = tick_paise.max(1);
-    ((price_paise + tick / 2) / tick) * tick
+    if price_paise <= 0 {
+        return 0;
+    }
+    let tick = (tick_paise.max(1)) as i128;
+    let p = price_paise as i128;
+    let rounded = ((p + tick / 2) / tick) * tick;
+    rounded.clamp(0, i64::MAX as i128) as i64
 }
 
 /// Percent-encode a URL path segment (RFC 3986 unreserved characters kept verbatim).
@@ -1083,6 +1144,9 @@ mod tests {
         assert_eq!(round_to_nearest_tick(25053, 5), 25055); // 25053 rounds up to 25055
         assert_eq!(round_to_nearest_tick(25054, 5), 25055);
         assert_eq!(round_to_nearest_tick(25055, 5), 25055);
+        assert_eq!(round_to_nearest_tick(0, 5), 0);
+        assert_eq!(round_to_nearest_tick(-100, 5), 0);
+        assert_eq!(round_to_nearest_tick(i64::MAX, 5), i64::MAX - 2);
     }
 
     fn spawn_one_shot(status: u16, body: &'static str) -> String {
