@@ -341,30 +341,60 @@ impl ToastService {
     }
 }
 
-/// Strips ANSI escape sequences, control characters, and `<...>` markup tags (A05).
+/// Strips ANSI escape sequences (CSI/OSC/ESC), control characters, and `<...>` markup tags (A05).
 pub fn sanitize_toast_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
-            // Skip CSI / ANSI sequence up to ASCII letter terminator.
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for ch in chars.by_ref() {
-                    if ch.is_ascii_alphabetic() {
-                        break;
+            match chars.peek().copied() {
+                Some('[') => {
+                    // CSI sequence: ESC [ ... final byte (0x40..=0x7e).
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
                     }
                 }
+                Some(']') => {
+                    // OSC sequence: ESC ] ... BEL (\x07) or ST (ESC \).
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(next) if next.is_ascii() => {
+                    // Short escape sequence (e.g. ESC c, ESC ( B).
+                    chars.next();
+                }
+                _ => {}
             }
             continue;
         }
         if c == '<' {
-            // Strip simple markup tag `<...>`.
-            for ch in chars.by_ref() {
-                if ch == '>' {
-                    break;
+            // Only strip well-formed markup tags `<tag...>`, `<...>` starting with ASCII letter,
+            // `/`, or `!` and closed by `>`, so comparisons like `Price < 100` stay intact.
+            let mut look = chars.clone();
+            let starts_tag = matches!(
+                look.next(),
+                Some(first) if first.is_ascii_alphabetic() || first == '/' || first == '!'
+            );
+            if starts_tag && look.any(|ch| ch == '>') {
+                for ch in chars.by_ref() {
+                    if ch == '>' {
+                        break;
+                    }
                 }
+                continue;
             }
+            out.push(c);
             continue;
         }
         if c.is_control() {
@@ -373,4 +403,29 @@ pub fn sanitize_toast_text(input: &str) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_toast_text_preserves_comparisons_and_strips_ansi_osc_tags() {
+        assert_eq!(sanitize_toast_text("Price < 100"), "Price < 100");
+        assert_eq!(
+            sanitize_toast_text("RSI < 30 and MACD > 0"),
+            "RSI < 30 and MACD > 0"
+        );
+        assert_eq!(sanitize_toast_text("Unclosed <tag stays"), "Unclosed <tag stays");
+        assert_eq!(sanitize_toast_text("\x1b]0;Evil Title\x07Safe"), "Safe");
+        assert_eq!(sanitize_toast_text("\x1b]2;Evil\x1b\\OK"), "OK");
+        assert_eq!(
+            sanitize_toast_text("\x1b[31m<b>Alert</b>\n\r"),
+            "Alert"
+        );
+        assert_eq!(
+            sanitize_toast_text("<i>Price</i>\tcrossed\x1b[0m!"),
+            "Pricecrossed!"
+        );
+    }
 }
