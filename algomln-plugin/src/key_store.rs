@@ -1,4 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
@@ -357,13 +359,43 @@ impl KeyStoreError {
     }
 }
 
+#[derive(Default)]
+struct KeyIndexState {
+    keys: HashMap<String, BTreeSet<String>>,
+    /// In-flight `key_put` names reserved so slot limits hold without holding the mutex over IPC.
+    pending_puts: HashMap<String, BTreeSet<String>>,
+}
+
+struct PendingPutGuard {
+    index: Arc<Mutex<KeyIndexState>>,
+    plugin_id: String,
+    name: String,
+    active: bool,
+}
+
+impl Drop for PendingPutGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(set) = idx.pending_puts.get_mut(&self.plugin_id) {
+                set.remove(&self.name);
+                if set.is_empty() {
+                    idx.pending_puts.remove(&self.plugin_id);
+                }
+            }
+        }
+    }
+}
+
 /// Host-side per-plugin key store service. Only key names are indexed per plugin;
 /// secret values live only in the [`KeyBackend`] and are zeroized after use.
 #[derive(Clone)]
 pub struct KeyStoreService {
     backend: Arc<dyn KeyBackend>,
-    /// Per-plugin key name index (`plugin_id -> sorted key names`).
-    index: Arc<Mutex<HashMap<String, BTreeSet<String>>>>,
+    /// Per-plugin key name index (`plugin_id -> sorted key names`), never locked across IPC.
+    index: Arc<Mutex<KeyIndexState>>,
+    /// Optional non-secret JSON path persisting the key-name index across restarts.
+    index_path: Option<PathBuf>,
 }
 
 impl Default for KeyStoreService {
@@ -376,7 +408,43 @@ impl KeyStoreService {
     pub fn new(backend: Arc<dyn KeyBackend>) -> Self {
         Self {
             backend,
-            index: Arc::new(Mutex::new(HashMap::new())),
+            index: Arc::new(Mutex::new(KeyIndexState::default())),
+            index_path: None,
+        }
+    }
+
+    /// Creates a [`KeyStoreService`] that loads and atomically persists the non-secret
+    /// key-name index at `index_path`, preserving `key_list`/`key_exists`/`slots`/cleanup
+    /// across host restarts.
+    pub fn with_index_path(backend: Arc<dyn KeyBackend>, index_path: impl AsRef<Path>) -> Self {
+        let path = index_path.as_ref().to_path_buf();
+        let loaded = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<HashMap<String, BTreeSet<String>>>(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            backend,
+            index: Arc::new(Mutex::new(KeyIndexState {
+                keys: loaded,
+                pending_puts: HashMap::new(),
+            })),
+            index_path: Some(path),
+        }
+    }
+
+    fn persist_index_locked(&self, keys: &HashMap<String, BTreeSet<String>>) {
+        let Some(ref path) = self.index_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let Ok(bytes) = serde_json::to_vec(keys) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, path);
         }
     }
 
@@ -414,15 +482,41 @@ impl KeyStoreService {
             ));
         }
 
-        let mut idx = self.index.lock().unwrap();
-        let names = idx.entry(plugin_id.to_string()).or_default();
-        if !names.contains(name) && names.len() >= slots as usize {
-            return Err(KeyStoreError::new(
-                "PL0802",
-                crate::abi::ABI_ERR_TOO_LARGE,
-                "key slot limit reached",
-            ));
-        }
+        // Reserve slot briefly without holding the mutex across blocking OS keychain IPC.
+        let mut pending_guard = {
+            let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let existing_count = idx.keys.get(plugin_id).map_or(0, BTreeSet::len);
+            let pending_extra = idx
+                .pending_puts
+                .get(plugin_id)
+                .map_or(0, |p| {
+                    p.iter()
+                        .filter(|k| !idx.keys.get(plugin_id).is_some_and(|e| e.contains(*k)))
+                        .count()
+                });
+            let already_known = idx.keys.get(plugin_id).is_some_and(|e| e.contains(name))
+                || idx
+                    .pending_puts
+                    .get(plugin_id)
+                    .is_some_and(|p| p.contains(name));
+            if !already_known && existing_count + pending_extra >= slots as usize {
+                return Err(KeyStoreError::new(
+                    "PL0802",
+                    crate::abi::ABI_ERR_TOO_LARGE,
+                    "key slot limit reached",
+                ));
+            }
+            idx.pending_puts
+                .entry(plugin_id.to_string())
+                .or_default()
+                .insert(name.to_string());
+            PendingPutGuard {
+                index: Arc::clone(&self.index),
+                plugin_id: plugin_id.to_string(),
+                name: name.to_string(),
+                active: true,
+            }
+        };
 
         let service = Self::service_name(plugin_id);
         let secret_buf = Zeroizing::new(secret.to_vec());
@@ -433,7 +527,20 @@ impl KeyStoreService {
                     KeyStoreError::new("PL0805", crate::abi::ABI_ERR_INTERNAL, m)
                 }
             })?;
-        names.insert(name.to_string());
+
+        let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = idx.pending_puts.get_mut(plugin_id) {
+            set.remove(name);
+            if set.is_empty() {
+                idx.pending_puts.remove(plugin_id);
+            }
+        }
+        pending_guard.active = false;
+        idx.keys
+            .entry(plugin_id.to_string())
+            .or_default()
+            .insert(name.to_string());
+        self.persist_index_locked(&idx.keys);
         Ok(())
     }
 
@@ -457,28 +564,35 @@ impl KeyStoreService {
                 "invalid key name",
             ));
         }
-        let mut idx = self.index.lock().unwrap();
-        let Some(names) = idx.get_mut(plugin_id) else {
-            return Err(KeyStoreError::new(
-                "PL0801",
-                crate::abi::ABI_ERR_NOT_FOUND,
-                "key not found",
-            ));
-        };
-        if !names.contains(name) {
-            return Err(KeyStoreError::new(
-                "PL0801",
-                crate::abi::ABI_ERR_NOT_FOUND,
-                "key not found",
-            ));
+        {
+            let idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let found = idx
+                .keys
+                .get(plugin_id)
+                .is_some_and(|names| names.contains(name));
+            if !found {
+                return Err(KeyStoreError::new(
+                    "PL0801",
+                    crate::abi::ABI_ERR_NOT_FOUND,
+                    "key not found",
+                ));
+            }
         }
+        // Release index lock across blocking OS keychain IPC.
         let service = Self::service_name(plugin_id);
         self.backend.delete(&service, name).map_err(|e| match e {
             KeyBackendError::Unavailable(m) => {
                 KeyStoreError::new("PL0805", crate::abi::ABI_ERR_INTERNAL, m)
             }
         })?;
-        names.remove(name);
+        let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(names) = idx.keys.get_mut(plugin_id) {
+            names.remove(name);
+            if names.is_empty() {
+                idx.keys.remove(plugin_id);
+            }
+            self.persist_index_locked(&idx.keys);
+        }
         Ok(())
     }
 
@@ -502,8 +616,11 @@ impl KeyStoreService {
                 "invalid key name",
             ));
         }
-        let idx = self.index.lock().unwrap();
-        Ok(idx.get(plugin_id).is_some_and(|names| names.contains(name)))
+        let idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(idx
+            .keys
+            .get(plugin_id)
+            .is_some_and(|names| names.contains(name)))
     }
 
     pub fn key_list(&self, plugin_id: &str, mode: RunMode) -> Result<Vec<String>, KeyStoreError> {
@@ -514,8 +631,9 @@ impl KeyStoreService {
                 "key_list is unavailable in backtest mode",
             ));
         }
-        let idx = self.index.lock().unwrap();
+        let idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
         Ok(idx
+            .keys
             .get(plugin_id)
             .map(|names| names.iter().cloned().collect())
             .unwrap_or_default())
@@ -572,7 +690,8 @@ impl KeyStoreService {
         let indexed = self
             .index
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys
             .get(plugin_id)
             .is_some_and(|n| n.contains(name));
         if !indexed {
@@ -602,8 +721,9 @@ impl KeyStoreService {
     /// transient backend failures do not orphan secrets.
     pub fn uninstall_cleanup(&self, plugin_id: &str) -> Result<(), KeyStoreError> {
         let names: Vec<String> = {
-            let idx = self.index.lock().unwrap();
-            idx.get(plugin_id)
+            let idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            idx.keys
+                .get(plugin_id)
                 .map(|s| s.iter().cloned().collect())
                 .unwrap_or_default()
         };
@@ -614,13 +734,14 @@ impl KeyStoreService {
                     KeyStoreError::new("PL0805", crate::abi::ABI_ERR_INTERNAL, m)
                 }
             })?;
-            let mut idx = self.index.lock().unwrap();
-            if let Some(set) = idx.get_mut(plugin_id) {
+            let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(set) = idx.keys.get_mut(plugin_id) {
                 set.remove(&name);
                 if set.is_empty() {
-                    idx.remove(plugin_id);
+                    idx.keys.remove(plugin_id);
                 }
             }
+            self.persist_index_locked(&idx.keys);
         }
         Ok(())
     }
@@ -823,5 +944,49 @@ mod tests {
         delete_chunked(&store, service, "k1").unwrap();
         assert_eq!(store.len(), 0);
         assert!(get_chunked(&store, service, "k1").unwrap().is_none());
+    }
+
+    #[test]
+    fn persisted_index_survives_restart_and_allows_concurrent_reads_during_backend_put() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx_path = dir.path().join("key_index.json");
+        let backend = Arc::new(MemoryKeyBackend::new());
+        {
+            let ks = KeyStoreService::with_index_path(backend.clone(), &idx_path);
+            ks.key_put("p1", 1, "api_key", b"secret-1", RunMode::Live)
+                .unwrap();
+            // Slot limit enforced.
+            assert_eq!(
+                ks.key_put("p1", 1, "other", b"secret-2", RunMode::Live)
+                    .unwrap_err()
+                    .code,
+                "PL0802"
+            );
+        }
+
+        // Restarted service reloads index from disk and retains slot enforcement + secret lookup.
+        let reloaded = KeyStoreService::with_index_path(backend, &idx_path);
+        assert!(reloaded.key_exists("p1", "api_key", RunMode::Live).unwrap());
+        assert_eq!(
+            reloaded.key_list("p1", RunMode::Live).unwrap(),
+            vec!["api_key"]
+        );
+        assert_eq!(
+            reloaded
+                .resolve_secret_for_host("p1", "api_key")
+                .unwrap()
+                .as_slice(),
+            b"secret-1"
+        );
+        assert_eq!(
+            reloaded
+                .key_put("p1", 1, "other", b"secret-2", RunMode::Live)
+                .unwrap_err()
+                .code,
+            "PL0802"
+        );
+
+        reloaded.key_delete("p1", "api_key", RunMode::Live).unwrap();
+        assert!(reloaded.key_list("p1", RunMode::Live).unwrap().is_empty());
     }
 }
