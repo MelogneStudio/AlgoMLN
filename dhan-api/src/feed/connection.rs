@@ -131,6 +131,7 @@ pub enum FeedError {
 pub struct LiveSource {
     rx: Receiver<FeedEvent>,
     shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
     _worker: Option<std::thread::JoinHandle<()>>,
     metrics: Arc<std::sync::Mutex<ConnectionMetrics>>,
     channel_capacity: usize,
@@ -160,6 +161,8 @@ impl LiveSource {
         let (tx, rx) = sync_channel::<FeedEvent>(channel_capacity);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = Arc::clone(&shutdown);
+        let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+        let shutdown_notify_clone = Arc::clone(&shutdown_notify);
 
         let metrics = Arc::new(std::sync::Mutex::new(ConnectionMetrics::new()));
         let metrics_clone = Arc::clone(&metrics);
@@ -179,13 +182,21 @@ impl LiveSource {
                     }
                 };
 
-                rt.block_on(run_feed_loop(config, claims.client_id, tx, shutdown_clone, metrics_clone));
+                rt.block_on(run_feed_loop(
+                    config,
+                    claims.client_id,
+                    tx,
+                    shutdown_clone,
+                    shutdown_notify_clone,
+                    metrics_clone,
+                ));
             })
             .map_err(|e| FeedError::Connection(e.to_string()))?;
 
         Ok(Self {
             rx,
             shutdown,
+            shutdown_notify,
             _worker: Some(handle),
             metrics,
             channel_capacity,
@@ -194,6 +205,7 @@ impl LiveSource {
 
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_one();
     }
 
     pub fn channel_capacity(&self) -> usize {
@@ -212,6 +224,9 @@ impl LiveSource {
 impl Drop for LiveSource {
     fn drop(&mut self) {
         self.stop();
+        if let Some(worker) = self._worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -225,21 +240,45 @@ impl TickSource for LiveSource {
     }
 }
 
+async fn sleep_or_shutdown(
+    delay: Duration,
+    shutdown: &AtomicBool,
+    notify: &tokio::sync::Notify,
+) -> bool {
+    if shutdown.load(Ordering::SeqCst) {
+        return false;
+    }
+    tokio::select! {
+        _ = sleep(delay) => !shutdown.load(Ordering::SeqCst),
+        _ = notify.notified() => false,
+    }
+}
+
 async fn run_feed_loop(
     config: FeedConfig,
     client_id: String,
     tx: SyncSender<FeedEvent>,
     shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
     shared_metrics: Arc<std::sync::Mutex<ConnectionMetrics>>,
 ) {
     let mut deduper = Deduper::new();
     let mut metrics = ConnectionMetrics::new();
     let mut reconnect_attempt: usize = 0;
     let mut seen_code_counts: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
-    let mut recorder = config
-        .record_path
-        .as_ref()
-        .and_then(|p| RecordWriter::open(p).ok());
+    let mut recorder = match config.record_path.as_ref() {
+        Some(p) => match RecordWriter::open(p) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                eprintln!(
+                    "ERROR: failed to open feed record file '{}': {e}",
+                    p.display()
+                );
+                None
+            }
+        },
+        None => None,
+    };
     let mut last_drop_log = std::time::Instant::now() - Duration::from_secs(10);
     let mut last_status_line = std::time::Instant::now();
 
@@ -294,7 +333,9 @@ async fn run_feed_loop(
                     config.max_backoff,
                     reconnect_attempt,
                 );
-                sleep(delay).await;
+                if !sleep_or_shutdown(delay, &shutdown, &shutdown_notify).await {
+                    break;
+                }
                 continue;
             }
         };
@@ -336,7 +377,9 @@ async fn run_feed_loop(
                 config.max_backoff,
                 reconnect_attempt,
             );
-            sleep(delay).await;
+            if !sleep_or_shutdown(delay, &shutdown, &shutdown_notify).await {
+                break;
+            }
             continue;
         }
 
@@ -378,6 +421,20 @@ async fn run_feed_loop(
             }
 
             tokio::select! {
+                _ = shutdown_notify.notified() => {
+                    if let Some(r) = recorder.as_mut() {
+                        let _ = r.flush();
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(1), write.close()).await;
+                    let _ = send_event_with_backpressure(
+                        &tx,
+                        FeedEvent::Disconnected { reason: None },
+                        config.channel_capacity,
+                        &mut metrics,
+                        &mut last_drop_log,
+                    );
+                    return;
+                }
                 msg_opt = read.next() => {
                     let msg = match msg_opt {
                         Some(Ok(m)) => m,
@@ -639,7 +696,9 @@ async fn run_feed_loop(
             config.max_backoff,
             reconnect_attempt,
         );
-        sleep(delay).await;
+        if !sleep_or_shutdown(delay, &shutdown, &shutdown_notify).await {
+            break;
+        }
     }
 }
 
