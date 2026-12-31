@@ -928,6 +928,18 @@ impl TraderStateHandle {
             .unwrap_or_default()
     }
 
+    /// Prepends undelivered update events back onto `plugin_id`'s queue (e.g. if a plugin
+    /// closed concurrently while updates were being dispatched).
+    pub fn requeue_updates_for_plugin(&self, plugin_id: &str, mut events: Vec<OrderUpdateEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = st.updates_by_plugin.entry(plugin_id.to_string()).or_default();
+        events.append(entry);
+        *entry = events;
+    }
+
     /// Attributes realized P&L in paise for fills matching `plg_<plugin_id>_<digits>` (E17).
     pub fn attributed_pnl_paise(&self, plugin_id: &str) -> i64 {
         let prefix = format!("plg_{plugin_id}_");

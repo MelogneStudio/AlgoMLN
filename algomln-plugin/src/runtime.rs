@@ -17,7 +17,7 @@ use crate::api_access::{
 use crate::distribution::{sha256_hex, RevocationList};
 use crate::error::Diagnostic;
 use crate::execution::{ExecutionService, RawOrderIntent, RawOrderModify, TraderStateHandle};
-use crate::key_store::KeyStoreService;
+use crate::key_store::{KeyStoreService, MAX_KEY_NAME_LEN, MAX_KEY_SECRET_BYTES};
 use crate::manifest::{
     ApiAccessCap, BacktestSupport, Capability, ExecuteCap, HostCeilings, Limits, Manifest,
     ReadScope,
@@ -29,9 +29,10 @@ use crate::sandbox::{
     build_engine, EpochTicker, HostRuntimeConfig, PluginResourceLimiter, ABI_VERSION,
 };
 use crate::scanner::scan_and_validate_module;
-use crate::services::{LogService, ToastService};
+use crate::services::{LogService, ToastService, MAX_LOG_BYTES};
 use crate::state_store::{
     write_sized_output, ConfigStore, StateStore, DEFAULT_STATE_MAX_KEYS, DEFAULT_STATE_QUOTA_BYTES,
+    MAX_STATE_VALUE_BYTES,
 };
 use crate::timers::{TimerManager, MAX_TIMERS_PER_PLUGIN, MIN_TIMER_INTERVAL_MS};
 use crate::trades::{FillRecord, TradesService};
@@ -232,6 +233,7 @@ struct PluginSlot {
     memory_high_water_bytes: AtomicUsize,
     queue_cap: usize,
     queue_lock: Arc<(Mutex<QueueState>, Condvar)>,
+    shutdown_lock: Mutex<()>,
     thread: Mutex<Option<JoinHandle<()>>>,
     log: LogService,
     toast: ToastService,
@@ -669,6 +671,7 @@ impl PluginHost {
             memory_high_water_bytes: AtomicUsize::new(0),
             queue_cap: self.cfg.queue_capacity,
             queue_lock: Arc::clone(&queue_lock),
+            shutdown_lock: Mutex::new(()),
             thread: Mutex::new(None),
             log: log_svc,
             toast: toast_svc,
@@ -756,7 +759,9 @@ impl PluginHost {
 
     /// Transitions a `Loaded` or `Disabled` plugin to `Enabled` and invokes `_algomln_on_enable` if exported.
     pub fn enable_plugin(&self, id: &str) -> Result<(), Diagnostic> {
-        if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
+        let mut activated_timers = false;
+        let slot_opt = self.plugins.lock().unwrap().get(id).cloned();
+        if let Some(ref slot) = slot_opt {
             if let Some(entry) = self.revocations.lock().unwrap().is_revoked(
                 id,
                 Some(&slot.version),
@@ -767,10 +772,22 @@ impl PluginHost {
                     format!("cannot enable revoked plugin `{id}`: {}", entry.reason),
                 ));
             }
+            let st = *slot.state.lock().unwrap();
+            if st == PluginState::Disabled && slot.timers_granted {
+                slot.timers.set_active(true);
+                activated_timers = true;
+            }
         }
-        self.call_if_exported(id, "_algomln_on_enable", CallKind::Lifecycle)?;
+        if let Err(err) = self.call_if_exported(id, "_algomln_on_enable", CallKind::Lifecycle) {
+            if activated_timers {
+                if let Some(ref slot) = slot_opt {
+                    slot.timers.set_active(false);
+                }
+            }
+            return Err(err);
+        }
         let mut resumed = false;
-        if let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() {
+        if let Some(slot) = slot_opt {
             let mut st = slot.state.lock().unwrap();
             if *st == PluginState::Loaded || *st == PluginState::Disabled {
                 *st = PluginState::Enabled;
@@ -910,13 +927,14 @@ impl PluginHost {
         true
     }
 
-    /// Triggers the kill switch for `id`: interrupts any running guest call immediately
-    /// and shuts down the plugin instance (R20).
+    /// Triggers the kill switch for `id`: interrupts any running guest call immediately,
+    /// deactivates timers, and shuts down the plugin instance (R20).
     pub fn kill_switch(&self, id: &str) {
         let Some(slot) = self.plugins.lock().unwrap().get(id).cloned() else {
             return;
         };
         slot.killed.store(true, Ordering::SeqCst);
+        slot.timers.set_active(false);
         self.engine.increment_epoch();
         self.execution.trigger_kill_switch(Some(id));
         self.market_data.unsubscribe_all(id);
@@ -1029,14 +1047,29 @@ impl PluginHost {
                 continue;
             }
             let (lock, cv) = &*slot.queue_lock;
-            let mut qs = lock.lock().unwrap();
+            let mut qs = lock.lock().unwrap_or_else(|e| e.into_inner());
             if qs.closed {
+                drop(qs);
+                self.execution
+                    .trader()
+                    .requeue_updates_for_plugin(&id, events);
                 continue;
             }
             for ev in events {
                 let payload = serde_json::to_vec(&ev).unwrap_or_default();
                 if qs.queue.len() >= slot.queue_cap {
-                    qs.queue.pop_front();
+                    // Prefer evicting non-order-update events (e.g. ticks) before order updates.
+                    if let Some(pos) = qs.queue.iter().position(|t| {
+                        !matches!(
+                            t,
+                            Task::EventPayload { export, .. }
+                                if export == "_algomln_on_order_update"
+                        )
+                    }) {
+                        qs.queue.remove(pos);
+                    } else {
+                        qs.queue.pop_front();
+                    }
                     slot.dropped_events.fetch_add(1, Ordering::Relaxed);
                 }
                 qs.queue.push_back(Task::EventPayload {
@@ -1237,6 +1270,9 @@ impl PluginHost {
     }
 
     fn shutdown_slot(&self, slot: &Arc<PluginSlot>, call_unload: bool) {
+        // Serialize concurrent shutdown callers (e.g. kill_switch + unload_plugin)
+        // so all callers wait for the worker join and Unloaded state transition.
+        let _shutdown_guard = slot.shutdown_lock.lock().unwrap_or_else(|e| e.into_inner());
         let reply = Arc::new((Mutex::new(false), Condvar::new()));
         let dropped = {
             let (lock, cv) = &*slot.queue_lock;
@@ -1415,7 +1451,8 @@ fn scheduler_loop(
                 } else if matches!(
                     st,
                     PluginState::Faulted | PluginState::Unloaded | PluginState::Quarantined
-                ) {
+                ) || (st == PluginState::Disabled && kind == CallKind::Event)
+                {
                     Err(Diagnostic::error(
                         "PL0307",
                         format!("plugin is in state {st:?}"),
@@ -1470,11 +1507,14 @@ fn scheduler_loop(
                 prefix_args,
                 payload,
             } => {
-                let st = *slot.state.lock().unwrap();
+                let st = *slot.state.lock().unwrap_or_else(|e| e.into_inner());
                 if slot.killed.load(Ordering::Relaxed)
                     || matches!(
                         st,
-                        PluginState::Faulted | PluginState::Unloaded | PluginState::Quarantined
+                        PluginState::Disabled
+                            | PluginState::Faulted
+                            | PluginState::Unloaded
+                            | PluginState::Quarantined
                     )
                 {
                     continue;
@@ -1704,7 +1744,7 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                             return ABI_ERR_INVALID_ARG;
                         };
                         let bytes = match read_guest_bytes(mem.data(&caller), ptr, len) {
-                            Ok(b) => b.to_vec(),
+                            Ok(b) => b[..b.len().min(MAX_LOG_BYTES + 1)].to_vec(),
                             Err(e) => return e,
                         };
                         log.log_bytes(level, &bytes, &clock)
@@ -1724,7 +1764,7 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                             return ABI_ERR_INVALID_ARG;
                         };
                         let bytes = match read_guest_bytes(mem.data(&caller), ptr, len) {
-                            Ok(b) => b.to_vec(),
+                            Ok(b) => b[..b.len().min(MAX_LOG_BYTES + 1)].to_vec(),
                             Err(e) => return e,
                         };
                         log.log_bytes(1, &bytes, &clock)
@@ -1749,6 +1789,13 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                      bptr: i32,
                      blen: i32|
                      -> i32 {
+                        const MAX_RAW_TOAST_BYTES: i32 = 4096;
+                        if tlen < 0 || blen < 0 {
+                            return ABI_ERR_INVALID_ARG;
+                        }
+                        if tlen > MAX_RAW_TOAST_BYTES || blen > MAX_RAW_TOAST_BYTES {
+                            return ABI_ERR_TOO_LARGE;
+                        }
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
                             return ABI_ERR_INVALID_ARG;
@@ -1770,6 +1817,13 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                     "algomln",
                     "toast_show",
                     |mut caller: Caller<'_, StoreData>, ptr: i32, len: i32| -> i32 {
+                        const MAX_RAW_TOAST_BYTES: i32 = 4096;
+                        if len < 0 {
+                            return ABI_ERR_INVALID_ARG;
+                        }
+                        if len > MAX_RAW_TOAST_BYTES {
+                            return ABI_ERR_TOO_LARGE;
+                        }
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
                             return ABI_ERR_INVALID_ARG;
@@ -1938,6 +1992,9 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                      optr: i32,
                      omax: i32|
                      -> i32 {
+                        if klen < 0 || klen > 200 {
+                            return ABI_ERR_INVALID_ARG;
+                        }
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
                             return ABI_ERR_INVALID_ARG;
@@ -1969,6 +2026,12 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                      vptr: i32,
                      vlen: i32|
                      -> i32 {
+                        if klen < 0 || klen > 200 || vlen < 0 {
+                            return ABI_ERR_INVALID_ARG;
+                        }
+                        if vlen > MAX_STATE_VALUE_BYTES as i32 {
+                            return ABI_ERR_TOO_LARGE;
+                        }
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
                             return ABI_ERR_INVALID_ARG;
@@ -1992,6 +2055,9 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                     "algomln",
                     "state_delete",
                     |mut caller: Caller<'_, StoreData>, kptr: i32, klen: i32| -> i32 {
+                        if klen < 0 || klen > 200 {
+                            return ABI_ERR_INVALID_ARG;
+                        }
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
                             return ABI_ERR_INVALID_ARG;
@@ -2016,7 +2082,7 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                      optr: i32,
                      omax: i32|
                      -> i32 {
-                        if limit <= 0 {
+                        if limit <= 0 || clen < 0 || clen > 200 {
                             return ABI_ERR_INVALID_ARG;
                         }
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
@@ -2064,6 +2130,12 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                      optr: i32,
                      omax: i32|
                      -> i32 {
+                        if klen < 0 {
+                            return ABI_ERR_INVALID_ARG;
+                        }
+                        if klen > 1024 {
+                            return ABI_ERR_TOO_LARGE;
+                        }
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
                             return ABI_ERR_INVALID_ARG;
@@ -2164,6 +2236,12 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                      sptr: i32,
                      slen: i32|
                      -> i32 {
+                        if nlen < 0 || nlen > MAX_KEY_NAME_LEN as i32 || slen < 0 {
+                            return ABI_ERR_INVALID_ARG;
+                        }
+                        if slen > MAX_KEY_SECRET_BYTES as i32 {
+                            return ABI_ERR_TOO_LARGE;
+                        }
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
                             return ABI_ERR_INVALID_ARG;
@@ -2196,6 +2274,9 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                     "algomln",
                     "key_delete",
                     |mut caller: Caller<'_, StoreData>, nptr: i32, nlen: i32| -> i32 {
+                        if nlen < 0 || nlen > MAX_KEY_NAME_LEN as i32 {
+                            return ABI_ERR_INVALID_ARG;
+                        }
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
                             return ABI_ERR_INVALID_ARG;
@@ -2217,6 +2298,9 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                     "algomln",
                     "key_exists",
                     |mut caller: Caller<'_, StoreData>, nptr: i32, nlen: i32| -> i32 {
+                        if nlen < 0 || nlen > MAX_KEY_NAME_LEN as i32 {
+                            return ABI_ERR_INVALID_ARG;
+                        }
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
                             return ABI_ERR_INVALID_ARG;
@@ -2267,6 +2351,18 @@ fn link_capabilities(linker: &mut Linker<StoreData>, caps: &[Capability]) -> was
                      optr: i32,
                      omax: i32|
                      -> i32 {
+                        const MAX_HMAC_PAYLOAD_BYTES: i32 = 1024 * 1024;
+                        if nlen < 0
+                            || nlen > MAX_KEY_NAME_LEN as i32
+                            || alen < 0
+                            || alen > 32
+                            || dlen < 0
+                        {
+                            return ABI_ERR_INVALID_ARG;
+                        }
+                        if dlen > MAX_HMAC_PAYLOAD_BYTES {
+                            return ABI_ERR_TOO_LARGE;
+                        }
                         let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory")
                         else {
                             return ABI_ERR_INVALID_ARG;
@@ -2564,6 +2660,7 @@ mod tests {
             memory_high_water_bytes: AtomicUsize::new(0),
             queue_cap,
             queue_lock,
+            shutdown_lock: Mutex::new(()),
             thread: Mutex::new(None),
             log: LogService::new("t", RunMode::Paper, 10, 60, 0),
             toast: ToastService::new("t", RunMode::Paper, 10, 0),
@@ -2719,5 +2816,111 @@ mod tests {
         }
         assert_eq!(host.call_operator_i64("sync-lane", "ping", 41).unwrap(), 42);
         host.unload_plugin("sync-lane");
+    }
+
+    #[test]
+    fn enable_hook_can_set_timer_and_disabled_skips_queued_events() {
+        let clock = HostClock::deterministic(RunMode::Live, 1_000);
+        let host = PluginHost::with_services(
+            HostRuntimeConfig::default(),
+            clock.clone(),
+            TradesService::new(),
+            AuditLog::new(),
+            None,
+        )
+        .unwrap();
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "algomln" "timer_set" (func $ts (param i32 i64 i64) (result i32)))
+                (memory (export "memory") 1)
+                (global $enable_rc (mut i32) (i32.const -99))
+                (global $evts (mut i32) (i32.const 0))
+                (func (export "_algomln_abi_version") (result i32) (i32.const 1))
+                (func (export "_algomln_alloc") (param i32) (result i32) (i32.const 0))
+                (func (export "_algomln_free") (param i32 i32))
+                (func (export "_algomln_on_enable")
+                  (global.set $enable_rc (call $ts (i32.const 1) (i64.const 1000) (i64.const 1000))))
+                (func (export "on_evt")
+                  (global.set $evts (i32.add (global.get $evts) (i32.const 1))))
+                (func (export "get_enable_rc") (param i64) (result i64)
+                  (i64.extend_i32_s (global.get $enable_rc)))
+                (func (export "get_evts") (param i64) (result i64)
+                  (i64.extend_i32_s (global.get $evts)))
+            )"#,
+        )
+        .unwrap();
+        let manifest = Manifest {
+            schema: 1,
+            plugin: PluginMeta {
+                id: "en-timer".into(),
+                name: "en-timer".into(),
+                version: "1.0.0".into(),
+                description: None,
+                entrypoint: "plugin.wasm".into(),
+                sha256: Some("00".repeat(32)),
+                min_host: None,
+            },
+            capabilities: Capabilities {
+                timers: Some(crate::manifest::TimersCap {
+                    max_timers: 4,
+                    min_interval_ms: 1000,
+                }),
+                ..Capabilities::default()
+            },
+            config: Vec::new(),
+            limits: Limits::default(),
+            backtest: None,
+            dsl: DslSection::default(),
+            visual: VisualSection::default(),
+        };
+        host.load_plugin(&manifest, &wasm).unwrap();
+        host.disable_plugin("en-timer").unwrap();
+        host.enable_plugin("en-timer").unwrap();
+        assert_eq!(
+            host.call_operator_i64("en-timer", "get_enable_rc", 0)
+                .unwrap(),
+            0
+        );
+
+        // Queued Event task must be skipped once state is Disabled.
+        host.disable_plugin("en-timer").unwrap();
+        let err = host
+            .call_sync("en-timer", "on_evt", CallKind::Event, Vec::new())
+            .unwrap_err();
+        assert_eq!(err.code, "PL0307");
+        assert_eq!(
+            host.call_operator_i64("en-timer", "get_evts", 0).unwrap(),
+            0
+        );
+        host.unload_plugin("en-timer");
+    }
+
+    #[test]
+    fn deliver_order_updates_requeues_when_plugin_closed() {
+        let host = PluginHost::new(HostRuntimeConfig::default()).unwrap();
+        let slot = make_test_slot(2);
+        slot.queue_lock.0.lock().unwrap().closed = true;
+        host.plugins
+            .lock()
+            .unwrap()
+            .insert("closed-p".into(), Arc::clone(&slot));
+
+        let ev = crate::execution::OrderUpdateEvent {
+            seq: 1,
+            intent_id: 42,
+            correlation_id: "plg_closed-p_42".into(),
+            symbol: "INFY".into(),
+            side: crate::execution::OrderSide::Buy,
+            status: crate::execution::OrderStatus::Open,
+            filled_qty: 0,
+            avg_fill_paise: 0,
+        };
+        host.execution
+            .trader()
+            .requeue_updates_for_plugin("closed-p", vec![ev.clone()]);
+        host.deliver_order_updates();
+
+        let remaining = host.execution.trader().drain_updates_for_plugin("closed-p");
+        assert_eq!(remaining, vec![ev]);
     }
 }
