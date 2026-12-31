@@ -559,6 +559,39 @@ fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, Diagnostic> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+fn is_windows_reserved_name(component: &str) -> bool {
+    let stem = component
+        .split_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(component);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn validate_entry_path(name: &str, external_attrs: u32) -> Result<(), Diagnostic> {
     if (external_attrs >> 16) & ZIP_UNIX_S_IFMT == ZIP_UNIX_S_IFLNK {
         return Err(Diagnostic::error(
@@ -572,18 +605,30 @@ fn validate_entry_path(name: &str, external_attrs: u32) -> Result<(), Diagnostic
             "archive entry name is empty or contains NUL",
         ));
     }
-    if name.starts_with('/') || name.starts_with('\\') || name.contains('\\') {
+    if name.starts_with('/') || name.starts_with('\\') || name.contains('\\') || name.ends_with('/')
+    {
         return Err(Diagnostic::error(
             "PL1002",
-            format!("archive entry `{name}` uses an absolute path or backslash"),
+            format!("archive entry `{name}` uses an absolute path, backslash, or trailing slash"),
         ));
     }
-    let bytes = name.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    if name.contains(':') {
         return Err(Diagnostic::error(
             "PL1002",
-            format!("archive entry `{name}` uses a drive-prefixed absolute path"),
+            format!("archive entry `{name}` contains forbidden `:` (drive or NTFS ADS)"),
         ));
+    }
+    for segment in name.split('/') {
+        if segment.is_empty()
+            || segment.ends_with(' ')
+            || segment.ends_with('.')
+            || is_windows_reserved_name(segment)
+        {
+            return Err(Diagnostic::error(
+                "PL1002",
+                format!("archive entry `{name}` contains invalid or reserved path segment `{segment}`"),
+            ));
+        }
     }
     for comp in Path::new(name).components() {
         match comp {
@@ -1027,6 +1072,27 @@ pub fn install_plugin_archive(
     )
     .map_err(|d| vec![d])?;
 
+    // Verify plugin.sha256 requirement and hash BEFORE prompting consent or extracting.
+    match manifest.plugin.sha256.as_deref() {
+        Some(expected) => {
+            if !expected.eq_ignore_ascii_case(&module_sha256) {
+                return Err(vec![Diagnostic::error(
+                    "PL0109",
+                    format!(
+                        "sha256 mismatch for `{entrypoint}`: expected `{expected}`, got `{module_sha256}`"
+                    ),
+                )]);
+            }
+        }
+        None if !opts.loader_options.dev_mode => {
+            return Err(vec![Diagnostic::error(
+                "PL0109",
+                "`plugin.sha256` is required outside dev mode",
+            )]);
+        }
+        None => {}
+    }
+
     // S05: Verify Ed25519 signature over manifest + module hashes.
     let signed = if let Some(sig_bytes) = file_map.get(SIGNATURE_ENTRY_NAME) {
         let envelope: PluginSignatureEnvelope = serde_json::from_slice(sig_bytes).map_err(|e| {
@@ -1077,36 +1143,62 @@ pub fn install_plugin_archive(
     }
 
     // S07: Inspect any currently installed version for upgrade/downgrade checks.
+    // Fail closed if the existing manifest cannot be parsed so downgrades cannot be bypassed.
     let final_dir = install_root.join(&plugin_id);
     let mut is_upgrade = false;
     let mut is_downgrade = false;
     if final_dir.exists() {
         let existing_manifest_path = final_dir.join(MANIFEST_ENTRY_NAME);
         if existing_manifest_path.exists() {
-            if let Ok(existing_loaded) = load_manifest_with(&final_dir, &opts.loader_options) {
-                let old_ver = Version::parse(&existing_loaded.manifest.plugin.version).ok();
-                if let Some(ov) = old_ver {
-                    if new_ver < ov {
-                        is_downgrade = true;
-                        let msg = format!(
-                            "downgrading plugin `{plugin_id}` from {ov} to {new_ver}"
-                        );
-                        match opts.downgrade_policy {
-                            DowngradePolicy::Refuse => {
-                                return Err(vec![Diagnostic::error("PL1009", msg)]);
-                            }
-                            DowngradePolicy::Warn => {
-                                warnings.push(Diagnostic::warning("PL1009", msg));
-                            }
-                        }
-                    } else if new_ver > ov {
-                        is_upgrade = true;
+            let existing_manifest = match load_manifest_with(&final_dir, &opts.loader_options) {
+                Ok(loaded) => loaded.manifest,
+                Err(_) => {
+                    let existing_str = fs::read_to_string(&existing_manifest_path).map_err(|e| {
+                        vec![Diagnostic::error(
+                            "PL1009",
+                            format!("failed to read existing plugin manifest for downgrade check: {e}"),
+                        )]
+                    })?;
+                    let mut permissive = opts.loader_options.clone();
+                    permissive.dev_mode = true;
+                    parse_manifest_from_str(&existing_str, &permissive)
+                        .map(|(m, _)| m)
+                        .map_err(|_| {
+                            vec![Diagnostic::error(
+                                "PL1009",
+                                "existing plugin manifest is unreadable/invalid; refusing unverified overwrite",
+                            )]
+                        })?
+                }
+            };
+            let old_ver = Version::parse(&existing_manifest.plugin.version).map_err(|e| {
+                vec![Diagnostic::error(
+                    "PL1009",
+                    format!(
+                        "existing plugin version `{}` is invalid: {e}",
+                        existing_manifest.plugin.version
+                    ),
+                )]
+            })?;
+            if new_ver < old_ver {
+                is_downgrade = true;
+                let msg = format!(
+                    "downgrading plugin `{plugin_id}` from {old_ver} to {new_ver}"
+                );
+                match opts.downgrade_policy {
+                    DowngradePolicy::Refuse => {
+                        return Err(vec![Diagnostic::error("PL1009", msg)]);
+                    }
+                    DowngradePolicy::Warn => {
+                        warnings.push(Diagnostic::warning("PL1009", msg));
                     }
                 }
-                // Enforce P8 capability/limit escalation check on updates.
-                if let Err(d) = check_update_consent(&existing_loaded.manifest, &manifest) {
-                    warnings.push(d);
-                }
+            } else if new_ver > old_ver {
+                is_upgrade = true;
+            }
+            // Enforce P8 capability/limit escalation check on updates.
+            if let Err(d) = check_update_consent(&existing_manifest, &manifest) {
+                warnings.push(d);
             }
         }
     }
@@ -1201,4 +1293,90 @@ pub fn install_plugin_archive(
         signed,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_entry_path_rejects_trailing_slash_ads_and_windows_reserved_names() {
+        for bad in [
+            "dir/",
+            "plugin.toml:stream",
+            "CON",
+            "sub/nul.txt",
+            "COM1.wasm",
+            "file. ",
+            "file.",
+            "a//b",
+        ] {
+            let err = validate_entry_path(bad, ZIP_UNIX_REGULAR_FILE_ATTRS).unwrap_err();
+            assert_eq!(err.code, "PL1002", "expected PL1002 for `{bad}`");
+        }
+        assert!(validate_entry_path("plugin.toml", ZIP_UNIX_REGULAR_FILE_ATTRS).is_ok());
+        assert!(validate_entry_path("sub/mod.wasm", ZIP_UNIX_REGULAR_FILE_ATTRS).is_ok());
+    }
+
+    #[test]
+    fn install_rejects_missing_sha256_before_consent_and_refuses_corrupt_existing_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("plugins");
+
+        struct CountConsent(std::sync::atomic::AtomicUsize);
+        impl ConsentProvider for CountConsent {
+            fn request_consent(&self, _prompt: &InstallConsentPrompt) -> InstallConsentDecision {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                InstallConsentDecision::Allow
+            }
+        }
+
+        let wasm = b"\x00asm\x01\x00\x00\x00";
+        let manifest_no_sha = r#"schema = 1
+[plugin]
+id = "no-sha"
+name = "No Sha"
+version = "1.0.0"
+entrypoint = "plugin.wasm"
+"#;
+        let sums = format_checksums_file(&[
+            (MANIFEST_ENTRY_NAME, manifest_no_sha.as_bytes()),
+            ("plugin.wasm", wasm),
+        ]);
+        let arch = build_plugin_archive(&[
+            (MANIFEST_ENTRY_NAME, manifest_no_sha.as_bytes()),
+            ("plugin.wasm", wasm),
+            (CHECKSUM_ENTRY_NAME, sums.as_bytes()),
+        ])
+        .unwrap();
+        let consent = CountConsent(std::sync::atomic::AtomicUsize::new(0));
+        let opts = InstallOptions {
+            strict_signatures: false,
+            ..Default::default()
+        };
+        let err = install_plugin_archive(&arch, &root, &opts, &consent).unwrap_err();
+        assert_eq!(err[0].code, "PL0109");
+        assert_eq!(consent.0.load(Ordering::SeqCst), 0);
+
+        // Existing plugin dir with corrupt plugin.toml must fail closed (PL1009).
+        let existing_dir = root.join("corrupt-plug");
+        fs::create_dir_all(&existing_dir).unwrap();
+        fs::write(existing_dir.join(MANIFEST_ENTRY_NAME), "not valid = [toml").unwrap();
+        let sha = sha256_hex(wasm);
+        let manifest_ok = format!(
+            "schema = 1\n[plugin]\nid = \"corrupt-plug\"\nname = \"C\"\nversion = \"1.0.0\"\nentrypoint = \"plugin.wasm\"\nsha256 = \"{sha}\"\n"
+        );
+        let sums2 = format_checksums_file(&[
+            (MANIFEST_ENTRY_NAME, manifest_ok.as_bytes()),
+            ("plugin.wasm", wasm),
+        ]);
+        let arch2 = build_plugin_archive(&[
+            (MANIFEST_ENTRY_NAME, manifest_ok.as_bytes()),
+            ("plugin.wasm", wasm),
+            (CHECKSUM_ENTRY_NAME, sums2.as_bytes()),
+        ])
+        .unwrap();
+        let err2 = install_plugin_archive(&arch2, &root, &opts, &consent).unwrap_err();
+        assert_eq!(err2[0].code, "PL1009");
+    }
 }
