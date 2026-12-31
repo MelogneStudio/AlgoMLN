@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
 pub const BASE: &str = "https://api.dhan.co/v2";
+/// Offset from midnight IST to regular NSE market open (09:15:00 = 33,300s).
+const NSE_OPEN_IST_OFFSET_SECS: i64 = 9 * 3600 + 15 * 60;
 pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 pub(crate) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -236,7 +238,7 @@ impl DhanClient {
         let url = format!("{}/charts/historical", self.base);
         self.post_columns(&url, &body).map(|mut rows| {
             for row in &mut rows {
-                row.ts = row.ts.saturating_add(33_300);
+                row.ts = row.ts.saturating_add(NSE_OPEN_IST_OFFSET_SECS);
             }
             rows
         })
@@ -326,7 +328,10 @@ impl DhanClient {
                             message: err.error_message,
                         });
                     }
-                    if status == StatusCode::UNAUTHORIZED || err.error_code.starts_with("DH-10") {
+                    if status == StatusCode::UNAUTHORIZED
+                        || err.error_code == "DH-901"
+                        || err.error_code.starts_with("DH-10")
+                    {
                         return Err(ApiError::Auth(format!(
                             "{} {}",
                             status, err.error_message
@@ -367,7 +372,11 @@ impl DhanClient {
                         let message = if !err.error_message.is_empty() {
                             err.error_message
                         } else {
-                            err.remarks.unwrap_or_default()
+                            match err.remarks {
+                                Some(serde_json::Value::String(s)) => s,
+                                Some(other) => other.to_string(),
+                                None => String::new(),
+                            }
                         };
                         return Err(ApiError::DataApi { code, message });
                     }

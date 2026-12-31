@@ -39,5 +39,5 @@ pub(crate) struct ApiErrorBody {
     #[serde(default)]
     pub(crate) status: Option<String>,
     #[serde(default)]
-    pub(crate) remarks: Option<String>,
+    pub(crate) remarks: Option<serde_json::Value>,
 }
