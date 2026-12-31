@@ -1,4 +1,4 @@
-use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde_json::Value;
 use thiserror::Error;
@@ -36,36 +36,61 @@ pub enum AuthError {
 }
 
 /// Parses the payload of a Dhan JWT token without verifying its signature.
-/// Validates that `dhanClientId` and `exp` exist, and that `exp > now`.
+/// Validates that `dhanClientId` (non-empty) and integer in-range `exp` exist, and that `exp > now`.
+/// Aligned with `dhan-token` validation rules.
 pub fn parse_and_validate_token(token: &str, now: i64) -> Result<TokenClaims, AuthError> {
-    let parts: Vec<&str> = token.split('.').collect();
+    let trimmed = token.trim();
+    let parts: Vec<&str> = trimmed.split('.').collect();
     if parts.len() != 3 {
         return Err(AuthError::InvalidFormat);
     }
 
-    let payload_str = parts[1];
+    let payload_str = parts[1].trim().trim_end_matches('=');
+    if payload_str.is_empty() {
+        return Err(AuthError::Base64("empty payload segment".into()));
+    }
     let decoded_bytes = URL_SAFE_NO_PAD
         .decode(payload_str.as_bytes())
-        .or_else(|_| {
-            // Try with standard padding if needed
-            let mut padded = payload_str.to_string();
-            while padded.len() % 4 != 0 {
-                padded.push('=');
-            }
-            URL_SAFE.decode(padded.as_bytes())
-        })
         .map_err(|e| AuthError::Base64(e.to_string()))?;
 
     let json_val: Value = serde_json::from_slice(&decoded_bytes)
         .map_err(|e| AuthError::Json(e.to_string()))?;
+    if !json_val.is_object() {
+        return Err(AuthError::Json("payload is not a JSON object".into()));
+    }
 
-    let exp = json_val
-        .get("exp")
-        .and_then(|v| v.as_i64())
-        .ok_or(AuthError::MissingExp)?;
+    let exp = match json_val.get("exp") {
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                i
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && f >= i64::MIN as f64
+                    && f < -(i64::MIN as f64)
+                {
+                    f as i64
+                } else {
+                    return Err(AuthError::MissingExp);
+                }
+            } else {
+                return Err(AuthError::MissingExp);
+            }
+        }
+        _ => return Err(AuthError::MissingExp),
+    };
+    if chrono::DateTime::from_timestamp(exp, 0).is_none() {
+        return Err(AuthError::MissingExp);
+    }
 
     let client_id = match json_val.get("dhanClientId") {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => {
+            let cid = s.trim();
+            if cid.is_empty() {
+                return Err(AuthError::MissingClientId);
+            }
+            cid.to_string()
+        }
         Some(Value::Number(n)) => n.to_string(),
         _ => return Err(AuthError::MissingClientId),
     };
@@ -172,5 +197,24 @@ mod tests {
         assert!(token.contains('='));
         let claims = parse_and_validate_token(&token, 1700000000).expect("padded token must validate");
         assert_eq!(claims.client_id, "1000000003");
+    }
+
+    #[test]
+    fn test_rejects_empty_client_id_and_trims_whitespace() {
+        let header = r#"{"alg":"HS256","typ":"JWT"}"#;
+        let payload = r#"{"dhanClientId":"   ","exp":1750000000}"#;
+        let empty_cid_tok = format!(
+            "{}.{}.sig",
+            URL_SAFE_NO_PAD.encode(header.as_bytes()),
+            URL_SAFE_NO_PAD.encode(payload.as_bytes())
+        );
+        assert_eq!(
+            parse_and_validate_token(&empty_cid_tok, 1700000000).unwrap_err(),
+            AuthError::MissingClientId
+        );
+
+        let valid_padded = format!("  {}\r\n", create_test_jwt("1000000009", 1750000000));
+        let claims = parse_and_validate_token(&valid_padded, 1700000000).unwrap();
+        assert_eq!(claims.client_id, "1000000009");
     }
 }
