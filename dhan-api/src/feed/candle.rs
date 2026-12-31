@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 pub const DEFAULT_GRACE_PERIOD_SECS: i64 = 1;
+pub const MAX_OFF_SESSION_TICKS_STORED: usize = 10_000;
 
 /// Represents a trading session window in IST seconds from midnight.
 /// E.g. 09:15:00 is 33,300 seconds.
@@ -103,6 +104,7 @@ pub struct CandleBuilder {
     baseline_volume_set: bool,
     disconnected: bool,
     pub off_session_ticks: Vec<Tick>,
+    pub off_session_count: usize,
     pub late_ticks: usize,
     pub zero_ltt_ticks: usize,
     pub stale_ticks: usize,
@@ -122,6 +124,7 @@ impl CandleBuilder {
             baseline_volume_set: false,
             disconnected: false,
             off_session_ticks: Vec::new(),
+            off_session_count: 0,
             late_ticks: 0,
             zero_ltt_ticks: 0,
             stale_ticks: 0,
@@ -287,7 +290,10 @@ impl CandleBuilder {
 
         // 1. Check if tick is off-session (e.g. auction prints after 15:28 / pre-open)
         if !self.config.session_window.is_in_session(tick.time_utc) {
-            self.off_session_ticks.push(*tick);
+            self.off_session_count += 1;
+            if self.off_session_ticks.len() < MAX_OFF_SESSION_TICKS_STORED {
+                self.off_session_ticks.push(*tick);
+            }
             return;
         }
 
@@ -521,5 +527,23 @@ mod tests {
         let bar = day2_bar.expect("day 2 bar present");
         assert!((bar.volume - 500.0).abs() < 1e-6, "expected 500.0, got {}", bar.volume);
         assert!(bar.partial_volume);
+    }
+
+    #[test]
+    fn test_off_session_ticks_storage_is_bounded_while_count_is_exact() {
+        let mut cb = CandleBuilder::new(CandleBuilderConfig::new(2885, true));
+        // 07:00 IST is outside trading session.
+        let off_ts = 1795138200i64;
+        for i in 0..(MAX_OFF_SESSION_TICKS_STORED + 5) {
+            cb.handle_tick(&Tick {
+                security_id: 2885,
+                price_paise: 10000,
+                time_utc: off_ts + (i as i64),
+                volume: None,
+                recv_ns: 0,
+            });
+        }
+        assert_eq!(cb.off_session_ticks.len(), MAX_OFF_SESSION_TICKS_STORED);
+        assert_eq!(cb.off_session_count, MAX_OFF_SESSION_TICKS_STORED + 5);
     }
 }
