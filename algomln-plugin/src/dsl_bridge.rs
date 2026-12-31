@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use mln_lang::{parse, BinOp, CompareOp, Expr, GuardSpec, PluginBlock, Program, Span, Stmt, UnOp};
+use mln_lang::{
+    parse, BinOp, CompareOp, EventSpec, Expr, GuardSpec, PluginBlock, Program, ScoreStmt, Span,
+    StateReset, Stmt, UnOp,
+};
 use mln_plugin::{
     BlockExpander, Capability, ComparatorExpander, DslRegistration, ExpandedExpr, OpExpander,
     PluginBlockDef, PluginComparator, PluginDefault, PluginManifest, PluginOperator,
@@ -208,13 +211,26 @@ fn check_stmt_comparators(stmt: &Stmt, names: &[&str], diags: &mut Vec<Diagnosti
     match stmt {
         Stmt::Assign { value, .. } => check_expr_comparators(value, names, diags),
         Stmt::Def(def) => {
+            for p in &def.params {
+                if let Some(default) = &p.default {
+                    check_expr_comparators(default, names, diags);
+                }
+            }
             for s in &def.body {
                 check_stmt_comparators(s, names, diags);
             }
             check_expr_comparators(&def.ret, names, diags);
         }
-        Stmt::State(st) => check_expr_comparators(&st.init, names, diags),
+        Stmt::State(st) => {
+            check_expr_comparators(&st.init, names, diags);
+            if let Some(StateReset::Expr(e)) = &st.reset {
+                check_expr_comparators(e, names, diags);
+            }
+        }
         Stmt::On(on) => {
+            if let EventSpec::Expr(e) = &on.event {
+                check_expr_comparators(e, names, diags);
+            }
             for s in &on.body {
                 check_stmt_comparators(s, names, diags);
             }
@@ -227,6 +243,39 @@ fn check_stmt_comparators(stmt: &Stmt, names: &[&str], diags: &mut Vec<Diagnosti
                 check_stmt_comparators(s, names, diags);
             }
         }
+        Stmt::Score(score) => {
+            check_expr_comparators(&score.weight, names, diags);
+            for item in &score.body {
+                match item {
+                    ScoreStmt::Assign { value, .. } => check_expr_comparators(value, names, diags),
+                    ScoreStmt::Points { value, cond, .. } => {
+                        check_expr_comparators(value, names, diags);
+                        if let Some(c) = cond {
+                            check_expr_comparators(c, names, diags);
+                        }
+                    }
+                    ScoreStmt::Note { message, cond, .. }
+                    | ScoreStmt::Warn { message, cond, .. } => {
+                        check_expr_comparators(message, names, diags);
+                        if let Some(c) = cond {
+                            check_expr_comparators(c, names, diags);
+                        }
+                    }
+                    ScoreStmt::Error(_) => {}
+                }
+            }
+        }
+        Stmt::Portfolio(pf) => {
+            if let Some(rank) = &pf.rank {
+                check_expr_comparators(rank, names, diags);
+            }
+            if let Some(take) = &pf.take {
+                check_expr_comparators(take, names, diags);
+            }
+            if let Some(max_exp) = &pf.max_exposure {
+                check_expr_comparators(max_exp, names, diags);
+            }
+        }
         Stmt::PluginBlock(pb) => {
             for h in &pb.header {
                 check_expr_comparators(h, names, diags);
@@ -235,7 +284,7 @@ fn check_stmt_comparators(stmt: &Stmt, names: &[&str], diags: &mut Vec<Diagnosti
                 check_stmt_comparators(s, names, diags);
             }
         }
-        _ => {}
+        Stmt::Error(_) => {}
     }
 }
 
@@ -268,7 +317,10 @@ fn check_expr_comparators(expr: &Expr, names: &[&str], diags: &mut Vec<Diagnosti
             check_expr_comparators(lhs, names, diags);
             check_expr_comparators(rhs, names, diags);
         }
-        Expr::Unary { e: inner, .. } | Expr::Not(inner, _) => {
+        Expr::Unary { e: inner, .. }
+        | Expr::Not(inner, _)
+        | Expr::Attr { base: inner, .. }
+        | Expr::At { base: inner, .. } => {
             check_expr_comparators(inner, names, diags);
         }
         Expr::IfElse {
@@ -287,7 +339,13 @@ fn check_expr_comparators(expr: &Expr, names: &[&str], diags: &mut Vec<Diagnosti
                 check_expr_comparators(&a.value, names, diags);
             }
         }
-        _ => {}
+        Expr::Num { .. }
+        | Expr::NumSuffix { .. }
+        | Expr::Timeframe(_)
+        | Expr::Str(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Name(_)
+        | Expr::Error(_) => {}
     }
 }
 
@@ -391,11 +449,14 @@ fn expand_block(
     }
 
     if rendered.contains("{{arg}}") {
-        let arg_src = block
-            .header
-            .first()
-            .map(render_expr)
-            .unwrap_or_else(|| "true".to_string());
+        let Some(first_arg) = block.header.first() else {
+            return Err(mln_lang::Diagnostic::error(
+                "E0702",
+                "block template requires {{arg}} but no header argument was provided",
+                block.span,
+            ));
+        };
+        let arg_src = render_expr(first_arg)?;
         rendered = rendered.replace("{{arg}}", &arg_src);
     }
 
@@ -404,39 +465,58 @@ fn expand_block(
         return Err(err);
     }
     if let Some(ph) = body_placeholder {
-        let mut out = Vec::new();
-        for stmt in parsed.program.stmts {
-            if let Stmt::Assign { ref name, .. } = stmt {
-                if name.name == ph {
-                    out.extend(block.body.clone());
-                    continue;
-                }
-            }
-            out.push(stmt);
-        }
-        return Ok(out);
+        return Ok(splice_body_placeholder(parsed.program.stmts, &ph, &block.body));
     }
     Ok(parsed.program.stmts)
 }
 
-fn render_expr(expr: &Expr) -> String {
-    match expr {
-        Expr::Num { value, pct, .. } => {
-            if *pct {
-                format!("{value}%")
-            } else {
-                value.to_string()
+fn splice_body_placeholder(stmts: Vec<Stmt>, ph: &str, body: &[Stmt]) -> Vec<Stmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        match stmt {
+            Stmt::Assign { ref name, .. } if name.name == ph => {
+                out.extend(body.iter().cloned());
             }
+            Stmt::On(mut on) => {
+                on.body = splice_body_placeholder(on.body, ph, body);
+                out.push(Stmt::On(on));
+            }
+            Stmt::While(mut w) => {
+                w.body = splice_body_placeholder(w.body, ph, body);
+                out.push(Stmt::While(w));
+            }
+            Stmt::Def(mut def) => {
+                def.body = splice_body_placeholder(def.body, ph, body);
+                out.push(Stmt::Def(def));
+            }
+            Stmt::PluginBlock(mut pb) => {
+                pb.body = splice_body_placeholder(pb.body, ph, body);
+                out.push(Stmt::PluginBlock(pb));
+            }
+            other => out.push(other),
         }
-        Expr::Str(s, _) => format!("{s:?}"),
-        Expr::Bool(b, _) => b.to_string(),
-        Expr::Name(id) => id.name.clone(),
+    }
+    out
+}
+
+fn render_expr(expr: &Expr) -> Result<String, mln_lang::Diagnostic> {
+    match expr {
+        Expr::Num { value, pct, .. } => Ok(if *pct {
+            format!("{value}%")
+        } else {
+            value.to_string()
+        }),
+        Expr::NumSuffix { value, suffix, .. } => Ok(format!("{}{}", value.normalize(), suffix)),
+        Expr::Timeframe(tf) => Ok(format!("{}{}", tf.n, tf.unit)),
+        Expr::Str(s, _) => Ok(format!("{s:?}")),
+        Expr::Bool(b, _) => Ok(b.to_string()),
+        Expr::Name(id) => Ok(id.name.clone()),
         Expr::Unary { op, e, .. } => {
             let sym = match op {
                 UnOp::Neg => "-",
                 UnOp::Pos => "+",
             };
-            format!("({sym}{})", render_expr(e))
+            Ok(format!("({sym}{})", render_expr(e)?))
         }
         Expr::Binary { op, l, r, .. } => {
             let sym = match op {
@@ -446,29 +526,54 @@ fn render_expr(expr: &Expr) -> String {
                 BinOp::Div => "/",
                 BinOp::Pow => "^",
             };
-            format!("({} {sym} {})", render_expr(l), render_expr(r))
+            Ok(format!("({} {sym} {})", render_expr(l)?, render_expr(r)?))
         }
         Expr::Compare { first, rest, .. } => {
-            let mut out = render_expr(first);
+            let mut out = render_expr(first)?;
             for (op, rhs) in rest {
-                out = format!("({out} {} {})", op.as_str(), render_expr(rhs));
+                out = format!("({out} {} {})", op.as_str(), render_expr(rhs)?);
             }
-            out
+            Ok(out)
         }
-        Expr::Not(e, _) => format!("(not {})", render_expr(e)),
-        Expr::And(l, r, _) => format!("({} and {})", render_expr(l), render_expr(r)),
-        Expr::Or(l, r, _) => format!("({} or {})", render_expr(l), render_expr(r)),
+        Expr::Not(e, _) => Ok(format!("(not {})", render_expr(e)?)),
+        Expr::And(l, r, _) => Ok(format!("({} and {})", render_expr(l)?, render_expr(r)?)),
+        Expr::Or(l, r, _) => Ok(format!("({} or {})", render_expr(l)?, render_expr(r)?)),
+        Expr::IfElse {
+            cond,
+            then,
+            otherwise,
+            ..
+        } => Ok(format!(
+            "({} if {} else {})",
+            render_expr(then)?,
+            render_expr(cond)?,
+            render_expr(otherwise)?
+        )),
         Expr::Call { callee, args, .. } => {
-            let rendered_args: Vec<String> = args
-                .iter()
-                .map(|a| match &a.name {
-                    Some(n) => format!("{} = {}", n.name, render_expr(&a.value)),
-                    None => render_expr(&a.value),
-                })
-                .collect();
-            format!("{}({})", render_expr(callee), rendered_args.join(", "))
+            let mut rendered_args = Vec::with_capacity(args.len());
+            for a in args {
+                let val = render_expr(&a.value)?;
+                rendered_args.push(match &a.name {
+                    Some(n) => format!("{} = {val}", n.name),
+                    None => val,
+                });
+            }
+            Ok(format!(
+                "{}({})",
+                render_expr(callee)?,
+                rendered_args.join(", ")
+            ))
         }
-        _ => "true".to_string(),
+        Expr::Index { base, index, .. } => {
+            Ok(format!("{}[{}]", render_expr(base)?, render_expr(index)?))
+        }
+        Expr::Attr { base, name, .. } => Ok(format!("{}.{}", render_expr(base)?, name.name)),
+        Expr::At { base, tf, .. } => Ok(format!("{}@{}{}", render_expr(base)?, tf.n, tf.unit)),
+        Expr::Error(span) => Err(mln_lang::Diagnostic::error(
+            "E0702",
+            "invalid expression in plugin block header",
+            *span,
+        )),
     }
 }
 
@@ -645,6 +750,109 @@ mod tests {
                 );
             }
             other => panic!("expected tag assign, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_comparators_walks_score_portfolio_state_reset_on_attr_and_at() {
+        let mut ext = mln_lang::SyntaxExtensions::default();
+        ext.comparators.insert("near".into());
+
+        for src in [
+            "score s weight 1:\n  points 1 if close near open near low\n",
+            "portfolio:\n  rank close near open near low\n",
+            "state st:\n  init = 0\n  reset = close near open near low\n",
+            "on close near open near low:\n  x = 1\n",
+            "x = (close near open near low).flag\n",
+            "x = (close near open near low)@5m\n",
+        ] {
+            let parsed = mln_lang::parse_with_extensions(src, &ext);
+            let diags = check_no_chained_comparators(&parsed.program, &["near"]);
+            assert!(
+                diags.iter().any(|d| d.code == "PL0506"),
+                "expected PL0506 for `{src}`, got {diags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn expand_block_splices_nested_body_and_rejects_missing_or_error_arg() {
+        let def = DslBlockDef {
+            keyword: "guard".into(),
+            clauses: vec![],
+            expand: "template".into(),
+            template: Some("on enter:\n  {{body}}\n".into()),
+        };
+        let block = PluginBlock {
+            keyword: mln_lang::Ident {
+                name: "guard".into(),
+                span: Span::empty(0),
+            },
+            header: vec![],
+            body: vec![Stmt::Assign {
+                name: mln_lang::Ident {
+                    name: "inside".into(),
+                    span: Span::empty(0),
+                },
+                value: Expr::Num {
+                    value: Decimal::ONE,
+                    pct: false,
+                    span: Span::empty(0),
+                },
+                span: Span::empty(0),
+            }],
+            span: Span::empty(0),
+        };
+        let mut reg = PluginRegistry::new();
+        reg.install_plugin(PluginManifest {
+            id: "t".into(),
+            version: "1.0.0".into(),
+            content_hash: "0".into(),
+            capabilities: [Capability::RegisterDsl].into_iter().collect(),
+            optional: false,
+            default_value: None,
+        })
+        .unwrap();
+        let def_clone = def.clone();
+        reg.register_dsl(
+            "t",
+            DslRegistration {
+                blocks: vec![PluginBlockDef {
+                    keyword: "guard".into(),
+                    expander: Arc::new(move |b, h| expand_block(&def_clone, b, h)),
+                }],
+                ..DslRegistration::default()
+            },
+        )
+        .unwrap();
+        let prog = Program {
+            stmts: vec![Stmt::PluginBlock(block)],
+        };
+        let expanded = mln_plugin::expand_program(&prog, &reg);
+        assert!(expanded.diags.is_empty(), "{:?}", expanded.diags);
+        match &expanded.program.stmts[0] {
+            Stmt::On(on) => match &on.body[0] {
+                Stmt::Assign { name, .. } => assert_eq!(name.name, "inside"),
+                other => panic!("expected spliced assign, got {other:?}"),
+            },
+            other => panic!("expected On block, got {other:?}"),
+        }
+
+        // render_expr rejects Expr::Error instead of returning "true".
+        assert!(render_expr(&Expr::Error(Span::empty(0))).is_err());
+        // render_expr preserves Index/Attr/At/IfElse/NumSuffix/Timeframe.
+        let p = mln_lang::parse("x = close[1]\ny = a.b\nz = close@5m\nw = 1 if a else 2\n");
+        if let Stmt::Assign { value, .. } = &p.program.stmts[0] {
+            assert_eq!(render_expr(value).unwrap(), "close[1]");
+        }
+        if let Stmt::Assign { value, .. } = &p.program.stmts[1] {
+            assert_eq!(render_expr(value).unwrap(), "a.b");
+        }
+        if let Stmt::Assign { value, .. } = &p.program.stmts[2] {
+            assert_eq!(render_expr(value).unwrap(), "close@5m");
+        }
+        if let Stmt::Assign { value, .. } = &p.program.stmts[3] {
+            assert_eq!(render_expr(value).unwrap(), "(1 if a else 2)");
         }
     }
 }
