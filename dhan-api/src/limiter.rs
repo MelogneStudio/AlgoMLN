@@ -35,20 +35,20 @@ impl Limiter {
     }
 
     pub fn rate_limit(&self) {
-        if let Ok(mut b) = self.inner.lock() {
-            b.tokens = 0.0;
-            b.tight_until = Some(std::time::Instant::now() + Duration::from_secs(300));
-            b.tokens = 0.0;
-        }
+        let mut b = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        b.tokens = 0.0;
+        b.tight_until = Some(std::time::Instant::now() + Duration::from_secs(300));
     }
 
     pub fn daily_limit_remaining(&self) -> u64 {
         90_000
     }
 
+    /// Blocks the calling thread until a rate-limit token is available.
+    /// Call from sync contexts or `spawn_blocking` when running inside an async runtime.
     pub fn wait(&self) {
         let delay = {
-            let mut b = self.inner.lock().expect("limiter poisoned");
+            let mut b = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let now = std::time::Instant::now();
             let cap = if b.tight_until.is_some_and(|t| t > now) {
                 2.0
