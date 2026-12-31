@@ -655,6 +655,13 @@ impl TraderStateHandle {
                 "unknown order",
             ));
         };
+        if !matches!(order.status, OrderStatus::Pending | OrderStatus::Open) {
+            return Err(ExecutionError::new(
+                "PL0609",
+                ABI_ERR_NOT_FOUND,
+                "order is not cancellable",
+            ));
+        }
         order.status = OrderStatus::Cancelled;
         let owner = order.owner.clone();
         let symbol = order.symbol.clone();
@@ -875,6 +882,39 @@ impl TraderStateHandle {
                 }
             }
             syms.push(sym);
+        }
+        // Cancel any remaining open/pending orders on flat symbols as well.
+        let remaining_open: Vec<(u64, OrderOrigin, String, OrderSide)> = st
+            .orders
+            .iter()
+            .filter_map(|(&id, o)| {
+                if matches!(o.status, OrderStatus::Pending | OrderStatus::Open) {
+                    Some((id, o.owner.clone(), o.symbol.clone(), o.side))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (id, owner, sym, oside) in remaining_open {
+            if let Some(o) = st.orders.get_mut(&id) {
+                o.status = OrderStatus::Cancelled;
+            }
+            if let OrderOrigin::Plugin(ref pid) = owner {
+                let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+                st.updates_by_plugin
+                    .entry(pid.clone())
+                    .or_default()
+                    .push(OrderUpdateEvent {
+                        seq,
+                        intent_id: id,
+                        correlation_id: format!("plg_{pid}_{id}"),
+                        symbol: sym,
+                        side: oside,
+                        status: OrderStatus::Cancelled,
+                        filled_qty: 0,
+                        avg_fill_paise: 0,
+                    });
+            }
         }
         syms
     }
@@ -2018,5 +2058,78 @@ mod tests {
             .code,
             "PL0604"
         );
+    }
+
+    #[test]
+    fn cancel_rejects_terminal_orders_and_flatten_cancels_flat_symbol_orders() {
+        let trader = TraderStateHandle::default();
+        trader.set_last_price("INFY", 150_000);
+        trader.set_last_price("TCS", 200_000);
+        trader.set_tick_size("INFY", 5);
+        trader.set_tick_size("TCS", 5);
+
+        let svc = ExecutionService::new(
+            trader.clone(),
+            AuditLog::new(),
+            HostClock::deterministic(RunMode::Paper, 1_000),
+        );
+        let cap = ExecuteCap {
+            max_order_qty: 100,
+            max_notional_paise: 100_000_000,
+            max_orders_per_min: 20,
+            max_open_orders: 10,
+            symbols: vec!["INFY".into(), "TCS".into()],
+            on_fault: FaultAction::AlertOnly,
+        };
+
+        // Filled market order must not transition back to Cancelled.
+        let mkt = RawOrderIntent {
+            symbol: "INFY".into(),
+            side: "BUY".into(),
+            quantity: serde_json::json!(2),
+            order_type: "MARKET".into(),
+            price_paise: None,
+            trigger_paise: None,
+            product: "MIS".into(),
+            client_id: None,
+            reduce_only: false,
+            strategy_id: None,
+        };
+        let filled_id = svc
+            .order_submit("p1", &cap, BacktestSupport::Full, &mkt, RunMode::Paper)
+            .unwrap();
+        assert_eq!(
+            svc.order_cancel("p1", BacktestSupport::Full, filled_id, None, RunMode::Paper)
+                .unwrap_err()
+                .code,
+            "PL0609"
+        );
+        let (_, _, _, _, _, st) = trader.get_order_modify_context(filled_id).unwrap();
+        assert_eq!(st, OrderStatus::Filled);
+
+        // Resting open order on flat symbol (TCS) must be cancelled by flatten_all.
+        let flat_lim = RawOrderIntent {
+            symbol: "TCS".into(),
+            side: "BUY".into(),
+            quantity: serde_json::json!(1),
+            order_type: "LIMIT".into(),
+            price_paise: Some(serde_json::json!(199_000)),
+            trigger_paise: None,
+            product: "MIS".into(),
+            client_id: None,
+            reduce_only: false,
+            strategy_id: None,
+        };
+        let tcs_id = svc
+            .order_submit("p1", &cap, BacktestSupport::Full, &flat_lim, RunMode::Paper)
+            .unwrap();
+        let _ = trader.drain_updates_for_plugin("p1");
+        let flattened = trader.flatten_all();
+        assert_eq!(flattened, vec!["INFY".to_string()]);
+        assert_eq!(trader.open_order_count_for_plugin("p1"), 0);
+        let evts = trader.drain_updates_for_plugin("p1");
+        assert!(evts
+            .iter()
+            .any(|e| e.intent_id == tcs_id && e.status == OrderStatus::Cancelled));
     }
 }
