@@ -82,8 +82,35 @@ impl RiskController {
         ref_price_paise: Option<i64>,
         require_market_ref_price: bool,
     ) -> Result<(), &'static str> {
-        // Exits are NEVER blocked by entry lock
+        if req.quantity == 0 {
+            return Err("order rejected: quantity must be greater than zero");
+        }
+
+        // Exits are NEVER blocked by entry lock, notional caps, or per-minute rate limits.
+        // Emit loud warnings if an exit exceeds configured quantity/rate rails.
         if req.intent == OrderIntent::Exit {
+            if let Some(max_qty) = self.config.max_qty_per_order {
+                if req.quantity > max_qty {
+                    eprintln!(
+                        "WARNING: exit order '{}' qty {} exceeds max_qty_per_order {} (allowing exit)",
+                        req.local_id, req.quantity, max_qty
+                    );
+                }
+            }
+            if let Some(max_rate) = self.config.max_orders_per_minute {
+                let now = Instant::now();
+                let recent = self
+                    .recent_order_times
+                    .iter()
+                    .filter(|t| now.duration_since(**t).as_secs() < 60)
+                    .count();
+                if recent >= max_rate as usize {
+                    eprintln!(
+                        "WARNING: exit order '{}' exceeds max_orders_per_minute {} (allowing exit)",
+                        req.local_id, max_rate
+                    );
+                }
+            }
             return Ok(());
         }
 
@@ -137,34 +164,57 @@ impl RiskController {
 }
 
 /// Inspect JWT token claims to determine expiration.
+/// Aligned with `dhan-token` validation rules (no signature verification).
 /// Section 10: Read exp, warn before it ends. Expiry mid-session locks entries and alerts.
 pub fn inspect_jwt_expiry(token: &str) -> Result<i64, &'static str> {
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() < 2 {
-        return Err("malformed jwt: expected at least two segments");
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("malformed jwt: token is empty");
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() != 3 {
+        return Err("malformed jwt: expected exactly 3 segments");
     }
 
-    let payload_b64 = parts[1];
-    // Add padding if missing
-    let padded = match payload_b64.len() % 4 {
-        2 => format!("{}==", payload_b64),
-        3 => format!("{}=", payload_b64),
-        _ => payload_b64.to_string(),
-    };
+    let payload_b64 = parts[1].trim().trim_end_matches('=');
+    if payload_b64.is_empty() {
+        return Err("malformed jwt: empty payload segment");
+    }
 
     use base64::Engine;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(&padded)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&padded))
-        .map_err(|_| "failed decoding jwt payload base64")?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|_| "failed decoding jwt payload base64url")?;
 
     let json: serde_json::Value = serde_json::from_slice(&decoded)
         .map_err(|_| "failed parsing jwt payload json")?;
+    if !json.is_object() {
+        return Err("jwt payload is not a JSON object");
+    }
 
-    let exp = json
-        .get("exp")
-        .and_then(|v| v.as_i64())
-        .ok_or("jwt payload missing 'exp' field")?;
+    let exp = match json.get("exp") {
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                i
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && f >= i64::MIN as f64
+                    && f < -(i64::MIN as f64)
+                {
+                    f as i64
+                } else {
+                    return Err("jwt payload 'exp' field is not an integer");
+                }
+            } else {
+                return Err("jwt payload 'exp' field is not an integer");
+            }
+        }
+        _ => return Err("jwt payload missing 'exp' field"),
+    };
+    if chrono::DateTime::from_timestamp(exp, 0).is_none() {
+        return Err("jwt payload 'exp' timestamp out of range");
+    }
 
     Ok(exp)
 }
@@ -196,5 +246,24 @@ mod tests {
         assert!(risk.validate_order_with_ref_price(&req, Some(0)).is_err());
         assert!(risk.validate_order_with_ref_price(&req, Some(20_000)).is_err()); // Rs 2,000 > Rs 1,000
         assert!(risk.validate_order_with_ref_price(&req, Some(10_000)).is_ok()); // Rs 1,000 <= Rs 1,000
+
+        // Zero-quantity orders are always rejected.
+        let mut zero_exit = req.clone();
+        zero_exit.quantity = 0;
+        zero_exit.intent = OrderIntent::Exit;
+        assert!(risk.validate_order(&zero_exit).is_err());
+    }
+
+    #[test]
+    fn test_inspect_jwt_expiry_strict_validation() {
+        use base64::Engine;
+        let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.as_bytes());
+        let valid = format!("  {}.{}.sig\n", b64("{}"), b64(r#"{"exp":1800000000}"#));
+        assert_eq!(inspect_jwt_expiry(&valid), Ok(1800000000));
+        // Must reject 2-segment token and out-of-range exp.
+        let two_seg = format!("{}.{}", b64("{}"), b64(r#"{"exp":1800000000}"#));
+        assert!(inspect_jwt_expiry(&two_seg).is_err());
+        let bad_exp = format!("{}.{}.sig", b64("{}"), b64(r#"{"exp":9223372036854775807}"#));
+        assert!(inspect_jwt_expiry(&bad_exp).is_err());
     }
 }
