@@ -258,34 +258,83 @@ fn ident_at(src: &str, target_line: u32, target_col: u32) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerLifecycle {
+    Uninitialized,
+    Initialized,
+    Shutdown,
+}
+
+#[derive(Debug)]
+struct ServerState {
+    docs: HashMap<String, String>,
+    versions: HashMap<String, i64>,
+    lifecycle: ServerLifecycle,
+}
+
+impl ServerState {
+    fn new() -> Self {
+        Self {
+            docs: HashMap::new(),
+            versions: HashMap::new(),
+            lifecycle: ServerLifecycle::Uninitialized,
+        }
+    }
+}
+
 /// Runs a minimal JSON-RPC 2.0 LSP server over stdin/stdout.
 pub fn serve_stdio(registry: &OpRegistry, config: &CheckConfig) -> io::Result<()> {
+    let code = serve_stdio_exit_code(registry, config)?;
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Other,
+            "LSP client sent exit before shutdown",
+        ))
+    }
+}
+
+/// Runs the stdio LSP server and returns the LSP-specified process exit code
+/// (`0` if `exit` followed `shutdown` or on clean EOF after shutdown, `1` otherwise).
+pub fn serve_stdio_exit_code(registry: &OpRegistry, config: &CheckConfig) -> io::Result<i32> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = io::BufReader::new(stdin.lock());
     let mut writer = stdout.lock();
-    let mut docs: HashMap<String, String> = HashMap::new();
+    let mut state = ServerState::new();
 
     while let Some(msg) = read_lsp_message(&mut reader)? {
-        if !handle_message(&msg, &mut docs, &mut writer, registry, config)? {
-            break;
+        if let Some(code) = handle_message(&msg, &mut state, &mut writer, registry, config)? {
+            return Ok(code);
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 fn handle_message<W: Write>(
     msg: &Value,
-    docs: &mut HashMap<String, String>,
+    state: &mut ServerState,
     writer: &mut W,
     registry: &OpRegistry,
     config: &CheckConfig,
-) -> io::Result<bool> {
-        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let id = msg.get("id").cloned();
+) -> io::Result<Option<i32>> {
+    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let id = msg.get("id").cloned();
 
-        match method {
-            "initialize" => {
+    if method == "exit" {
+        let code = if state.lifecycle == ServerLifecycle::Shutdown {
+            0
+        } else {
+            1
+        };
+        return Ok(Some(code));
+    }
+
+    match state.lifecycle {
+        ServerLifecycle::Uninitialized => {
+            if method == "initialize" {
+                state.lifecycle = ServerLifecycle::Initialized;
                 if let Some(id) = id {
                     write_lsp_message(
                         writer,
@@ -303,126 +352,182 @@ fn handle_message<W: Write>(
                         }),
                     )?;
                 }
+            } else if let Some(id) = id {
+                write_lsp_message(
+                    writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32002, "message": "server not initialized" }
+                    }),
+                )?;
             }
-            "shutdown" => {
-                if let Some(id) = id {
-                    write_lsp_message(
-                        writer,
-                        &json!({ "jsonrpc": "2.0", "id": id, "result": null }),
-                    )?;
-                }
+            return Ok(None);
+        }
+        ServerLifecycle::Shutdown => {
+            if let Some(id) = id {
+                write_lsp_message(
+                    writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32600, "message": "server is shutting down" }
+                    }),
+                )?;
             }
-            "exit" => return Ok(false),
-            "textDocument/didOpen" => {
-                if let Some(td) = msg.pointer("/params/textDocument") {
-                    if let (Some(uri), Some(text)) = (
-                        td.get("uri").and_then(|v| v.as_str()),
-                        td.get("text").and_then(|v| v.as_str()),
-                    ) {
-                        docs.insert(uri.to_string(), text.to_string());
-                        let diags = lsp_diagnostics(text, registry, config);
-                        publish_diags(writer, uri, &diags)?;
-                    }
-                }
+            return Ok(None);
+        }
+        ServerLifecycle::Initialized => {}
+    }
+
+    match method {
+        "initialize" => {
+            if let Some(id) = id {
+                write_lsp_message(
+                    writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32600, "message": "server already initialized" }
+                    }),
+                )?;
             }
-            "textDocument/didChange" => {
-                if let (Some(uri), Some(changes)) = (
-                    msg.pointer("/params/textDocument/uri")
-                        .and_then(|v| v.as_str()),
-                    msg.pointer("/params/contentChanges")
-                        .and_then(|v| v.as_array()),
+        }
+        "initialized" => {}
+        "shutdown" => {
+            state.lifecycle = ServerLifecycle::Shutdown;
+            if let Some(id) = id {
+                write_lsp_message(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": null }),
+                )?;
+            }
+        }
+        "textDocument/didOpen" => {
+            if let Some(td) = msg.pointer("/params/textDocument") {
+                if let (Some(uri), Some(text)) = (
+                    td.get("uri").and_then(|v| v.as_str()),
+                    td.get("text").and_then(|v| v.as_str()),
                 ) {
-                    let mut next_doc = docs.get(uri).cloned().unwrap_or_default();
-                    let mut err_msg: Option<String> = None;
-                    for (idx, change) in changes.iter().enumerate() {
-                        if let Err(e) = apply_content_change(&mut next_doc, change) {
-                            err_msg = Some(format!("contentChanges[{idx}]: {e}"));
-                            break;
-                        }
-                    }
-                    if let Some(e) = err_msg {
-                        write_lsp_message(
-                            writer,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "method": "window/logMessage",
-                                "params": { "type": 1, "message": format!("didChange rejected for {uri}: {e}") }
-                            }),
-                        )?;
+                    let version = td.get("version").and_then(|v| v.as_i64());
+                    state.docs.insert(uri.to_string(), text.to_string());
+                    if let Some(v) = version {
+                        state.versions.insert(uri.to_string(), v);
                     } else {
-                        let diags = lsp_diagnostics(&next_doc, registry, config);
-                        docs.insert(uri.to_string(), next_doc);
-                        publish_diags(writer, uri, &diags)?;
+                        state.versions.remove(uri);
+                    }
+                    let diags = lsp_diagnostics(text, registry, config);
+                    publish_diags(writer, uri, version, &diags)?;
+                }
+            }
+        }
+        "textDocument/didChange" => {
+            if let (Some(uri), Some(changes)) = (
+                msg.pointer("/params/textDocument/uri")
+                    .and_then(|v| v.as_str()),
+                msg.pointer("/params/contentChanges")
+                    .and_then(|v| v.as_array()),
+            ) {
+                let version = msg
+                    .pointer("/params/textDocument/version")
+                    .and_then(|v| v.as_i64());
+                let mut next_doc = state.docs.get(uri).cloned().unwrap_or_default();
+                let mut err_msg: Option<String> = None;
+                for (idx, change) in changes.iter().enumerate() {
+                    if let Err(e) = apply_content_change(&mut next_doc, change) {
+                        err_msg = Some(format!("contentChanges[{idx}]: {e}"));
+                        break;
                     }
                 }
-            }
-            "textDocument/didClose" => {
-                if let Some(uri) = msg
-                    .pointer("/params/textDocument/uri")
-                    .and_then(|v| v.as_str())
-                {
-                    docs.remove(uri);
-                    publish_diags(writer, uri, &[])?;
-                }
-            }
-            "textDocument/hover" => {
-                if let Some(id) = id {
-                    let uri = msg
-                        .pointer("/params/textDocument/uri")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let line = msg
-                        .pointer("/params/position/line")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as u32;
-                    let col = msg
-                        .pointer("/params/position/character")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as u32;
-                    let result = docs
-                        .get(uri)
-                        .and_then(|src| hover_at(src, line, col, registry))
-                        .map(|h| {
-                            json!({
-                                "contents": {
-                                    "kind": "markdown",
-                                    "value": format!("```mln\n{}\n```\n{}\n\nExample: `{}`", h.signature, h.detail, h.example)
-                                }
-                            })
-                        })
-                        .unwrap_or(Value::Null);
-                    write_lsp_message(
-                        writer,
-                        &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                    )?;
-                }
-            }
-            "textDocument/completion" => {
-                if let Some(id) = id {
-                    let items: Vec<Value> = completions(registry)
-                        .into_iter()
-                        .map(|c| json!({ "label": c.label, "detail": c.detail }))
-                        .collect();
-                    write_lsp_message(
-                        writer,
-                        &json!({ "jsonrpc": "2.0", "id": id, "result": items }),
-                    )?;
-                }
-            }
-            _ => {
-                if let Some(id) = id {
+                if let Some(e) = err_msg {
                     write_lsp_message(
                         writer,
                         &json!({
                             "jsonrpc": "2.0",
-                            "id": id,
-                            "error": { "code": -32601, "message": format!("method not found: {method}") }
+                            "method": "window/logMessage",
+                            "params": { "type": 1, "message": format!("didChange rejected for {uri}: {e}") }
                         }),
                     )?;
+                } else {
+                    let diags = lsp_diagnostics(&next_doc, registry, config);
+                    state.docs.insert(uri.to_string(), next_doc);
+                    if let Some(v) = version {
+                        state.versions.insert(uri.to_string(), v);
+                    }
+                    let pub_version = version.or_else(|| state.versions.get(uri).copied());
+                    publish_diags(writer, uri, pub_version, &diags)?;
                 }
             }
         }
-    Ok(true)
+        "textDocument/didClose" => {
+            if let Some(uri) = msg
+                .pointer("/params/textDocument/uri")
+                .and_then(|v| v.as_str())
+            {
+                state.docs.remove(uri);
+                state.versions.remove(uri);
+                publish_diags(writer, uri, None, &[])?;
+            }
+        }
+        "textDocument/hover" => {
+            if let Some(id) = id {
+                let uri = msg
+                    .pointer("/params/textDocument/uri")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let line = msg
+                    .pointer("/params/position/line")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let col = msg
+                    .pointer("/params/position/character")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let result = state
+                    .docs
+                    .get(uri)
+                    .and_then(|src| hover_at(src, line, col, registry))
+                    .map(|h| {
+                        json!({
+                            "contents": {
+                                "kind": "markdown",
+                                "value": format!("```mln\n{}\n```\n{}\n\nExample: `{}`", h.signature, h.detail, h.example)
+                            }
+                        })
+                    })
+                    .unwrap_or(Value::Null);
+                write_lsp_message(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                )?;
+            }
+        }
+        "textDocument/completion" => {
+            if let Some(id) = id {
+                let items: Vec<Value> = completions(registry)
+                    .into_iter()
+                    .map(|c| json!({ "label": c.label, "detail": c.detail }))
+                    .collect();
+                write_lsp_message(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": items }),
+                )?;
+            }
+        }
+        _ => {
+            if let Some(id) = id {
+                write_lsp_message(
+                    writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": format!("method not found: {method}") }
+                    }),
+                )?;
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn utf16_pos_to_byte_offset(src: &str, target_line: u32, target_col: u32) -> Option<usize> {
@@ -485,7 +590,12 @@ fn apply_content_change(doc: &mut String, change: &Value) -> Result<(), String> 
     Ok(())
 }
 
-fn publish_diags<W: Write>(writer: &mut W, uri: &str, diags: &[LspDiagnostic]) -> io::Result<()> {
+fn publish_diags<W: Write>(
+    writer: &mut W,
+    uri: &str,
+    version: Option<i64>,
+    diags: &[LspDiagnostic],
+) -> io::Result<()> {
     let lsp_list: Vec<Value> = diags
         .iter()
         .map(|d| {
@@ -500,12 +610,16 @@ fn publish_diags<W: Write>(writer: &mut W, uri: &str, diags: &[LspDiagnostic]) -
             })
         })
         .collect();
+    let params = match version {
+        Some(v) => json!({ "uri": uri, "version": v, "diagnostics": lsp_list }),
+        None => json!({ "uri": uri, "diagnostics": lsp_list }),
+    };
     write_lsp_message(
         writer,
         &json!({
             "jsonrpc": "2.0",
             "method": "textDocument/publishDiagnostics",
-            "params": { "uri": uri, "diagnostics": lsp_list }
+            "params": params
         }),
     )
 }
@@ -599,8 +713,9 @@ mod tests {
     fn serve_message_did_close_removes_doc() {
         let reg = mln_std::std_registry();
         let cfg = CheckConfig::default();
-        let mut docs = HashMap::new();
+        let mut state = ServerState::new();
         let mut out = Vec::new();
+        let init_msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
         let open_msg = json!({
             "jsonrpc": "2.0",
             "method": "textDocument/didOpen",
@@ -611,17 +726,69 @@ mod tests {
             "method": "textDocument/didClose",
             "params": { "textDocument": { "uri": "file:///a.mln" } }
         });
-        assert!(handle_message(&open_msg, &mut docs, &mut out, &reg, &cfg).unwrap());
-        assert!(docs.contains_key("file:///a.mln"));
+        assert_eq!(handle_message(&init_msg, &mut state, &mut out, &reg, &cfg).unwrap(), None);
+        assert_eq!(handle_message(&open_msg, &mut state, &mut out, &reg, &cfg).unwrap(), None);
+        assert!(state.docs.contains_key("file:///a.mln"));
         out.clear();
-        assert!(handle_message(&close_msg, &mut docs, &mut out, &reg, &cfg).unwrap());
-        assert!(!docs.contains_key("file:///a.mln"));
+        assert_eq!(handle_message(&close_msg, &mut state, &mut out, &reg, &cfg).unwrap(), None);
+        assert!(!state.docs.contains_key("file:///a.mln"));
         let cleared = String::from_utf8(out).unwrap();
         assert!(
             cleared.contains("textDocument/publishDiagnostics")
                 && cleared.contains("\"diagnostics\":[]"),
             "expected empty diagnostics on didClose, got {cleared}"
         );
+    }
+
+    #[test]
+    fn lifecycle_enforces_init_shutdown_exit_and_versions() {
+        let reg = mln_std::std_registry();
+        let cfg = CheckConfig::default();
+        let mut state = ServerState::new();
+        let mut out = Vec::new();
+
+        // Request before initialize returns -32002.
+        let pre_init = json!({ "jsonrpc": "2.0", "id": 1, "method": "textDocument/completion" });
+        assert_eq!(handle_message(&pre_init, &mut state, &mut out, &reg, &cfg).unwrap(), None);
+        assert!(String::from_utf8(out).unwrap().contains("-32002"));
+
+        // Exit before shutdown yields exit code 1.
+        let exit_msg = json!({ "jsonrpc": "2.0", "method": "exit" });
+        assert_eq!(handle_message(&exit_msg, &mut state, &mut out, &reg, &cfg).unwrap(), Some(1));
+
+        // Initialize -> didOpen(v3) -> didChange(v4) echo document version.
+        out.clear();
+        let init_msg = json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {} });
+        handle_message(&init_msg, &mut state, &mut out, &reg, &cfg).unwrap();
+        out.clear();
+        let open_msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": "file:///v.mln", "version": 3, "text": "entry = true\nexit = false\n" } }
+        });
+        handle_message(&open_msg, &mut state, &mut out, &reg, &cfg).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("\"version\":3"));
+        out.clear();
+        let change_msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": "file:///v.mln", "version": 4 },
+                "contentChanges": [{ "text": "entry = false\nexit = false\n" }]
+            }
+        });
+        handle_message(&change_msg, &mut state, &mut out, &reg, &cfg).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("\"version\":4"));
+
+        // Shutdown -> request returns -32600 -> exit yields 0.
+        out.clear();
+        let shutdown_msg = json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown" });
+        handle_message(&shutdown_msg, &mut state, &mut out, &reg, &cfg).unwrap();
+        out.clear();
+        let post_shutdown = json!({ "jsonrpc": "2.0", "id": 4, "method": "textDocument/completion" });
+        handle_message(&post_shutdown, &mut state, &mut out, &reg, &cfg).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("-32600"));
+        assert_eq!(handle_message(&exit_msg, &mut state, &mut out, &reg, &cfg).unwrap(), Some(0));
     }
 
     #[test]
@@ -663,16 +830,19 @@ mod tests {
     fn did_change_applies_sequential_and_incremental_utf16_edits_atomically() {
         let reg = mln_std::std_registry();
         let cfg = CheckConfig::default();
-        let mut docs = HashMap::new();
+        let mut state = ServerState::new();
         let mut out = Vec::new();
         let uri = "file:///b.mln";
+
+        let init_msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        handle_message(&init_msg, &mut state, &mut out, &reg, &cfg).unwrap();
 
         let open_msg = json!({
             "jsonrpc": "2.0",
             "method": "textDocument/didOpen",
             "params": { "textDocument": { "uri": uri, "text": "entry = \"🚀\" == \"a\"\nexit = false\n" } }
         });
-        handle_message(&open_msg, &mut docs, &mut out, &reg, &cfg).unwrap();
+        handle_message(&open_msg, &mut state, &mut out, &reg, &cfg).unwrap();
 
         // Incremental UTF-16 edit replacing `"a"` (cols 16..19 after 2-unit emoji) with `"b"`,
         // followed by a second edit appending a comment on line 1.
@@ -699,9 +869,9 @@ mod tests {
                 ]
             }
         });
-        handle_message(&inc_msg, &mut docs, &mut out, &reg, &cfg).unwrap();
+        handle_message(&inc_msg, &mut state, &mut out, &reg, &cfg).unwrap();
         assert_eq!(
-            docs.get(uri).map(String::as_str),
+            state.docs.get(uri).map(String::as_str),
             Some("entry = \"🚀\" == \"b\"\nexit = false # ok\n")
         );
 
@@ -717,9 +887,9 @@ mod tests {
                 ]
             }
         });
-        handle_message(&multi_full, &mut docs, &mut out, &reg, &cfg).unwrap();
+        handle_message(&multi_full, &mut state, &mut out, &reg, &cfg).unwrap();
         assert_eq!(
-            docs.get(uri).map(String::as_str),
+            state.docs.get(uri).map(String::as_str),
             Some("entry = true\nexit = false\n")
         );
 
@@ -742,9 +912,9 @@ mod tests {
             }
         });
         out.clear();
-        handle_message(&bad_edit, &mut docs, &mut out, &reg, &cfg).unwrap();
+        handle_message(&bad_edit, &mut state, &mut out, &reg, &cfg).unwrap();
         assert_eq!(
-            docs.get(uri).map(String::as_str),
+            state.docs.get(uri).map(String::as_str),
             Some("entry = true\nexit = false\n")
         );
         let logged = String::from_utf8(out).unwrap();

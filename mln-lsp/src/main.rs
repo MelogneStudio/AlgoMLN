@@ -5,8 +5,15 @@ use mln_std::std_registry;
 
 fn main() {
     let reg = std_registry();
-    if let Err(err) = mln_lsp::serve_stdio(&reg, &CheckConfig::default()) {
-        eprintln!("mln-lsp error: {err}");
-        process::exit(1);
+    match mln_lsp::serve_stdio_exit_code(&reg, &CheckConfig::default()) {
+        Ok(code) => {
+            if code != 0 {
+                process::exit(code);
+            }
+        }
+        Err(err) => {
+            eprintln!("mln-lsp error: {err}");
+            process::exit(1);
+        }
     }
 }
