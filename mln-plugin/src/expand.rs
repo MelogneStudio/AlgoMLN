@@ -97,11 +97,23 @@ fn expand_stmt(
             let mut new_params = Vec::with_capacity(def.params.len());
             for p in &def.params {
                 let mut hoisted = Vec::new();
-                let default = p
-                    .default
-                    .as_ref()
-                    .map(|d| expand_expr(d, registry, hygiene, &mut hoisted, diags, depth, steps));
-                out.extend(hoisted);
+                let default = p.default.as_ref().map(|d| {
+                    let expanded =
+                        expand_expr(d, registry, hygiene, &mut hoisted, diags, depth, steps);
+                    if !hoisted.is_empty() {
+                        diags.push(Diagnostic::error(
+                            "E0702",
+                            format!(
+                                "plugin expansion in default value for parameter `{}` of `{}` cannot hoist statements",
+                                p.name.name, def.name.name
+                            ),
+                            d.span(),
+                        ));
+                        Expr::Error(d.span())
+                    } else {
+                        expanded
+                    }
+                });
                 new_params.push(mln_lang::Param {
                     name: p.name.clone(),
                     default,

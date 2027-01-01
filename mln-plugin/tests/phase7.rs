@@ -800,3 +800,41 @@ exit = close < nest.emit_bps()
     let checked = check(&expanded.program, &std_registry(), &CheckConfig::default());
     assert!(checked.diags.is_empty(), "{:?}", checked.diags);
 }
+
+#[test]
+fn hoisting_plugin_in_def_param_default_rejected_e0702() {
+    let mut reg = PluginRegistry::new();
+    reg.install_plugin(manifest("cross", "1.0.0", "h1", &[Capability::RegisterDsl]))
+        .unwrap();
+    reg.register_dsl(
+        "cross",
+        DslRegistration {
+            comparators: vec![crosses_above_comparator()],
+            suffixes: vec![bps_suffix()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let ext = reg.syntax_extensions();
+    let bad = parse_with_extensions(
+        "def f(flag = close crosses_above open) = flag\nentry = f()\nexit = false\n",
+        &ext,
+    );
+    assert!(bad.diags.is_empty(), "{:?}", bad.diags);
+    let expanded_bad = expand_program(&bad.program, &reg);
+    assert!(
+        expanded_bad.diags.iter().any(|d| d.code == "E0702"),
+        "expected E0702 for hoisted def param default, got {:?}",
+        expanded_bad.diags
+    );
+
+    // Pure non-hoisting suffix in parameter default stays allowed.
+    let ok = parse_with_extensions(
+        "def g(x = 10bps) = close > x\nentry = g()\nexit = false\n",
+        &ext,
+    );
+    assert!(ok.diags.is_empty(), "{:?}", ok.diags);
+    let expanded_ok = expand_program(&ok.program, &reg);
+    assert!(expanded_ok.diags.is_empty(), "{:?}", expanded_ok.diags);
+}
