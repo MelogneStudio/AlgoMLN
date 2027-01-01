@@ -1194,3 +1194,23 @@ use crate::{
         assert_eq!(rows.len(), 3);
         assert_eq!(src.stats().missing_candles.get("ABC").copied(), Some(1));
     }
+
+    #[test]
+    fn open_position_and_trade_avg_entry_both_exclude_entry_fees() {
+        let p = crate::compile("TRADE_IN ABC\nWHEN close == 100\nBUY 2\nWHEN close == 110\nSELL 1\n")
+            .unwrap();
+        let src = MemorySource(vec![
+            ("ABC".into(), candle(1, 100.0, 100.0)),
+            ("ABC".into(), candle(2, 100.0, 110.0)),
+            ("ABC".into(), candle(3, 110.0, 110.0)),
+        ]);
+        let mut cfg = config();
+        cfg.initial_cash = 1000.0;
+        cfg.fee_model.flat_per_order = 10.0;
+        let r = run(&p, &src, cfg, None).unwrap();
+        assert_eq!(r.trades.len(), 1);
+        assert_eq!(r.open_positions.len(), 1);
+        assert_eq!(r.trades[0].avg_entry_paise, 10_000);
+        assert_eq!(r.open_positions[0].avg_entry_paise, 10_000);
+        assert_eq!(r.open_positions[0].unrealized_paise, 500);
+    }

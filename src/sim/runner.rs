@@ -593,16 +593,19 @@ fn run_internal(
             }
             let c = last.get(s)?;
             let last_close_paise = crate::trader::rupees_to_paise(c.close);
+            let avg_entry_paise = trader
+                .position_avg_entry_ex_fee_paise(s)
+                .unwrap_or(p.avg_entry_paise);
             let unrealized_paise = trader
                 .unrealized_pnl_paise(s, last_close_paise)
                 .unwrap_or_else(|| (last_close_paise - p.avg_entry_paise).saturating_mul(p.filled_qty));
             Some(OpenPosition {
                 symbol: s.clone(),
                 qty: p.filled_qty,
-                avg_entry: crate::trader::paise_to_rupees(p.avg_entry_paise),
+                avg_entry: crate::trader::paise_to_rupees(avg_entry_paise),
                 last_close: crate::trader::paise_to_rupees(last_close_paise),
                 unrealized: crate::trader::paise_to_rupees(unrealized_paise),
-                avg_entry_paise: p.avg_entry_paise,
+                avg_entry_paise,
                 last_close_paise,
                 unrealized_paise,
             })
@@ -720,33 +723,27 @@ fn derive_trades(fills: &[Fill]) -> Vec<Trade> {
                 lot.cost_paise -= entry_cost;
                 lot.entry_fees_paise -= entry_fee;
                 if q > 0 {
-                    let net_pnl = exit_value - entry_cost - entry_fee - exit_fee;
-                    let total_fees = entry_fee + exit_fee;
+                    let net_pnl = (exit_value - entry_cost - entry_fee - exit_fee)
+                        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                    let total_fees = (entry_fee + exit_fee)
+                        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                    let avg_entry_paise = round_half_even_i128(entry_cost, q as i128)
+                        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                    let avg_exit_paise = round_half_even_i128(exit_value, q as i128)
+                        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                     trades.push(Trade {
                         symbol: f.symbol.clone(),
                         entry_ts: lot.entry_ts,
                         exit_ts: f.ts,
                         qty: q,
-                        avg_entry: crate::trader::paise_to_rupees(round_half_even_i128(
-                            entry_cost,
-                            q as i128,
-                        ) as i64),
-                        avg_entry_paise: round_half_even_i128(
-                            entry_cost,
-                            q as i128,
-                        ) as i64,
-                        avg_exit: crate::trader::paise_to_rupees(round_half_even_i128(
-                            exit_value,
-                            q as i128,
-                        ) as i64),
-                        avg_exit_paise: round_half_even_i128(
-                            exit_value,
-                            q as i128,
-                        ) as i64,
-                        fees: crate::trader::paise_to_rupees(total_fees as i64),
-                        fees_paise: total_fees as i64,
-                        net_pnl: crate::trader::paise_to_rupees(net_pnl as i64),
-                        net_pnl_paise: net_pnl as i64,
+                        avg_entry: crate::trader::paise_to_rupees(avg_entry_paise),
+                        avg_entry_paise,
+                        avg_exit: crate::trader::paise_to_rupees(avg_exit_paise),
+                        avg_exit_paise,
+                        fees: crate::trader::paise_to_rupees(total_fees),
+                        fees_paise: total_fees,
+                        net_pnl: crate::trader::paise_to_rupees(net_pnl),
+                        net_pnl_paise: net_pnl,
                         exit_reason: f.reason.clone(),
                     });
                 }

@@ -124,6 +124,18 @@ impl Trader {
         self.positions.get(s)
     }
 
+    pub(crate) fn position_avg_entry_ex_fee_paise(&self, s: &str) -> Option<i64> {
+        let pos = self.positions.get(s)?;
+        if pos.filled_qty <= 0 {
+            return None;
+        }
+        let (cost_paise, _) = self.position_lots.get(s).copied()?;
+        Some(
+            round_half_even_ratio(cost_paise, pos.filled_qty as i128)
+                .clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+        )
+    }
+
     pub(crate) fn unrealized_pnl_paise(&self, s: &str, mark_paise: i64) -> Option<i64> {
         let pos = self.positions.get(s)?;
         if pos.filled_qty <= 0 {
