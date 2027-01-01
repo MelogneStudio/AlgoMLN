@@ -535,7 +535,7 @@ fn format_score_stmt(s: &ScoreStmt, indent: usize, out: &mut String) {
         ScoreStmt::Points { value, cond, .. } => {
             push_indent(out, indent);
             out.push_str("points ");
-            format_expr(value, 0, out);
+            format_expr(value, 2, out);
             if let Some(c) = cond {
                 out.push_str(" if ");
                 format_expr(c, 0, out);
@@ -545,7 +545,7 @@ fn format_score_stmt(s: &ScoreStmt, indent: usize, out: &mut String) {
         ScoreStmt::Note { message, cond, .. } => {
             push_indent(out, indent);
             out.push_str("note ");
-            format_expr(message, 0, out);
+            format_expr(message, 2, out);
             if let Some(c) = cond {
                 out.push_str(" if ");
                 format_expr(c, 0, out);
@@ -555,7 +555,7 @@ fn format_score_stmt(s: &ScoreStmt, indent: usize, out: &mut String) {
         ScoreStmt::Warn { message, cond, .. } => {
             push_indent(out, indent);
             out.push_str("warn ");
-            format_expr(message, 0, out);
+            format_expr(message, 2, out);
             if let Some(c) = cond {
                 out.push_str(" if ");
                 format_expr(c, 0, out);
@@ -843,5 +843,21 @@ exit = false
         assert_eq!(comments[1].line, 3);
         assert!(!comments[1].inline);
         assert_eq!(comments[1].text, "# next");
+    }
+
+    #[test]
+    fn formats_score_if_else_values_with_parens_for_roundtrip() {
+        let src = "\
+score s weight 1:
+    points (10 if close > open else 0) if volume > 0
+    note (\"up\" if close > open else \"dn\") if volume > 0
+    warn (\"hi\" if close > open else \"lo\")
+";
+        let formatted = format_source(src).expect("format");
+        assert!(formatted.contains("points (10 if close > open else 0) if volume > 0"));
+        assert!(formatted.contains("note (\"up\" if close > open else \"dn\") if volume > 0"));
+        assert!(formatted.contains("warn (\"hi\" if close > open else \"lo\")"));
+        let reformatted = format_source(&formatted).expect("roundtrip reparse");
+        assert_eq!(formatted, reformatted);
     }
 }
