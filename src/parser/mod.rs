@@ -315,8 +315,7 @@ impl<'a> Parser<'a> {
             span: token_start,
         })
     }
-    fn decimal(&self, n: String) -> Result<Decimal, FrontendError> {
-        let span = self.t[self.i.saturating_sub(1)].span;
+    fn decimal(&self, n: String, span: Span) -> Result<Decimal, FrontendError> {
         NumericLiteral::parse(n, span).ok_or_else(|| FrontendError::Parse {
             code: "PARSE_NUMBER",
             message: "invalid decimal".into(),
@@ -325,7 +324,8 @@ impl<'a> Parser<'a> {
             span,
         })
     }
-    fn number(&mut self) -> Result<String, FrontendError> {
+    fn number_with_span(&mut self) -> Result<(String, Span), FrontendError> {
+        let start = self.span();
         let sign = if matches!(self.k(), TokenKind::Minus | TokenKind::Plus) {
             let s = if matches!(self.k(), TokenKind::Minus) {
                 "-"
@@ -338,9 +338,16 @@ impl<'a> Parser<'a> {
             ""
         };
         match self.bump().kind {
-            TokenKind::Number(n) => Ok(format!("{sign}{n}")),
+            TokenKind::Number(n) => {
+                let end = self.t[self.i.saturating_sub(1)].span.end;
+                let span = Span::new(start.start, end, start.line, start.column);
+                Ok((format!("{sign}{n}"), span))
+            }
             _ => self.fail("expected number"),
         }
+    }
+    fn number(&mut self) -> Result<String, FrontendError> {
+        self.number_with_span().map(|(n, _)| n)
     }
     fn uint(&mut self) -> Result<u64, FrontendError> {
         let num_start = self.span();
@@ -380,16 +387,16 @@ impl<'a> Parser<'a> {
             if n.starts_with(['-', '+']) {
                 return self.fail_at("WORTH requires an unsigned decimal amount", num_span);
             }
-            TradeAmount::Worth(self.decimal(n)?)
+            TradeAmount::Worth(self.decimal(n, num_span)?)
         } else if matches!(self.k(), TokenKind::Percent) {
             if number_end != self.span().start {
                 return self.fail("% must immediately follow number");
             }
             self.bump();
             if buy {
-                TradeAmount::BuyCapitalPercentage(self.decimal(n)?)
+                TradeAmount::BuyCapitalPercentage(self.decimal(n, num_span)?)
             } else {
-                TradeAmount::SellPositionPercentage(self.decimal(n)?)
+                TradeAmount::SellPositionPercentage(self.decimal(n, num_span)?)
             }
         } else {
             if n.starts_with(['-', '+']) {
@@ -580,8 +587,8 @@ impl<'a> Parser<'a> {
             self.k(),
             TokenKind::Number(_) | TokenKind::Minus | TokenKind::Plus
         ) {
-            let n = self.number()?;
-            return Ok(NumericExpr::Literal(self.decimal(n)?));
+            let (n, span) = self.number_with_span()?;
+            return Ok(NumericExpr::Literal(self.decimal(n, span)?));
         }
         let name = match self.bump().kind {
             TokenKind::Word(w) => w,
@@ -633,8 +640,8 @@ impl<'a> Parser<'a> {
         };
         let multiplier = if matches!(self.k(), TokenKind::Comma) {
             self.bump();
-            let n = self.number()?;
-            Some(self.decimal(n)?)
+            let (n, span) = self.number_with_span()?;
+            Some(self.decimal(n, span)?)
         } else {
             None
         };
@@ -847,5 +854,47 @@ mod tests {
         );
         let err = parse(&lex(&huge).unwrap()).unwrap_err();
         assert_eq!(err.code(), "PARSE_DEPTH");
+    }
+
+    #[test]
+    fn numeric_literal_spans_cover_worth_percent_signed_and_bb_multiplier() {
+        let src = "TRADE_IN ABC\nWHEN close > -5 AND bb_upper(20, 2.5) > +3.25\nBUY 10.50 WORTH\nWHEN close > 0\nSELL 12.5%\n";
+        let ast = parse(&lex(src).unwrap()).unwrap();
+        match &ast.rules[0].condition {
+            Condition::And(a, b) => {
+                match a.as_ref() {
+                    Condition::Compare {
+                        right: NumericExpr::Literal(d),
+                        ..
+                    } => assert_eq!(&src[d.span.start..d.span.end], "-5"),
+                    other => panic!("unexpected left condition: {other:?}"),
+                }
+                match b.as_ref() {
+                    Condition::Compare {
+                        left: NumericExpr::Indicator(ind),
+                        right: NumericExpr::Literal(d),
+                        ..
+                    } => {
+                        let m = ind.multiplier.as_ref().unwrap();
+                        assert_eq!(&src[m.span.start..m.span.end], "2.5");
+                        assert_eq!(&src[d.span.start..d.span.end], "+3.25");
+                    }
+                    other => panic!("unexpected right condition: {other:?}"),
+                }
+            }
+            other => panic!("unexpected condition: {other:?}"),
+        }
+        match &ast.rules[0].action {
+            Action::Buy(TradeAmount::Worth(d)) => {
+                assert_eq!(&src[d.span.start..d.span.end], "10.50");
+            }
+            other => panic!("unexpected buy action: {other:?}"),
+        }
+        match &ast.rules[1].action {
+            Action::Sell(TradeAmount::SellPositionPercentage(d)) => {
+                assert_eq!(&src[d.span.start..d.span.end], "12.5");
+            }
+            other => panic!("unexpected sell action: {other:?}"),
+        }
     }
 }
