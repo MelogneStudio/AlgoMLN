@@ -1100,3 +1100,51 @@ use crate::{
             .collect();
         assert_eq!(fill_ids, vec!["trader-2", "trader-10"]);
     }
+
+    #[test]
+    fn csv_timezone_and_timestamp_parsing_rejects_malformed_offsets() {
+        let base = std::env::temp_dir().join(format!("algomln-tz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            base.join("ABC.csv"),
+            "ts,open,high,low,close,volume\n 2024-05-06T09:15:00Z ,10,10,10,10,1\n2024-05-07,11,11,11,11,1\n",
+        )
+        .unwrap();
+        for bad_tz in ["+-05:30", "+05:-30", "+05:30:99"] {
+            let mut src = FileSource::new(&base);
+            src.csv_tz = Some(bad_tz.into());
+            assert!(
+                src.open(&["ABC".into()], Timeframe::D1, DateRange::default())
+                    .is_err(),
+                "expected invalid tz {bad_tz:?} to fail"
+            );
+        }
+        let mut src = FileSource::new(&base);
+        src.csv_tz = Some("Z".into());
+        let rows: Vec<_> = src
+            .open(&["ABC".into()], Timeframe::D1, DateRange::default())
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].1.timestamp,
+            chrono::NaiveDate::from_ymd_opt(2024, 5, 6)
+                .unwrap()
+                .and_hms_opt(9, 15, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+        );
+        assert_eq!(
+            rows[1].1.timestamp,
+            chrono::NaiveDate::from_ymd_opt(2024, 5, 7)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+        );
+    }

@@ -570,6 +570,7 @@ impl DataCursor {
 }
 
 fn parse_timestamp(s: &str, tz: Option<CsvTimezone>) -> Result<i64, String> {
+    let s = s.trim();
     if let Ok(n) = s.parse::<i64>() {
         return Ok(n);
     }
@@ -578,6 +579,10 @@ fn parse_timestamp(s: &str, tz: Option<CsvTimezone>) -> Result<i64, String> {
     }
     let naive = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
+        .or_else(|_| {
+            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map(|d| d.and_hms_opt(0, 0, 0).expect("midnight is valid"))
+        })
         .map_err(|_| "timestamp must be epoch seconds or RFC3339 with offset".to_string())?;
     let local = match tz.ok_or_else(|| "naive timestamp requires --csv-tz".to_string())? {
         CsvTimezone::Named(tz) => tz
@@ -789,11 +794,30 @@ fn hash_file(h: &mut u64, path: &std::path::Path) {
 }
 
 fn parse_fixed_tz(s: &str) -> Option<FixedOffset> {
-    let sign = if s.starts_with('-') { -1 } else { 1 };
-    let p = s.trim_start_matches(['+', '-']);
-    let mut a = p.split(':');
-    let h: i32 = a.next()?.parse().ok()?;
-    let m: i32 = a.next()?.parse().ok()?;
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("Z") {
+        return FixedOffset::east_opt(0);
+    }
+    let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
+        (-1, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (1, r)
+    } else {
+        (1, s)
+    };
+    let mut a = rest.split(':');
+    let h_str = a.next()?;
+    let m_str = a.next()?;
+    if a.next().is_some()
+        || h_str.is_empty()
+        || m_str.is_empty()
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let h: i32 = h_str.parse().ok()?;
+    let m: i32 = m_str.parse().ok()?;
     if m >= 60 || h >= 24 {
         return None;
     }
