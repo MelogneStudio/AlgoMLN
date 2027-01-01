@@ -159,6 +159,31 @@ impl ChartState {
     }
 }
 
+fn empty_candle_data() -> CandleData {
+    CandleData {
+        time: Vec::new(),
+        open: Vec::new(),
+        high: Vec::new(),
+        low: Vec::new(),
+        close: Vec::new(),
+        volume: Vec::new(),
+        flags: None,
+    }
+}
+
+fn clear_chart_overlays(ui: &BacktestViewerWindow, state: &mut ChartState) {
+    state.crosshair_active = false;
+    state.hovered_marker_id = None;
+    state.prev_y_min = None;
+    state.prev_y_max = None;
+    state.prev_grid_y.clear();
+    ui.set_price_ticks(ModelRc::new(VecModel::from(Vec::new())));
+    ui.set_time_ticks(ModelRc::new(VecModel::from(Vec::new())));
+    ui.set_crosshair_active(false);
+    ui.set_hud_active(false);
+    ui.set_tooltip_visible(false);
+}
+
 /// Convert portfolio equity series into an area-chart `CandleData` (epoch ms).
 pub fn build_equity_candle_data(equity: &[EquityPoint]) -> CandleData {
     let n = equity.len();
@@ -218,15 +243,7 @@ pub fn run_viewer_window(run_dir: &Path, data_dir: &Path) -> Result<(), String> 
         .map(|s| s.symbol);
 
     let chart_state = Rc::new(RefCell::new(ChartState::new(
-        CandleData {
-            time: vec![],
-            open: vec![],
-            high: vec![],
-            low: vec![],
-            close: vec![],
-            volume: vec![],
-            flags: None,
-        },
+        empty_candle_data(),
         Vec::new(),
         ChartType::Candlestick,
         true,
@@ -259,6 +276,7 @@ pub fn run_viewer_window(run_dir: &Path, data_dir: &Path) -> Result<(), String> 
         if has_equity {
             ui.set_chart_status("ready".into());
         } else {
+            clear_chart_overlays(&ui, &mut chart_state.borrow_mut());
             ui.set_chart_status("unavailable".into());
             ui.set_chart_status_message("No equity data in this run".into());
         }
@@ -617,6 +635,7 @@ fn wire_viewer_callbacks(
             if has_eq {
                 ui.set_chart_status("ready".into());
             } else {
+                clear_chart_overlays(&ui, &mut chart_state.borrow_mut());
                 ui.set_chart_status("unavailable".into());
                 ui.set_chart_status_message("No equity data in this run".into());
             }
@@ -740,15 +759,18 @@ fn apply_loaded_symbol_if_settled(
             true
         }
         CandleStatus::Unavailable => {
-            chart_state
-                .borrow_mut()
-                .set_dataset(CandleData { time: vec![], open: vec![], high: vec![], low: vec![], close: vec![], volume: vec![], flags: None }, Vec::new(), ChartType::Candlestick, false);
+            let mut st = chart_state.borrow_mut();
+            st.set_dataset(empty_candle_data(), Vec::new(), ChartType::Candlestick, false);
+            clear_chart_overlays(ui, &mut st);
             ui.set_chart_status("unavailable".into());
             ui.set_chart_status_message("Candle data unavailable for this symbol".into());
             ui.window().request_redraw();
             true
         }
         CandleStatus::Error(msg) => {
+            let mut st = chart_state.borrow_mut();
+            st.set_dataset(empty_candle_data(), Vec::new(), ChartType::Candlestick, false);
+            clear_chart_overlays(ui, &mut st);
             ui.set_chart_status("error".into());
             ui.set_chart_status_message(format!("Failed to load candles: {msg}").into());
             ui.window().request_redraw();
