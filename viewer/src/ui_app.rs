@@ -153,8 +153,30 @@ impl ChartState {
         let start = (i0 as f64).min((times.len().saturating_sub(1)) as f64);
         let end = (i1 as f64).max(start + 2.0);
         self.viewport.set_visible_range(start, end);
+        self.viewport.y_mode = ViewportMode::Auto;
         let (min_p, max_p) = self.store.get_visible_min_max(self.viewport.from_index, self.viewport.from_index + self.viewport.bars_visible);
         self.viewport.update_auto_y(min_p, max_p, true);
+        self.prev_y_min = None;
+        self.prev_y_max = None;
+        self.chart_dirty = true;
+    }
+
+    fn reset_view(&mut self) {
+        let count = self.store.count();
+        self.viewport.set_total_bars(count);
+        let bars = (count as f64).clamp(10.0, 300.0);
+        let from = (count as f64 - bars).max(0.0);
+        self.viewport.set_visible_range(from, from + bars);
+        self.viewport.y_mode = ViewportMode::Auto;
+        if count > 0 {
+            let (min_p, max_p) = self.store.get_visible_min_max(
+                self.viewport.from_index,
+                self.viewport.from_index + self.viewport.bars_visible,
+            );
+            self.viewport.update_auto_y(min_p, max_p, true);
+        }
+        self.prev_y_min = None;
+        self.prev_y_max = None;
         self.chart_dirty = true;
     }
 }
@@ -631,6 +653,7 @@ fn wire_viewer_callbacks(
                 .set_dataset(eq, Vec::new(), ChartType::Area, false);
             ui.set_chart_type("area".into());
             ui.set_show_volume(false);
+            ui.set_auto_y_mode(true);
             ui.set_active_preset("".into());
             if has_eq {
                 ui.set_chart_status("ready".into());
@@ -676,6 +699,7 @@ fn wire_viewer_callbacks(
             if let Some((from, to)) = vm.borrow().preset_range(preset, None) {
                 chart_state.borrow_mut().set_time_window_sec(from, to);
                 if let Some(ui) = weak.upgrade() {
+                    ui.set_auto_y_mode(true);
                     ui.set_active_preset(preset_str);
                     ui.window().request_redraw();
                 }
@@ -753,6 +777,7 @@ fn apply_loaded_symbol_if_settled(
                     .set_dataset(candles, markers, ChartType::Candlestick, true);
                 ui.set_chart_type("candlestick".into());
                 ui.set_show_volume(true);
+                ui.set_auto_y_mode(true);
                 ui.set_chart_status("ready".into());
                 ui.window().request_redraw();
             }
@@ -876,6 +901,46 @@ fn wire_chart_callbacks(ui: &BacktestViewerWindow, state: &Rc<RefCell<ChartState
                 ui.set_auto_y_mode(false);
                 st.viewport.zoom_y_at((cursor_y as f64) * dpr, zoom);
                 st.chart_dirty = true;
+                ui.window().request_redraw();
+            }
+        });
+    }
+    {
+        let st_rc = Rc::clone(state);
+        let weak = ui.as_weak();
+        ui.on_toggle_auto_y(move || {
+            let mut st = st_rc.borrow_mut();
+            let next_auto = !matches!(st.viewport.y_mode, ViewportMode::Auto);
+            if next_auto {
+                st.viewport.y_mode = ViewportMode::Auto;
+                if st.store.count() > 0 {
+                    let (min_p, max_p) = st.store.get_visible_min_max(
+                        st.viewport.from_index,
+                        st.viewport.from_index + st.viewport.bars_visible,
+                    );
+                    st.viewport.update_auto_y(min_p, max_p, true);
+                }
+                st.prev_y_min = None;
+                st.prev_y_max = None;
+            } else {
+                st.viewport.y_mode = ViewportMode::Manual;
+            }
+            st.chart_dirty = true;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_auto_y_mode(next_auto);
+                ui.window().request_redraw();
+            }
+        });
+    }
+    {
+        let st_rc = Rc::clone(state);
+        let weak = ui.as_weak();
+        ui.on_reset_zoom(move || {
+            let mut st = st_rc.borrow_mut();
+            st.reset_view();
+            if let Some(ui) = weak.upgrade() {
+                ui.set_auto_y_mode(true);
+                ui.set_active_preset("".into());
                 ui.window().request_redraw();
             }
         });
@@ -1269,5 +1334,42 @@ mod tests {
         assert_eq!(data.time, vec![1735638000_000.0, 1735638060_000.0]);
         assert_eq!(data.close, vec![100000.0, 100200.0]);
         assert_eq!(data.volume, vec![0, 0]);
+    }
+
+    #[test]
+    fn test_time_window_and_reset_restore_auto_y_mode() {
+        let eq = vec![
+            EquityPoint {
+                ts: 1735638000,
+                cash: 100000.0,
+                positions_value: 0.0,
+                equity: 100000.0,
+                cash_paise: 10000000,
+                positions_value_paise: 0,
+                equity_paise: 10000000,
+            },
+            EquityPoint {
+                ts: 1735638060,
+                cash: 100500.0,
+                positions_value: 0.0,
+                equity: 100500.0,
+                cash_paise: 10050000,
+                positions_value_paise: 0,
+                equity_paise: 10050000,
+            },
+        ];
+        let mut st = ChartState::new(
+            build_equity_candle_data(&eq),
+            Vec::new(),
+            ChartType::Area,
+            false,
+        );
+        st.viewport.y_mode = ViewportMode::Manual;
+        st.set_time_window_sec(1735638000, 1735638060);
+        assert!(matches!(st.viewport.y_mode, ViewportMode::Auto));
+
+        st.viewport.y_mode = ViewportMode::Manual;
+        st.reset_view();
+        assert!(matches!(st.viewport.y_mode, ViewportMode::Auto));
     }
 }
