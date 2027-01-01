@@ -768,7 +768,7 @@ mod tests {
         // Request before initialize returns -32002.
         let pre_init = json!({ "jsonrpc": "2.0", "id": 1, "method": "textDocument/completion" });
         assert_eq!(handle_message(&pre_init, &mut state, &mut out, &reg, &cfg).unwrap(), None);
-        assert!(String::from_utf8(out).unwrap().contains("-32002"));
+        assert!(std::str::from_utf8(&out).unwrap().contains("-32002"));
 
         // Exit before shutdown yields exit code 1.
         let exit_msg = json!({ "jsonrpc": "2.0", "method": "exit" });
@@ -785,7 +785,7 @@ mod tests {
             "params": { "textDocument": { "uri": "file:///v.mln", "version": 3, "text": "entry = true\nexit = false\n" } }
         });
         handle_message(&open_msg, &mut state, &mut out, &reg, &cfg).unwrap();
-        assert!(String::from_utf8(out).unwrap().contains("\"version\":3"));
+        assert!(std::str::from_utf8(&out).unwrap().contains("\"version\":3"));
         out.clear();
         let change_msg = json!({
             "jsonrpc": "2.0",
@@ -796,7 +796,7 @@ mod tests {
             }
         });
         handle_message(&change_msg, &mut state, &mut out, &reg, &cfg).unwrap();
-        assert!(String::from_utf8(out).unwrap().contains("\"version\":4"));
+        assert!(std::str::from_utf8(&out).unwrap().contains("\"version\":4"));
 
         // Shutdown -> request returns -32600 -> exit yields 0.
         out.clear();
@@ -805,7 +805,7 @@ mod tests {
         out.clear();
         let post_shutdown = json!({ "jsonrpc": "2.0", "id": 4, "method": "textDocument/completion" });
         handle_message(&post_shutdown, &mut state, &mut out, &reg, &cfg).unwrap();
-        assert!(String::from_utf8(out).unwrap().contains("-32600"));
+        assert!(std::str::from_utf8(&out).unwrap().contains("-32600"));
         assert_eq!(handle_message(&exit_msg, &mut state, &mut out, &reg, &cfg).unwrap(), Some(0));
     }
 
