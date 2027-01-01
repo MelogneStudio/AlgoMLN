@@ -68,49 +68,52 @@ impl NumericLiteral {
     }
     pub fn cmp_integer(&self, integer: &str) -> Option<std::cmp::Ordering> {
         let rhs = Self::parse(integer.to_owned(), Span::default())?;
-        if self.value.coefficient == "0" && rhs.value.coefficient == "0" {
-            return Some(std::cmp::Ordering::Equal);
-        }
-        let scale = self.value.scale.max(rhs.value.scale);
-        let mut a = self.value.coefficient.clone();
-        let mut b = rhs.value.coefficient.clone();
-        a.extend(std::iter::repeat('0').take((scale - self.value.scale) as usize));
-        b.extend(std::iter::repeat('0').take((scale - rhs.value.scale) as usize));
-        let ord = a.len().cmp(&b.len()).then_with(|| a.cmp(&b));
-        Some(if self.value.negative != rhs.value.negative {
-            if self.value.negative {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            }
-        } else if self.value.coefficient == "0" && rhs.value.coefficient == "0" {
-            std::cmp::Ordering::Equal
-        } else if self.value.negative {
-            ord.reverse()
-        } else {
-            ord
-        })
+        Some(self.compare_value(&rhs))
     }
     pub fn compare_value(&self, other: &Self) -> std::cmp::Ordering {
-        if self.value.coefficient == "0" && other.value.coefficient == "0" {
-            return std::cmp::Ordering::Equal;
+        fn canonical_parts(v: &DecimalValue) -> (bool, i128, &[u8]) {
+            let bytes = v.coefficient.as_bytes();
+            let start = bytes.iter().position(|&b| b != b'0').unwrap_or(bytes.len());
+            let sig = &bytes[start..];
+            if sig.is_empty() {
+                return (false, 0, &[]);
+            }
+            let end = sig
+                .iter()
+                .rposition(|&b| b != b'0')
+                .map_or(0, |idx| idx + 1);
+            let exp = (sig.len() as i128) - (v.scale as i128) - 1;
+            (v.negative, exp, &sig[..end])
         }
-        if self.value.negative != other.value.negative {
-            return if self.value.negative {
+        let (a_neg, a_exp, a_mant) = canonical_parts(&self.value);
+        let (b_neg, b_exp, b_mant) = canonical_parts(&other.value);
+        match (a_mant.is_empty(), b_mant.is_empty()) {
+            (true, true) => return std::cmp::Ordering::Equal,
+            (true, false) => {
+                return if b_neg {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                };
+            }
+            (false, true) => {
+                return if a_neg {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+            }
+            (false, false) => {}
+        }
+        if a_neg != b_neg {
+            return if a_neg {
                 std::cmp::Ordering::Less
             } else {
                 std::cmp::Ordering::Greater
             };
         }
-        let scale = self.value.scale.max(other.value.scale);
-        let mut a = self.value.coefficient.clone();
-        let mut b = other.value.coefficient.clone();
-        a.extend(std::iter::repeat('0').take((scale - self.value.scale) as usize));
-        b.extend(std::iter::repeat('0').take((scale - other.value.scale) as usize));
-        let ord = a.len().cmp(&b.len()).then_with(|| a.cmp(&b));
-        if self.value.coefficient == "0" && other.value.coefficient == "0" {
-            std::cmp::Ordering::Equal
-        } else if self.value.negative {
+        let ord = a_exp.cmp(&b_exp).then_with(|| a_mant.cmp(b_mant));
+        if a_neg {
             ord.reverse()
         } else {
             ord
@@ -118,6 +121,59 @@ impl NumericLiteral {
     }
     pub fn is_integer(&self) -> bool {
         self.value.scale == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_value_handles_extreme_scale_delta_and_unnormalized_zeros() {
+        let tiny = NumericLiteral {
+            spelling: "1e-max".into(),
+            value: DecimalValue {
+                negative: false,
+                coefficient: "000100".into(),
+                scale: u32::MAX,
+            },
+            span: Span::default(),
+        };
+        let zero_unnorm = NumericLiteral {
+            spelling: "00".into(),
+            value: DecimalValue {
+                negative: true,
+                coefficient: "000".into(),
+                scale: 10,
+            },
+            span: Span::default(),
+        };
+        let one = NumericLiteral::parse("1".into(), Span::default()).unwrap();
+        assert_eq!(tiny.compare_value(&zero_unnorm), std::cmp::Ordering::Greater);
+        assert_eq!(zero_unnorm.compare_value(&tiny), std::cmp::Ordering::Less);
+        assert_eq!(tiny.compare_value(&one), std::cmp::Ordering::Less);
+        assert_eq!(zero_unnorm.cmp_integer("0"), Some(std::cmp::Ordering::Equal));
+        let neg_tiny = NumericLiteral {
+            spelling: "-1e-max".into(),
+            value: DecimalValue {
+                negative: true,
+                coefficient: "1".into(),
+                scale: u32::MAX,
+            },
+            span: Span::default(),
+        };
+        assert_eq!(neg_tiny.compare_value(&zero_unnorm), std::cmp::Ordering::Less);
+        assert_eq!(zero_unnorm.compare_value(&neg_tiny), std::cmp::Ordering::Greater);
+        let unnorm_one = NumericLiteral {
+            spelling: "001.00".into(),
+            value: DecimalValue {
+                negative: false,
+                coefficient: "00100".into(),
+                scale: 2,
+            },
+            span: Span::default(),
+        };
+        assert_eq!(unnorm_one.compare_value(&one), std::cmp::Ordering::Equal);
     }
 }
 
