@@ -1659,9 +1659,9 @@ fn bulk_bisects_on_data_unavailable_caches_result_and_skips_non_unavailable() {
         srv_calls.len() <= 3,
         "non-unavailable error must not bisect: {srv_calls:?}"
     );
-    // DEAD gets 1 initial attempt (+ 5y? no, DataUnavailable skips 5y fallback) + 1 recent probe = 2 calls
+    // DEAD gets 1 initial attempt (DataUnavailable skips 5y fallback) + 4 widening recent probes (7, 30, 90, 365 days) = 5 calls
     let dead_calls: Vec<_> = calls.iter().filter(|(id, _, _)| id == "DEAD").collect();
-    assert_eq!(dead_calls.len(), 2, "DEAD calls: {dead_calls:?}");
+    assert_eq!(dead_calls.len(), 5, "DEAD calls: {dead_calls:?}");
 
     // Verify first_data_dates.json was persisted with REIT1:1d = 2023-06-15
     let persisted = FirstDataCache::load(&root.join("first_data_dates.json"));
