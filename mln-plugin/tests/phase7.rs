@@ -838,3 +838,60 @@ fn hoisting_plugin_in_def_param_default_rejected_e0702() {
     let expanded_ok = expand_program(&ok.program, &reg);
     assert!(expanded_ok.diags.is_empty(), "{:?}", expanded_ok.diags);
 }
+
+#[test]
+fn plugin_operator_validates_arity_and_named_args_before_expander() {
+    static ONE_PARAM: &[ParamSpec] = &[ParamSpec {
+        name: "x",
+        ty: ParamTy::Num,
+        default: None,
+    }];
+    let mut reg = PluginRegistry::new();
+    reg.install_plugin(manifest("safe", "1.0.0", "h1", &[Capability::RegisterDsl]))
+        .unwrap();
+    reg.register_dsl(
+        "safe",
+        DslRegistration {
+            operators: vec![PluginOperator {
+                namespace: "safe".to_string(),
+                spec: OpSpec {
+                    name: "id",
+                    params: ONE_PARAM,
+                    ret: ReturnTy::Num,
+                    warmup: WarmupRule::Fixed(0),
+                    state_bytes: 0,
+                    cost: CostClass::Constant,
+                    nan_rule: NanRule::Propagate,
+                    backtest_support: BacktestSupport::Full,
+                    doc_example: "safe.id(close)",
+                    fixture_path: "",
+                },
+                // Intentionally indexes args[0] directly — must not panic on bad arity!
+                expander: Arc::new(|args, _, _| Ok(ExpandedExpr::pure(args[0].value.clone()))),
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for bad_src in [
+        "entry = safe.id() > 0\nexit = false\n",
+        "entry = safe.id(close, open) > 0\nexit = false\n",
+        "entry = safe.id(wrong=close) > 0\nexit = false\n",
+        "entry = safe.id(close, x=open) > 0\nexit = false\n",
+    ] {
+        let parsed = parse_with_extensions(bad_src, &reg.syntax_extensions());
+        assert!(parsed.diags.is_empty(), "{bad_src}: {:?}", parsed.diags);
+        let expanded = expand_program(&parsed.program, &reg);
+        assert!(
+            expanded.diags.iter().any(|d| d.code == "E0703"),
+            "expected E0703 for `{bad_src}`, got {:?}",
+            expanded.diags
+        );
+    }
+
+    let ok_named = parse_with_extensions("entry = safe.id(x=close) > 0\nexit = false\n", &reg.syntax_extensions());
+    assert!(ok_named.diags.is_empty());
+    let expanded_ok = expand_program(&ok_named.program, &reg);
+    assert!(expanded_ok.diags.is_empty(), "{:?}", expanded_ok.diags);
+}

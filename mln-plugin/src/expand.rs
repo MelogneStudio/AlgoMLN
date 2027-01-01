@@ -368,6 +368,84 @@ fn expand_stmt(
     }
 }
 
+fn validate_operator_call(
+    ns: &str,
+    spec: &mln_std::OpSpec,
+    args: &[Arg],
+    span: Span,
+) -> Result<(), Diagnostic> {
+    let params = spec.params;
+    let mut provided = vec![false; params.len()];
+    let mut seen_named = false;
+    let mut pos_idx = 0usize;
+
+    for arg in args {
+        if let Some(ref arg_name) = arg.name {
+            seen_named = true;
+            let Some(pidx) = params.iter().position(|p| p.name == arg_name.name) else {
+                return Err(Diagnostic::error(
+                    "E0703",
+                    format!(
+                        "plugin operator `{ns}.{}` has no parameter named `{}`",
+                        spec.name, arg_name.name
+                    ),
+                    arg_name.span,
+                ));
+            };
+            if provided[pidx] {
+                return Err(Diagnostic::error(
+                    "E0703",
+                    format!(
+                        "plugin operator `{ns}.{}` received duplicate argument for parameter `{}`",
+                        spec.name, arg_name.name
+                    ),
+                    arg_name.span,
+                ));
+            }
+            provided[pidx] = true;
+        } else {
+            if seen_named {
+                return Err(Diagnostic::error(
+                    "E0703",
+                    format!(
+                        "plugin operator `{ns}.{}` does not allow positional arguments after named arguments",
+                        spec.name
+                    ),
+                    arg.span,
+                ));
+            }
+            if pos_idx >= params.len() {
+                return Err(Diagnostic::error(
+                    "E0703",
+                    format!(
+                        "plugin operator `{ns}.{}` expects at most {} argument(s), got {}",
+                        spec.name,
+                        params.len(),
+                        args.len()
+                    ),
+                    arg.span,
+                ));
+            }
+            provided[pos_idx] = true;
+            pos_idx += 1;
+        }
+    }
+
+    for (pidx, param) in params.iter().enumerate() {
+        if !provided[pidx] && param.default.is_none() {
+            return Err(Diagnostic::error(
+                "E0703",
+                format!(
+                    "plugin operator `{ns}.{}` missing required argument `{}`",
+                    spec.name, param.name
+                ),
+                span,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn expand_expr(
     expr: &Expr,
     registry: &PluginRegistry,
@@ -574,6 +652,12 @@ fn expand_expr(
                             &format!("{}.{}", ns.name, name.name),
                             diags,
                         ) {
+                            return Expr::Error(*span);
+                        }
+                        if let Err(d) =
+                            validate_operator_call(&ns.name, &op.spec, &expanded_args, *span)
+                        {
+                            diags.push(d);
                             return Expr::Error(*span);
                         }
                         return match (op.expander)(&expanded_args, hygiene, *span) {
