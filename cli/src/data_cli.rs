@@ -77,7 +77,12 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let opts = parse_data_opts(&sub, &args[1..])?;
     let root = PathBuf::from(opts.get("--data").map(String::as_str).unwrap_or("data"));
     let db = root.join("catalog.sqlite");
-    let mut cat = Catalog::open(&db)?;
+    let dry_run = sub == "bulk" && opts.contains_key("--dry-run");
+    let mut cat = if sub == "status" || dry_run {
+        Catalog::open_read_only(&db)?
+    } else {
+        Catalog::open(&db)?
+    };
     let store = Store::new(&root);
     match sub.as_str() {
         "status" => {
@@ -262,7 +267,9 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 parsed.universe.len(),
                 fno_count
             );
-            cat.refresh_instruments(&parsed.universe, Utc::now().timestamp())?;
+            if !dry_run {
+                cat.refresh_instruments(&parsed.universe, Utc::now().timestamp())?;
+            }
             let tfs = opts
                 .get("--tf")
                 .map(String::as_str)
@@ -321,7 +328,7 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|s| wanted.contains(&s.symbol))
                     .cloned()
                     .collect();
-                if !extra.is_empty() {
+                if !dry_run && !extra.is_empty() {
                     cat.refresh_instruments(&extra, Utc::now().timestamp())?;
                 }
             }
@@ -365,13 +372,95 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             config.listing_dates = listing_dates;
             let db = db.clone();
             let root = root.clone();
+            if dry_run {
+                let noop_client = || {
+                    struct DryRunApi;
+                    impl algomln_data::HistoryApi for DryRunApi {
+                        fn intraday(
+                            &self,
+                            _: &str,
+                            _: &str,
+                            _: &str,
+                            _: NaiveDate,
+                            _: NaiveDate,
+                        ) -> Result<Vec<Bar>, algomln_data::DataError> {
+                            Err(algomln_data::DataError::Invalid(
+                                "network disabled in --dry-run".into(),
+                            ))
+                        }
+                        fn daily(
+                            &self,
+                            _: &str,
+                            _: &str,
+                            _: NaiveDate,
+                            _: NaiveDate,
+                        ) -> Result<Vec<Bar>, algomln_data::DataError> {
+                            Err(algomln_data::DataError::Invalid(
+                                "network disabled in --dry-run".into(),
+                            ))
+                        }
+                    }
+                    Box::new(DryRunApi) as Box<dyn algomln_data::HistoryApi>
+                };
+                let bulk = BulkDownloader {
+                    make_client: noop_client,
+                    catalog_path: db,
+                    store_root: root,
+                    config,
+                    stop: Arc::new(AtomicBool::new(false)),
+                };
+                let report = bulk.dry_run()?;
+                let today = Utc::now().with_timezone(&Kolkata).date_naive().to_string();
+                let remaining = cat.budget_used(&today)?;
+                let budget_left = budget_cap.saturating_sub(remaining);
+                println!(
+                    "dry-run: {} symbols (clamped {})",
+                    report.symbols_total, report.symbols_clamped
+                );
+                let mut total = 0usize;
+                for (tf, n) in &report.planned {
+                    let minutes = (*n as f64) / 4.0 / 60.0;
+                    println!("  {tf}: {n} requests, est {minutes:.1} min at 4 req/s");
+                    total += *n;
+                }
+                let fits = (total as u64) <= budget_left;
+                println!(
+                    "  total {total} requests; remaining budget today {budget_left}/{budget_cap}; fits today: {}",
+                    if fits { "yes" } else { "no" }
+                );
+                return Ok(());
+            }
             let (client, base) = client()?;
-            let make_client = move || {
-                Box::new(
-                    client
-                        .clone_with_base(&base)
-                        .expect("clone Dhan client for bulk symbol"),
-                ) as Box<dyn algomln_data::HistoryApi>
+            // Validate client cloning eagerly so errors propagate cleanly before spawning workers.
+            let _ = client.clone_with_base(&base)?;
+            let make_client = move || match client.clone_with_base(&base) {
+                Ok(c) => Box::new(c) as Box<dyn algomln_data::HistoryApi>,
+                Err(e) => {
+                    struct CloneErrApi(String);
+                    impl algomln_data::HistoryApi for CloneErrApi {
+                        fn intraday(
+                            &self,
+                            _: &str,
+                            _: &str,
+                            _: &str,
+                            _: NaiveDate,
+                            _: NaiveDate,
+                        ) -> Result<Vec<Bar>, algomln_data::DataError> {
+                            Err(algomln_data::DataError::Invalid(self.0.clone()))
+                        }
+                        fn daily(
+                            &self,
+                            _: &str,
+                            _: &str,
+                            _: NaiveDate,
+                            _: NaiveDate,
+                        ) -> Result<Vec<Bar>, algomln_data::DataError> {
+                            Err(algomln_data::DataError::Invalid(self.0.clone()))
+                        }
+                    }
+                    Box::new(CloneErrApi(format!("failed to clone Dhan client: {e}")))
+                        as Box<dyn algomln_data::HistoryApi>
+                }
             };
             let stop = Arc::new(AtomicBool::new(false));
             // Ctrl-C flips the shared stop flag (spec 7). The downloader checks
@@ -396,28 +485,6 @@ pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 config,
                 stop,
             };
-            if opts.contains_key("--dry-run") {
-                let report = bulk.dry_run()?;
-                let today = Utc::now().with_timezone(&Kolkata).date_naive().to_string();
-                let remaining = cat.budget_used(&today)?;
-                let budget_left = budget_cap.saturating_sub(remaining);
-                println!(
-                    "dry-run: {} symbols (clamped {})",
-                    report.symbols_total, report.symbols_clamped
-                );
-                let mut total = 0usize;
-                for (tf, n) in &report.planned {
-                    let minutes = (*n as f64) / 4.0 / 60.0;
-                    println!("  {tf}: {n} requests, est {minutes:.1} min at 4 req/s");
-                    total += *n;
-                }
-                let fits = (total as u64) <= budget_left;
-                println!(
-                    "  total {total} requests; remaining budget today {budget_left}/{budget_cap}; fits today: {}",
-                    if fits { "yes" } else { "no" }
-                );
-                return Ok(());
-            }
             let report = bulk.run(|p| {
                 eprint!("\r{}", p.line());
             })?;

@@ -452,7 +452,7 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
 
     /// Compute the planned request count per timeframe without sending anything.
     pub fn dry_run(&self) -> Result<BulkReport, DataError> {
-        let cat = Catalog::open(&self.catalog_path)?;
+        let cat = Catalog::open_read_only(&self.catalog_path)?;
         let order = self.order(&cat)?;
         let cache = FirstDataCache::load(&self.first_data_cache_path());
         let mut clamped_syms = HashSet::new();
