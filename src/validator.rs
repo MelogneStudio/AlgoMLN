@@ -28,6 +28,9 @@ pub fn validate(s: &Strategy) -> Result<(), FrontendError> {
         ));
     }
     let mut ids = std::collections::HashSet::new();
+    let mut seen_indicators = std::collections::HashSet::new();
+    let mut total_lookback = 0usize;
+    let mut budget_reported = false;
     for r in &s.rules {
         if !ids.insert(&r.id) {
             d.push(Diagnostic {
@@ -46,39 +49,33 @@ pub fn validate(s: &Strategy) -> Result<(), FrontendError> {
                     message: "quantity must be positive".into(),
                     span: Some(r.action_span),
                 }),
-                TradeAmount::Worth(x)
-                | TradeAmount::BuyCapitalPercentage(x)
-                | TradeAmount::SellPositionPercentage(x)
-                    if !x.cmp_integer("0").is_some_and(|v| v.is_gt())
-                        || (matches!(
-                            amount,
-                            TradeAmount::BuyCapitalPercentage(_)
-                                | TradeAmount::SellPositionPercentage(_)
-                        ) && !x.cmp_integer("100").is_some_and(|v| v.is_le())) =>
-                {
+                TradeAmount::Worth(x) if !x.cmp_integer("0").is_some_and(|v| v.is_gt()) => {
                     d.push(Diagnostic {
                         code: "VAL_AMOUNT",
-                        message: "amount and percentage must be positive".into(),
+                        message: "amount must be positive".into(),
+                        span: Some(r.action_span),
+                    })
+                }
+                TradeAmount::BuyCapitalPercentage(x) | TradeAmount::SellPositionPercentage(x)
+                    if !percent_valid(x) =>
+                {
+                    d.push(Diagnostic {
+                        code: "VAL_PERCENT",
+                        message: "action percentage must be in (0, 100]".into(),
                         span: Some(r.action_span),
                     })
                 }
                 _ => {}
             }
         }
-        if let Some(value) = match &r.action {
-            Action::Buy(TradeAmount::BuyCapitalPercentage(x))
-            | Action::Sell(TradeAmount::SellPositionPercentage(x)) => Some(x),
-            _ => None,
-        } {
-            if !percent_valid(value) {
-                d.push(Diagnostic {
-                    code: "VAL_PERCENT",
-                    message: "action percentage must be in (0, 100]".into(),
-                    span: Some(r.action_span),
-                });
-            }
-        }
-        condition(&r.condition, r.condition_span, &mut d);
+        condition(
+            &r.condition,
+            r.condition_span,
+            &mut d,
+            &mut seen_indicators,
+            &mut total_lookback,
+            &mut budget_reported,
+        );
     }
     if d.is_empty() {
         Ok(())
@@ -94,10 +91,17 @@ fn diag(code: &'static str, message: impl Into<String>) -> Diagnostic {
     }
 }
 fn percent_valid(x: &Decimal) -> bool {
-    let hundred = crate::source::NumericLiteral::parse("100".into(), x.span).unwrap();
-    x.value.coefficient != "0" && !x.value.negative && x.compare_value(&hundred).is_le()
+    x.cmp_integer("0").is_some_and(|v| v.is_gt())
+        && x.cmp_integer("100").is_some_and(|v| v.is_le())
 }
-fn condition(root: &Condition, span: crate::source::Span, d: &mut Vec<Diagnostic>) {
+fn condition(
+    root: &Condition,
+    span: crate::source::Span,
+    d: &mut Vec<Diagnostic>,
+    seen_indicators: &mut std::collections::HashSet<crate::indicators::IndicatorSpec>,
+    total_lookback: &mut usize,
+    budget_reported: &mut bool,
+) {
     let mut stack = vec![(root, 0usize)];
     let mut depth_reported = false;
     while let Some((c, depth)) = stack.pop() {
@@ -135,12 +139,12 @@ fn condition(root: &Condition, span: crate::source::Span, d: &mut Vec<Diagnostic
                         "crossovers require at least one indicator and otherwise price fields",
                     ));
                 }
-                validate_expr(left, d);
-                validate_expr(right, d);
+                validate_expr(left, d, seen_indicators, total_lookback, budget_reported);
+                validate_expr(right, d, seen_indicators, total_lookback, budget_reported);
             }
             Condition::Compare { left, right, .. } => {
-                validate_expr(left, d);
-                validate_expr(right, d);
+                validate_expr(left, d, seen_indicators, total_lookback, budget_reported);
+                validate_expr(right, d, seen_indicators, total_lookback, budget_reported);
             }
             Condition::Between { start, end } => {
                 d.push(Diagnostic {
@@ -165,16 +169,27 @@ fn condition(root: &Condition, span: crate::source::Span, d: &mut Vec<Diagnostic
         }
     }
 }
-pub const MAX_INDICATOR_LOOKBACK: u32 = 100_000;
+pub use crate::indicators::spec::MAX_INDICATOR_LOOKBACK;
+pub const MAX_DISTINCT_INDICATORS: usize = 256;
+pub const MAX_TOTAL_INDICATOR_LOOKBACK: usize = 1_000_000;
 
-fn validate_expr(e: &NumericExpr, d: &mut Vec<Diagnostic>) {
+fn validate_expr(
+    e: &NumericExpr,
+    d: &mut Vec<Diagnostic>,
+    seen_indicators: &mut std::collections::HashSet<crate::indicators::IndicatorSpec>,
+    total_lookback: &mut usize,
+    budget_reported: &mut bool,
+) {
     if let NumericExpr::Indicator(i) = e {
+        let mut valid = true;
         if i.period == 0 {
+            valid = false;
             d.push(diag(
                 "VAL_INDICATOR_PERIOD",
                 "indicator period must be positive",
             ));
         } else if i.period > MAX_INDICATOR_LOOKBACK {
+            valid = false;
             d.push(diag(
                 "VAL_INDICATOR_PERIOD_TOO_LARGE",
                 "indicator period exceeds maximum lookback of 100,000",
@@ -189,16 +204,35 @@ fn validate_expr(e: &NumericExpr, d: &mut Vec<Diagnostic>) {
                 .as_ref()
                 .is_some_and(|m| m.cmp_integer("0").is_some_and(|v| v.is_gt()))
             {
+                valid = false;
                 d.push(diag(
                     "VAL_BB_MULTIPLIER",
                     "Bollinger multiplier must be positive",
                 ));
             }
         } else if i.multiplier.is_some() {
+            valid = false;
             d.push(diag(
                 "VAL_INDICATOR_ARITY",
                 "this indicator takes exactly one argument",
             ));
+        }
+        if valid {
+            if let Ok(spec) = crate::indicators::IndicatorSpec::from_call(i) {
+                if seen_indicators.insert(spec) {
+                    *total_lookback = total_lookback.saturating_add(spec.period as usize);
+                    if !*budget_reported
+                        && (seen_indicators.len() > MAX_DISTINCT_INDICATORS
+                            || *total_lookback > MAX_TOTAL_INDICATOR_LOOKBACK)
+                    {
+                        *budget_reported = true;
+                        d.push(diag(
+                            "VAL_TOO_MANY_INDICATORS",
+                            "strategy exceeds maximum distinct indicator count or total lookback budget",
+                        ));
+                    }
+                }
+            }
         }
     }
 }
@@ -282,5 +316,41 @@ mod tests {
             FrontendError::Validation(ds) => assert_eq!(ds.len(), 1),
             _ => panic!("expected validation error"),
         }
+    }
+
+    #[test]
+    fn invalid_action_percentages_emit_only_val_percent() {
+        for src in [
+            "TRADE_IN ABC\nWHEN close > 1\nBUY 150%\n",
+            "TRADE_IN ABC\nWHEN close > 1\nBUY 0%\n",
+            "TRADE_IN ABC\nWHEN close > 1\nSELL 150%\n",
+            "TRADE_IN ABC\nWHEN close > 1\nSELL 0%\n",
+        ] {
+            let err = crate::compile(src).unwrap_err();
+            assert_eq!(err.code(), "VAL_PERCENT", "{src}");
+            match err {
+                FrontendError::Validation(ds) => {
+                    assert_eq!(ds.len(), 1, "{src}: {ds:?}");
+                }
+                _ => panic!("expected validation error for {src}"),
+            }
+        }
+    }
+
+    #[test]
+    fn too_many_distinct_indicators_or_lookback_budget_is_rejected() {
+        let clauses: Vec<String> = (1..=11)
+            .map(|i| format!("sma({}) > 1", 100_000 - i))
+            .collect();
+        let src = format!("TRADE_IN ABC\nWHEN {}\nBUY 1\n", clauses.join(" AND "));
+        let err = crate::compile(&src).unwrap_err();
+        assert_eq!(err.code(), "VAL_TOO_MANY_INDICATORS");
+
+        let mut rules = String::from("TRADE_IN ABC\n");
+        for i in 1..=(MAX_DISTINCT_INDICATORS + 1) {
+            rules.push_str(&format!("WHEN sma({i}) > 1\nBUY 1\n"));
+        }
+        let err = crate::compile(&rules).unwrap_err();
+        assert_eq!(err.code(), "VAL_TOO_MANY_INDICATORS");
     }
 }
