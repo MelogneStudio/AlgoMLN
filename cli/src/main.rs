@@ -163,7 +163,11 @@ fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         resolve_symbols_for_legacy_csv(&trade_in, &registry, allow_unresolved)
             .map_err(|e| format!("{e}"))?
     } else {
-        let cat = algomln_data::Catalog::open(&db_path)?;
+        let cat = if opts.contains_key("--update") {
+            algomln_data::Catalog::open(&db_path)?
+        } else {
+            algomln_data::Catalog::open_read_only(&db_path)?
+        };
         let (resolved_instruments, report) = resolver
             .resolve_catalog(&trade_in, &cat, allow_unresolved)
             .map_err(|e| format!("{e}"))?;
@@ -517,7 +521,7 @@ fn build_live_symbols_info(
     ),
     Box<dyn std::error::Error>,
 > {
-    let cat = algomln_data::Catalog::open(db)
+    let cat = algomln_data::Catalog::open_read_only(db)
         .map_err(|e| format!("failed to open catalog {}: {e}", db.display()))?;
     let mut sym_map = std::collections::HashMap::with_capacity(symbols.len());
     let mut instruments = Vec::with_capacity(symbols.len());
