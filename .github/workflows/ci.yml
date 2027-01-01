@@ -78,7 +78,7 @@ jobs:
             --data /tmp/ci-data --symbol NIFTY --file /tmp/ci-data/NIFTY.csv \
             --tf 1m --csv-tz Asia/Kolkata
           ./target/debug/algomln-cli run sample-files/nifty_sma_cross.algomln \
-            --data /tmp/ci-data --tf 1m --from 2024-05-03 --to 2024-05-08 \
+            --data /tmp/ci-data --tf 1m --from 2024-05-06 --to 2024-05-08 \
             --out /tmp/ci-run
       - name: Launch viewer under Xvfb and capture screenshot
         env:
