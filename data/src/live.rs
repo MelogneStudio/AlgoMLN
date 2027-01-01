@@ -97,16 +97,37 @@ impl CandleSource for LiveCandleSource {
 
     fn fingerprint(&self, symbols: &[Symbol], tf: Timeframe, range: DateRange) -> Fingerprint {
         let mut hasher = Sha256::new();
-        hasher.update(b"live_candle_source_v1");
+        hasher.update(b"live_candle_source_v2");
+        hasher.update(&(symbols.len() as u64).to_le_bytes());
         for sym in symbols {
+            hasher.update(&(sym.len() as u64).to_le_bytes());
             hasher.update(sym.as_bytes());
+            hasher.update(b"\0");
         }
+        hasher.update(&(tf.as_str().len() as u64).to_le_bytes());
         hasher.update(tf.as_str().as_bytes());
-        if let Some(from) = range.from {
-            hasher.update(&from.to_le_bytes());
+        match range.from {
+            Some(from) => {
+                hasher.update(&[1u8]);
+                hasher.update(&from.to_le_bytes());
+            }
+            None => hasher.update(&[0u8]),
         }
-        if let Some(to) = range.to {
-            hasher.update(&to.to_le_bytes());
+        match range.to {
+            Some(to) => {
+                hasher.update(&[1u8]);
+                hasher.update(&to.to_le_bytes());
+            }
+            None => hasher.update(&[0u8]),
+        }
+        match &self.catalog_source {
+            Some(cat) => {
+                hasher.update(&[1u8]);
+                let cat_fp = cat.fingerprint(symbols, tf, range);
+                hasher.update(&(cat_fp.0.len() as u64).to_le_bytes());
+                hasher.update(cat_fp.0.as_bytes());
+            }
+            None => hasher.update(&[0u8]),
         }
         Fingerprint(format!("{:x}", hasher.finalize()))
     }
@@ -379,5 +400,34 @@ mod tests {
         let first = stream.next().unwrap().unwrap();
         assert_eq!(first.0, "ILLIQ");
         assert_eq!(first.1.timestamp, (ts0 / 60) * 60);
+    }
+
+    #[test]
+    fn live_source_fingerprint_delimits_symbols_and_includes_range_flags() {
+        let make_src = || {
+            LiveCandleSource::new(
+                Box::new(VecTickSource {
+                    events: VecDeque::new(),
+                    now: 0,
+                }),
+                HashMap::new(),
+            )
+        };
+        let src = make_src();
+        let fp1 = src.fingerprint(&["AB".into(), "C".into()], Timeframe::M1, DateRange::default());
+        let fp2 = src.fingerprint(&["A".into(), "BC".into()], Timeframe::M1, DateRange::default());
+        assert_ne!(fp1, fp2);
+
+        let fp_from = src.fingerprint(
+            &["AAA".into()],
+            Timeframe::M1,
+            DateRange { from: Some(100), to: None },
+        );
+        let fp_to = src.fingerprint(
+            &["AAA".into()],
+            Timeframe::M1,
+            DateRange { from: None, to: Some(100) },
+        );
+        assert_ne!(fp_from, fp_to);
     }
 }
