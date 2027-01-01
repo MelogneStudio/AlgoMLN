@@ -200,11 +200,12 @@ pub fn run_portfolio(
                 None,
                 None,
             ));
-            if bar_take.is_none() {
-                bar_take = tk;
+            // Aggregate take / max_exposure order-independently (strictest finite cap wins).
+            if let Some(tk) = tk {
+                bar_take = Some(bar_take.map_or(tk, |cur| cur.min(tk)));
             }
-            if bar_max_exp.is_none() {
-                bar_max_exp = mx;
+            if let Some(mx) = mx {
+                bar_max_exp = Some(bar_max_exp.map_or(mx, |cur| cur.min(mx)));
             }
             candidates.push(PortfolioCandidate {
                 symbol: (*sym).to_string(),
@@ -288,5 +289,28 @@ mod tests {
         assert_eq!(dec.allowed_entries, vec!["DUP"]);
         assert_eq!(dec.blocked_entries, vec!["DUP"]);
         assert!((dec.total_exposure_after - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn run_portfolio_dynamic_take_and_max_exposure_are_order_independent() {
+        let src = r#"
+entry = close > 0
+exit = false
+portfolio:
+    rank close
+    take 1 if close > 150 else 5
+    max_exposure 0.5 if close > 150 else 1.0
+"#;
+        let ir = lower_default(&parse(src).program).unwrap();
+        let low = [Bar::new(1_700_000_000, 100.0, 101.0, 99.0, 100.0, 10.0)];
+        let high = [Bar::new(1_700_000_000, 200.0, 201.0, 199.0, 200.0, 10.0)];
+
+        let dec_ab = run_portfolio(&ir, &[("LOW", &low), ("HIGH", &high)], 0.5).unwrap();
+        let dec_ba = run_portfolio(&ir, &[("HIGH", &high), ("LOW", &low)], 0.5).unwrap();
+        assert_eq!(dec_ab, dec_ba);
+        assert_eq!(dec_ab[0].selected, vec!["HIGH"]);
+        assert_eq!(dec_ab[0].allowed_entries, vec!["HIGH"]);
+        assert_eq!(dec_ab[0].blocked_entries, vec!["LOW"]);
+        assert!((dec_ab[0].total_exposure_after - 0.5).abs() < 1e-12);
     }
 }
