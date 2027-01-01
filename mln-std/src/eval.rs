@@ -567,7 +567,7 @@ pub fn op_corr(x: &[f64], y: &[f64], n: usize) -> Vec<f64> {
                 syy += dy * dy;
                 sxy += dx * dy;
             }
-            let denom = (sxx * syy).sqrt();
+            let denom = sxx.sqrt() * syy.sqrt();
             if denom == 0.0 || !denom.is_finite() {
                 f64::NAN
             } else {
@@ -1012,5 +1012,18 @@ mod tests {
         assert!(out[1].is_finite() && out[1] >= 0.0 && out[1] < 1e-10, "got {}", out[1]);
         assert_eq!(out[2], 2.0);
         assert_eq!(out[3], -2.0);
+    }
+
+    #[test]
+    fn op_corr_handles_extreme_scales_without_overflow_or_underflow() {
+        let hi_x = [1e100, 2e100, 3e100, 4e100];
+        let hi_y = [2e100, 4e100, 6e100, 8e100];
+        let corr_hi = op_corr(&hi_x, &hi_y, 4);
+        assert!((corr_hi[3] - 1.0).abs() < 1e-12, "got {}", corr_hi[3]);
+
+        let lo_x = [1e-100, 2e-100, 3e-100, 4e-100];
+        let lo_y = [4e-100, 3e-100, 2e-100, 1e-100];
+        let corr_lo = op_corr(&lo_x, &lo_y, 4);
+        assert!((corr_lo[3] + 1.0).abs() < 1e-12, "got {}", corr_lo[3]);
     }
 }
