@@ -132,12 +132,41 @@ pub fn validate_bar(b: &Bar) -> bool {
     [b.open, b.high, b.low, b.close, b.volume]
         .iter()
         .all(|x| x.is_finite())
+        && b.open > 0.0
+        && b.high > 0.0
+        && b.low > 0.0
+        && b.close > 0.0
         && b.volume >= 0.0
         && b.low <= b.open.min(b.close)
         && b.high >= b.open.max(b.close)
+        && b.ts > 0
         && b.ts.rem_euclid(60) == 0
 }
 
 pub fn drop_in_progress(bars: Vec<Bar>, now: i64, step: i64) -> Vec<Bar> {
     bars.into_iter().filter(|b| now >= b.ts + step).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_bar_rejects_non_positive_ohlc_and_ts() {
+        let ok = Bar {
+            ts: 1_700_000_040,
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.5,
+            volume: 0.0,
+        };
+        assert!(validate_bar(&ok));
+        assert!(!validate_bar(&Bar { open: 0.0, low: 0.0, ..ok.clone() }));
+        assert!(!validate_bar(&Bar { low: -1.0, ..ok.clone() }));
+        assert!(!validate_bar(&Bar { close: -0.5, low: -0.5, ..ok.clone() }));
+        assert!(!validate_bar(&Bar { high: f64::NAN, ..ok.clone() }));
+        assert!(!validate_bar(&Bar { ts: 0, ..ok.clone() }));
+        assert!(!validate_bar(&Bar { ts: -60, ..ok }));
+    }
 }

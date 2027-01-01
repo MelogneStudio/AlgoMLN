@@ -33,12 +33,47 @@ impl Store {
 
     pub fn validate_id(id: &str) -> Result<(), DataError> {
         if id.is_empty()
+            || id.trim().is_empty()
             || id.contains('/')
             || id.contains('\\')
+            || id.contains(':')
             || id.contains("..")
             || id.starts_with('.')
+            || id.ends_with('.')
+            || id.ends_with(' ')
+            || id.chars().any(char::is_control)
         {
             return Err(DataError::Invalid(format!("invalid security_id: {id:?}")));
+        }
+        let stem = id.split('.').next().unwrap_or(id).to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return Err(DataError::Invalid(format!(
+                "invalid reserved security_id: {id:?}"
+            )));
         }
         Ok(())
     }
@@ -941,5 +976,36 @@ mod tests {
         assert!(stored_paths.iter().all(|p| !p.contains('\\')));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_id_rejects_windows_colons_control_and_reserved_names() {
+        assert!(Store::validate_id("2885").is_ok());
+        assert!(Store::validate_id("RELIANCE").is_ok());
+        for bad in [
+            "",
+            "   ",
+            ".hidden",
+            "trailing.",
+            "trailing ",
+            "../x",
+            "a/b",
+            "a\\b",
+            "C:evil",
+            "123:stream",
+            "123\0evil",
+            "123\nevil",
+            "CON",
+            "nul",
+            "prn.txt",
+            "AUX",
+            "COM1",
+            "lpt9",
+        ] {
+            assert!(
+                Store::validate_id(bad).is_err(),
+                "expected validate_id to reject {bad:?}"
+            );
+        }
     }
 }
