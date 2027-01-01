@@ -21,11 +21,14 @@ pub struct SimBroker {
     events: Vec<OrderEvent>,
     ticks: BTreeMap<Symbol, u64>,
     seen_ids: BTreeSet<OrderId>,
+    order_seqs: BTreeMap<OrderId, u64>,
+    next_seq: u64,
 }
 
 #[derive(Clone, Debug)]
 struct PendingOrder {
     req: OrderRequest,
+    seq: u64,
     remaining: u64,
     due: u64,
     acked: bool,
@@ -47,6 +50,8 @@ impl SimBroker {
             events: Vec::new(),
             ticks: BTreeMap::new(),
             seen_ids: BTreeSet::new(),
+            order_seqs: BTreeMap::new(),
+            next_seq: 0,
         }
     }
 
@@ -54,9 +59,13 @@ impl SimBroker {
         for s in candles.keys() {
             *self.ticks.entry(s.clone()).or_default() += 1;
         }
-        let mut ids: Vec<_> = self.pending.keys().cloned().collect();
-        ids.sort();
-        for id in ids {
+        let mut ids: Vec<(u64, OrderId)> = self
+            .pending
+            .iter()
+            .map(|(id, p)| (p.seq, id.clone()))
+            .collect();
+        ids.sort_by_key(|(seq, _)| *seq);
+        for (_, id) in ids {
             let Some(p) = self.pending.get_mut(&id) else {
                 continue;
             };
@@ -166,10 +175,14 @@ impl ExecutionPort for SimBroker {
             return Err(PortError::Message("invalid or duplicate order".into()));
         }
         let tick = *self.ticks.get(&r.symbol).unwrap_or(&0);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.order_seqs.insert(r.client_order_id.clone(), seq);
         self.pending.insert(
             r.client_order_id.clone(),
             PendingOrder {
                 req: r.clone(),
+                seq,
                 remaining: r.qty,
                 due: tick.saturating_add(self.latency.max(1)),
                 acked: false,
@@ -191,7 +204,14 @@ impl ExecutionPort for SimBroker {
     }
 
     fn drain_events(&mut self) -> Vec<OrderEvent> {
-        self.events.sort_by(|a, b| event_id(a).cmp(event_id(b)));
+        let order_seqs = &self.order_seqs;
+        self.events.sort_by(|a, b| {
+            let id_a = event_id(a);
+            let id_b = event_id(b);
+            let key_a = (order_seqs.get(id_a).copied().unwrap_or(u64::MAX), id_a);
+            let key_b = (order_seqs.get(id_b).copied().unwrap_or(u64::MAX), id_b);
+            key_a.cmp(&key_b)
+        });
         std::mem::take(&mut self.events)
     }
 }

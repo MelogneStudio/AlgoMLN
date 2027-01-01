@@ -1073,3 +1073,30 @@ use crate::{
         };
         assert_eq!(crate::trader::rupees_to_paise(price), 5_005_500);
     }
+
+    #[test]
+    fn broker_fills_and_drains_orders_in_submission_sequence_not_lex_order() {
+        let mut b = SimBroker::new(vec!["ABC".into()]);
+        for id in ["trader-2", "trader-10"] {
+            b.submit(&OrderRequest {
+                client_order_id: id.into(),
+                symbol: "ABC".into(),
+                side: Side::Buy,
+                qty: 1,
+                reason: OrderReason::Rule("r".into()),
+                ref_price: 10.0,
+                decided_at: 1,
+            })
+            .unwrap();
+        }
+        b.on_candle_open(&BTreeMap::from([("ABC".into(), candle(2, 10.0, 10.0))]));
+        let events = b.drain_events();
+        let fill_ids: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                OrderEvent::Filled { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fill_ids, vec!["trader-2", "trader-10"]);
+    }

@@ -1079,3 +1079,28 @@ fn non_finite_or_non_positive_close_does_not_trigger_sl_or_tp() {
         assert_eq!(t.net_position("ABC"), 1);
     }
 }
+
+#[test]
+fn rules_fire_in_declaration_order_not_lex_order() {
+    let mut src = String::from("TRADE_IN ABC\n");
+    for _ in 0..10 {
+        src.push_str("WHEN close > 1\nBUY 1\n");
+    }
+    // Cash allows exactly one BUY 1 at close 10.0.
+    let mut t = trader(&src, 10.0);
+    let out = t.on_frame(
+        &frame(1, &[("rule_10", true), ("rule_2", true)], &[]),
+        &candle(1, 10.0),
+        Mode::Act,
+    );
+    assert_eq!(out.orders.len(), 1);
+    assert_eq!(out.orders[0].reason, OrderReason::Rule("rule_2".into()));
+    assert!(out.events.iter().any(|e| matches!(
+        e,
+        TraderEvent::RiskBlocked {
+            rule_id,
+            limit: "CASH",
+            ..
+        } if rule_id == "rule_10"
+    )));
+}

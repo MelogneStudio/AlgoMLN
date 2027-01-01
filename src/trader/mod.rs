@@ -341,20 +341,49 @@ impl Trader {
     pub fn on_frame(&mut self, f: &LevelFrame, c: &Candle, mode: Mode) -> FrameOutput {
         let mut out = FrameOutput::default();
         let mut fires = Vec::new();
-        let mut levels = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for rule in self.program.rules() {
+            if let Some(&level) = f.exit.get(&rule.id) {
+                seen.insert(rule.id.as_str());
+                let prev = self
+                    .prev_levels
+                    .insert((f.symbol.clone(), rule.id.clone()), level)
+                    .unwrap_or(false);
+                if level && !prev {
+                    fires.push((rule.id.clone(), false));
+                }
+            } else if let Some(&level) = f.entry.get(&rule.id) {
+                seen.insert(rule.id.as_str());
+                let prev = self
+                    .prev_levels
+                    .insert((f.symbol.clone(), rule.id.clone()), level)
+                    .unwrap_or(false);
+                if level && !prev {
+                    fires.push((rule.id.clone(), true));
+                }
+            }
+        }
+        // Preserve edge tracking for synthetic frame rule IDs absent from program.rules().
         for (id, &level) in &f.entry {
-            levels.insert(id.clone(), (level, true));
+            if !seen.contains(id.as_str()) && !f.exit.contains_key(id) {
+                let prev = self
+                    .prev_levels
+                    .insert((f.symbol.clone(), id.clone()), level)
+                    .unwrap_or(false);
+                if level && !prev {
+                    fires.push((id.clone(), true));
+                }
+            }
         }
         for (id, &level) in &f.exit {
-            levels.insert(id.clone(), (level, false));
-        }
-        for (id, (level, is_entry)) in levels {
-            let prev = self
-                .prev_levels
-                .insert((f.symbol.clone(), id.clone()), level)
-                .unwrap_or(false);
-            if level && !prev {
-                fires.push((id, is_entry))
+            if !seen.contains(id.as_str()) {
+                let prev = self
+                    .prev_levels
+                    .insert((f.symbol.clone(), id.clone()), level)
+                    .unwrap_or(false);
+                if level && !prev {
+                    fires.push((id.clone(), false));
+                }
             }
         }
         if mode == Mode::Observe {
