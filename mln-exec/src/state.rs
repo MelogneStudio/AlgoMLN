@@ -650,8 +650,13 @@ impl CumsumState {
 
     pub fn step(&mut self, x: f64) -> f64 {
         if x.is_finite() {
-            self.acc += x;
-            clean(self.acc)
+            let next = self.acc + x;
+            if next.is_finite() {
+                self.acc = next;
+                clean(next)
+            } else {
+                f64::NAN
+            }
         } else {
             f64::NAN
         }
@@ -673,8 +678,13 @@ impl CumsumSinceState {
             self.acc = 0.0;
         }
         if x.is_finite() {
-            self.acc += x;
-            clean(self.acc)
+            let next = self.acc + x;
+            if next.is_finite() {
+                self.acc = next;
+                clean(next)
+            } else {
+                f64::NAN
+            }
         } else {
             f64::NAN
         }
@@ -727,10 +737,17 @@ impl VwapState {
             self.v = 0.0;
         }
         if price.is_finite() && vol.is_finite() {
-            self.pv += price * vol;
-            self.v += vol;
-            if self.v > 0.0 {
-                clean(self.pv / self.v)
+            let add_pv = price * vol;
+            let next_pv = self.pv + add_pv;
+            let next_v = self.v + vol;
+            if add_pv.is_finite() && next_pv.is_finite() && next_v.is_finite() {
+                self.pv = next_pv;
+                self.v = next_v;
+                if self.v > 0.0 {
+                    clean(self.pv / self.v)
+                } else {
+                    f64::NAN
+                }
             } else {
                 f64::NAN
             }
@@ -871,4 +888,34 @@ pub struct ExecutorSnapshot {
     pub(crate) score_eval: ScoreEvaluator,
     pub(crate) last_score: Option<ScoreRecord>,
     pub(crate) score_computed_bar: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cumsum_and_vwap_do_not_poison_state_on_overflow() {
+        let mut cs = CumsumState::new();
+        assert_eq!(cs.step(1e308), 1e308);
+        assert!(cs.step(1e308).is_nan());
+        // State must not remain poisoned as +Inf; subtracting restores finite sum.
+        assert_eq!(cs.step(-1e308), 0.0);
+
+        let mut css = CumsumSinceState::new();
+        assert_eq!(css.step(TriBool::False, 1e308), 1e308);
+        assert!(css.step(TriBool::False, 1e308).is_nan());
+        assert_eq!(css.step(TriBool::False, -1e308), 0.0);
+
+        let mut vw = VwapState::new();
+        assert_eq!(vw.step(1, 1.0, 1e308), 1.0);
+        // Volume overflow must return NaN instead of silently yielding 0.0 or poisoning state.
+        assert!(vw.step(1, 1.0, 1e308).is_nan());
+        assert_eq!(vw.step(1, 1.0, 0.0), 1.0);
+        // price * vol overflow must also leave previous accumulators intact.
+        let mut vw2 = VwapState::new();
+        assert_eq!(vw2.step(1, 50.0, 2.0), 50.0);
+        assert!(vw2.step(1, 1e200, 1e200).is_nan());
+        assert_eq!(vw2.step(1, 100.0, 2.0), 75.0);
+    }
 }
