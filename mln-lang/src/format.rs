@@ -63,6 +63,11 @@ fn extract_comments(src: &str) -> Vec<CommentEntry> {
         let b = bytes[i];
         if let Some(q) = in_str {
             if b == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\n' || bytes[i + 1] == b'\r' {
+                    in_str = None;
+                    i += 1;
+                    continue;
+                }
                 i += 2;
                 continue;
             }
@@ -826,5 +831,17 @@ exit = false
             "format_source took {:?} (expected near-linear)",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn extract_comments_tracks_newline_after_trailing_backslash_in_string() {
+        let comments = super::extract_comments("a = \"x\\\nb = 1  # inline\n# next\n");
+        assert_eq!(comments.len(), 2);
+        assert_eq!(comments[0].line, 2);
+        assert!(comments[0].inline);
+        assert_eq!(comments[0].text, "# inline");
+        assert_eq!(comments[1].line, 3);
+        assert!(!comments[1].inline);
+        assert_eq!(comments[1].text, "# next");
     }
 }
