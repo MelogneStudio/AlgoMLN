@@ -534,28 +534,47 @@ impl CandleSource for CatalogSource {
         sorted_symbols.sort();
 
         let mut h = Sha256::new();
-        h.update(b"cf2;");
+        h.update(b"cf3;");
+        let _ = write!(
+            h,
+            "req_from={:?}|req_to={:?}|warmup={};",
+            range.from, range.to, self.warmup_bars
+        );
 
         let mut partitions_to_hash = BTreeMap::<String, String>::new();
 
         for s in &sorted_symbols {
             let (id, _) = match c.resolve(s) {
                 Ok(x) => x,
-                Err(_) => continue,
+                Err(DataError::Invalid(_)) => {
+                    let _ = write!(h, "{}|{}|missing;", s.len(), s);
+                    continue;
+                }
+                Err(e) => {
+                    return Fingerprint(format!("catalog-error:{e}"));
+                }
             };
-            let (lot_size, tick_size_paise, is_fno) = c.instrument_meta(&id).unwrap_or((1, 5, false));
-            let series_row: Option<(i64, Option<i64>, Option<i64>, u64)> = c
-                .conn
-                .query_row(
-                    "SELECT id, first_ts, last_ts, rows FROM series WHERE security_id=?1 AND tf=?2",
-                    params![id, t.as_str()],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .ok();
+            let (lot_size, tick_size_paise, is_fno) = match c.instrument_meta(&id) {
+                Ok(meta) => meta,
+                Err(DataError::Db(rusqlite::Error::QueryReturnedNoRows)) => (1, 5, false),
+                Err(e) => return Fingerprint(format!("catalog-error:{e}")),
+            };
+            let series_row: Option<(i64, Option<i64>, Option<i64>, u64)> = match c.conn.query_row(
+                "SELECT id, first_ts, last_ts, rows FROM series WHERE security_id=?1 AND tf=?2",
+                params![id, t.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ) {
+                Ok(row) => Some(row),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Fingerprint(format!("catalog-error:{e}")),
+            };
 
             let (sid, first_ts, last_ts) = match series_row {
                 Some((sid, Some(f), Some(l), rows)) if rows > 0 => (sid, f, l),
-                _ => continue,
+                _ => {
+                    let _ = write!(h, "{}|{}|{}|empty;", s.len(), s, t.as_str());
+                    continue;
+                }
             };
 
             let resolved_from = range.from.unwrap_or(first_ts);
@@ -588,8 +607,10 @@ impl CandleSource for CatalogSource {
                             | chrono::Weekday::Thu
                             | chrono::Weekday::Fri
                     ) {
-                        if !c.is_holiday(cur).unwrap_or(false) {
-                            count += 1;
+                        match c.is_holiday(cur) {
+                            Ok(true) => {}
+                            Ok(false) => count += 1,
+                            Err(e) => return Fingerprint(format!("catalog-error:{e}")),
                         }
                     }
                 }
@@ -603,32 +624,44 @@ impl CandleSource for CatalogSource {
 
             let _ = write!(
                 h,
-                "{}|{}|{}|{}|{}|{}|{}|{};",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{};",
+                s.len(),
                 s,
                 t.as_str(),
+                resolved_from,
+                resolved_to,
                 from_date,
                 to_date,
                 warmup_start_date,
                 lot_size,
                 tick_size_paise,
-                if is_fno { 1 } else { 0 }
             );
+            let _ = write!(h, "fno={};", if is_fno { 1 } else { 0 });
 
-            if let Ok(mut q) = c.conn.prepare(
+            let mut q = match c.conn.prepare(
                 "SELECT path, checksum FROM partitions WHERE series_id=?1 AND last_ts >= ?2 AND first_ts <= ?3 ORDER BY path",
             ) {
-                if let Ok(it) = q.query_map(params![sid, warmup_start_ts, resolved_to], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                }) {
-                    for x in it.flatten() {
-                        partitions_to_hash.insert(x.0, x.1);
+                Ok(stmt) => stmt,
+                Err(e) => return Fingerprint(format!("catalog-error:{e}")),
+            };
+            let rows = match q.query_map(params![sid, warmup_start_ts, resolved_to], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                Ok(it) => it,
+                Err(e) => return Fingerprint(format!("catalog-error:{e}")),
+            };
+            for row in rows {
+                match row {
+                    Ok((path, checksum)) => {
+                        partitions_to_hash.insert(path, checksum);
                     }
+                    Err(e) => return Fingerprint(format!("catalog-error:{e}")),
                 }
             }
         }
 
         for (path, checksum) in partitions_to_hash {
-            let _ = write!(h, "{path}:{checksum};");
+            let _ = write!(h, "{}|{path}:{checksum};", path.len());
         }
 
         Fingerprint(format!("sha256:{:x}", h.finalize()))
@@ -682,5 +715,82 @@ impl Iterator for KWayMerge {
         }
 
         Some(Ok((sym, candle)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_distinguishes_intraday_windows_and_missing_symbols() {
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_source_fp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("catalog.sqlite");
+        let mut cat = Catalog::open(&db).unwrap();
+        cat.refresh_instruments(
+            &[dhan_api::Scrip {
+                security_id: "1".into(),
+                symbol: "AAA".into(),
+                lot_size: 1,
+                tick_size_paise: 5,
+                instrument: "EQUITY".into(),
+                is_fno: false,
+            }],
+            0,
+        )
+        .unwrap();
+        let store = Store::new(&dir);
+        let day = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let open = local_midnight(day) + 9 * 3600 + 15 * 60;
+        let bars: Vec<Bar> = (0..10)
+            .map(|i| Bar {
+                ts: open + i * 60,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.5,
+                volume: 10.0,
+            })
+            .collect();
+        let parts = store.write_partitions("1", Tf::M1, &bars).unwrap();
+        let sid = cat.ensure_series("1", Tf::M1).unwrap();
+        cat.record_partition_with_bars(sid, &store, &parts[0], &bars)
+            .unwrap();
+        drop(cat);
+
+        let src = CatalogSource::new(store, &db);
+        // Same IST calendar day, different intraday windows -> distinct fingerprints.
+        let fp_morning = src.fingerprint(
+            &["AAA".into()],
+            Timeframe::M1,
+            DateRange {
+                from: Some(open),
+                to: Some(open + 120),
+            },
+        );
+        let fp_later = src.fingerprint(
+            &["AAA".into()],
+            Timeframe::M1,
+            DateRange {
+                from: Some(open),
+                to: Some(open + 300),
+            },
+        );
+        assert_ne!(fp_morning, fp_later);
+
+        // Distinct missing symbols -> distinct fingerprints.
+        let fp_miss_a = src.fingerprint(&["MISS_A".into()], Timeframe::M1, DateRange::default());
+        let fp_miss_b = src.fingerprint(&["MISS_B".into()], Timeframe::M1, DateRange::default());
+        assert_ne!(fp_miss_a, fp_miss_b);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
