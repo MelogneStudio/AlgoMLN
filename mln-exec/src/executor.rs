@@ -157,7 +157,8 @@ impl Executor {
     /// Compiles and allocates all per-node buffers for `ir` using UTC calendar bucketing.
     ///
     /// No heap allocations happen inside [`Self::step`] or [`Self::step_with_context`]
-    /// after construction.
+    /// after construction for non-scoring graphs; scoring graphs reuse scratch buffers inside
+    /// `ScoreEvaluator` (allocating only when a new note/warning message transitions on).
     pub fn new(ir: &IrGraph) -> Result<Self, ExecError> {
         Self::new_with_calendar(ir, SessionCalendar::utc())
     }
@@ -977,7 +978,8 @@ fn ensure_bar_score_inner(
 ) -> f64 {
     let target_bar = bar_count + 1;
     if *score_computed_bar != target_bar {
-        let rec = score_eval.eval_bar(
+        let rec = last_score.get_or_insert_with(ScoreRecord::empty);
+        score_eval.eval_bar_into(
             scores,
             |id| num_at(vals, id.0 as usize),
             |id| bool_at(vals, id.0 as usize),
@@ -985,8 +987,8 @@ fn ensure_bar_score_inner(
                 Some(NodeVal::Str(sid)) => strings.get(*sid as usize).map(String::as_str),
                 _ => None,
             },
+            rec,
         );
-        *last_score = Some(rec);
         *score_computed_bar = target_bar;
     }
     last_score.as_ref().map_or(f64::NAN, |s| s.total)

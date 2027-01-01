@@ -69,11 +69,27 @@ pub struct ScoreRecord {
     pub confidence: f64,
 }
 
+impl ScoreRecord {
+    /// Creates an empty reusable [`ScoreRecord`] buffer for [`ScoreEvaluator::eval_bar_into`].
+    pub fn empty() -> Self {
+        Self {
+            total: f64::NAN,
+            grade: Grade::F,
+            module_scores: BTreeMap::new(),
+            notes: Vec::new(),
+            warnings: Vec::new(),
+            confidence: 0.0,
+        }
+    }
+}
+
 /// Stateful per-symbol scoring evaluator across bars.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScoreEvaluator {
     prev_notes: HashSet<String>,
     prev_warnings: HashSet<String>,
+    cur_notes_set: HashSet<String>,
+    cur_warnings_set: HashSet<String>,
 }
 
 impl ScoreEvaluator {
@@ -81,12 +97,9 @@ impl ScoreEvaluator {
         Self::default()
     }
 
-    /// Evaluates `modules` for a single bar and returns a [`ScoreRecord`].
+    /// Evaluates `modules` for a single bar and returns a freshly constructed [`ScoreRecord`].
     ///
-    /// - Weights of active (non-NaN) modules are scaled by `1 / active_weight_sum`.
-    /// - Modules with any NaN numeric input or `TriBool::Unknown` condition are excluded
-    ///   (`NaN` in `module_scores`) and lower `confidence = active_weight_sum / total_weight`.
-    /// - `notes` and `warnings` only emit messages that were not active on the previous bar.
+    /// Use [`Self::eval_bar_into`] to reuse buffers and avoid steady-state heap allocations.
     pub fn eval_bar<'a>(
         &mut self,
         modules: &[IrScoreModule],
@@ -94,15 +107,34 @@ impl ScoreEvaluator {
         bool_at: impl Fn(NodeId) -> TriBool,
         str_at: impl Fn(NodeId) -> Option<&'a str>,
     ) -> ScoreRecord {
-        let mut module_scores = BTreeMap::new();
+        let mut out = ScoreRecord::empty();
+        self.eval_bar_into(modules, num_at, bool_at, str_at, &mut out);
+        out
+    }
+
+    /// Evaluates `modules` for a single bar, writing into `out` while reusing internal scratch
+    /// sets to avoid per-bar heap allocations in steady state.
+    ///
+    /// - Weights of active (non-NaN) modules are scaled by `1 / active_weight_sum`.
+    /// - Modules with any NaN numeric input or `TriBool::Unknown` condition are excluded
+    ///   (`NaN` in `module_scores`) and lower `confidence = active_weight_sum / total_weight`.
+    /// - `notes` and `warnings` only emit messages that were not active on the previous bar.
+    pub fn eval_bar_into<'a>(
+        &mut self,
+        modules: &[IrScoreModule],
+        num_at: impl Fn(NodeId) -> f64,
+        bool_at: impl Fn(NodeId) -> TriBool,
+        str_at: impl Fn(NodeId) -> Option<&'a str>,
+        out: &mut ScoreRecord,
+    ) {
         let mut total_weight = 0.0_f64;
         let mut active_weight = 0.0_f64;
         let mut weighted_sum = 0.0_f64;
 
-        let mut cur_notes_ordered = Vec::new();
-        let mut cur_notes_set = HashSet::new();
-        let mut cur_warnings_ordered = Vec::new();
-        let mut cur_warnings_set = HashSet::new();
+        self.cur_notes_set.clear();
+        self.cur_warnings_set.clear();
+        out.notes.clear();
+        out.warnings.clear();
 
         for m in modules {
             let w_raw = num_at(m.weight);
@@ -148,8 +180,13 @@ impl ScoreEvaluator {
                             .map_or(true, |cid| bool_at(cid) == TriBool::True);
                         if active {
                             if let Some(msg) = str_at(clause.expr) {
-                                if !msg.is_empty() && cur_notes_set.insert(msg.to_string()) {
-                                    cur_notes_ordered.push(msg.to_string());
+                                if !msg.is_empty() && !self.cur_notes_set.contains(msg) {
+                                    if let Some(prev) = self.prev_notes.take(msg) {
+                                        self.cur_notes_set.insert(prev);
+                                    } else {
+                                        self.cur_notes_set.insert(msg.to_string());
+                                        out.notes.push(msg.to_string());
+                                    }
                                 }
                             }
                         }
@@ -160,8 +197,13 @@ impl ScoreEvaluator {
                             .map_or(true, |cid| bool_at(cid) == TriBool::True);
                         if active {
                             if let Some(msg) = str_at(clause.expr) {
-                                if !msg.is_empty() && cur_warnings_set.insert(msg.to_string()) {
-                                    cur_warnings_ordered.push(msg.to_string());
+                                if !msg.is_empty() && !self.cur_warnings_set.contains(msg) {
+                                    if let Some(prev) = self.prev_warnings.take(msg) {
+                                        self.cur_warnings_set.insert(prev);
+                                    } else {
+                                        self.cur_warnings_set.insert(msg.to_string());
+                                        out.warnings.push(msg.to_string());
+                                    }
                                 }
                             }
                         }
@@ -169,46 +211,36 @@ impl ScoreEvaluator {
                 }
             }
 
-            if has_nan {
-                module_scores.insert(m.name.clone(), f64::NAN);
+            let score_val = if has_nan {
+                f64::NAN
             } else {
-                module_scores.insert(m.name.clone(), mod_sum);
                 active_weight += w;
                 weighted_sum += w * mod_sum;
+                mod_sum
+            };
+            if let Some(slot) = out.module_scores.get_mut(m.name.as_str()) {
+                *slot = score_val;
+            } else {
+                out.module_scores.insert(m.name.clone(), score_val);
             }
         }
 
-        let total = if active_weight > 0.0 {
+        out.total = if active_weight > 0.0 {
             weighted_sum / active_weight
         } else {
             f64::NAN
         };
-        let confidence = if total_weight > 0.0 {
+        out.confidence = if total_weight > 0.0 {
             (active_weight / total_weight).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let grade = Grade::from_score(total);
+        out.grade = Grade::from_score(out.total);
 
-        let notes = cur_notes_ordered
-            .into_iter()
-            .filter(|n| !self.prev_notes.contains(n))
-            .collect();
-        let warnings = cur_warnings_ordered
-            .into_iter()
-            .filter(|w| !self.prev_warnings.contains(w))
-            .collect();
-        self.prev_notes = cur_notes_set;
-        self.prev_warnings = cur_warnings_set;
-
-        ScoreRecord {
-            total,
-            grade,
-            module_scores,
-            notes,
-            warnings,
-            confidence,
-        }
+        self.prev_notes.clear();
+        std::mem::swap(&mut self.prev_notes, &mut self.cur_notes_set);
+        self.prev_warnings.clear();
+        std::mem::swap(&mut self.prev_warnings, &mut self.cur_warnings_set);
     }
 }
 
@@ -229,5 +261,73 @@ mod tests {
         assert_eq!(Grade::from_score(50.0), Grade::C);
         assert_eq!(Grade::from_score(49.999), Grade::F);
         assert_eq!(Grade::from_score(f64::NAN), Grade::F);
+    }
+
+    #[test]
+    fn eval_bar_into_reuses_buffers_and_preserves_change_only_notes() {
+        use mln_ir::IrScoreClause;
+
+        let modules = vec![IrScoreModule {
+            name: "trend".into(),
+            weight: NodeId(0),
+            clauses: vec![
+                IrScoreClause {
+                    kind: IrScoreClauseKind::Points,
+                    expr: NodeId(1),
+                    cond: None,
+                },
+                IrScoreClause {
+                    kind: IrScoreClauseKind::Note,
+                    expr: NodeId(2),
+                    cond: Some(NodeId(3)),
+                },
+            ],
+        }];
+        let mut ev = ScoreEvaluator::new();
+        let mut rec = ScoreRecord::empty();
+
+        // Bar 0: note active -> emitted once.
+        ev.eval_bar_into(
+            &modules,
+            |id| if id.0 == 0 { 1.0 } else { 80.0 },
+            |_| TriBool::True,
+            |_| Some("up"),
+            &mut rec,
+        );
+        assert_eq!(rec.total, 80.0);
+        assert_eq!(rec.notes, vec!["up"]);
+        assert_eq!(rec.module_scores.get("trend"), Some(&80.0));
+
+        // Bar 1: note still active -> suppressed (not re-emitted).
+        ev.eval_bar_into(
+            &modules,
+            |id| if id.0 == 0 { 1.0 } else { 90.0 },
+            |_| TriBool::True,
+            |_| Some("up"),
+            &mut rec,
+        );
+        assert_eq!(rec.total, 90.0);
+        assert!(rec.notes.is_empty());
+        assert_eq!(rec.module_scores.get("trend"), Some(&90.0));
+
+        // Bar 2: note turns off, then bar 3 turns back on -> emitted again.
+        ev.eval_bar_into(
+            &modules,
+            |id| if id.0 == 0 { 1.0 } else { 50.0 },
+            |_| TriBool::False,
+            |_| Some("up"),
+            &mut rec,
+        );
+        assert!(rec.notes.is_empty());
+        ev.eval_bar_into(
+            &modules,
+            |id| if id.0 == 0 { 1.0 } else { 95.0 },
+            |_| TriBool::True,
+            |_| Some("up"),
+            &mut rec,
+        );
+        assert_eq!(rec.notes, vec!["up"]);
+        assert!(ev.cur_notes_set.is_empty());
+        assert!(ev.cur_warnings_set.is_empty());
     }
 }
