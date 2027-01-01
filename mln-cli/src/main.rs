@@ -13,8 +13,111 @@ use mln_lang::{render, Severity};
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  mln check <file.mln>\n  mln dump-ir [--no-opt] <file.mln>\n  mln run [--no-opt] [--timings] [--tz-offset <secs>] [--csv <path>] [--out <path>] <file.mln>\n  mln fmt <file.mln>"
+        "Usage:\n  mln check <file.mln>\n  mln dump-ir [--no-opt] <file.mln>\n  mln run [--no-opt] [--timings] [--tz-offset <secs>] [--csv <path>] [--out <path>] <file.mln>\n  mln fmt <file.mln>\n  mln --help"
     );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RunArgs {
+    no_opt: bool,
+    timings: bool,
+    tz_offset: i64,
+    csv_path: Option<String>,
+    out_path: Option<String>,
+    strategy_path: String,
+}
+
+fn next_flag_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    let Some(val) = args.get(*i) else {
+        return Err(format!("missing value for {flag}"));
+    };
+    if val.is_empty() || val.starts_with("--") {
+        return Err(format!("missing value for {flag} (got `{val}`)"));
+    }
+    Ok(val.clone())
+}
+
+fn parse_single_file_args(cmd: &str, args: &[String]) -> Result<String, String> {
+    let mut path: Option<String> = None;
+    for arg in args {
+        if arg.starts_with('-') {
+            return Err(format!("unknown option for `{cmd}`: {arg}"));
+        }
+        if path.is_some() {
+            return Err(format!("unexpected extra argument for `{cmd}`: {arg}"));
+        }
+        path = Some(arg.clone());
+    }
+    path.ok_or_else(|| format!("missing file path for `{cmd}`"))
+}
+
+fn parse_dump_ir_args(args: &[String]) -> Result<(bool, String), String> {
+    let mut no_opt = false;
+    let mut path: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--no-opt" => no_opt = true,
+            s if s.starts_with('-') => {
+                return Err(format!("unknown option for `dump-ir`: {s}"));
+            }
+            s => {
+                if path.is_some() {
+                    return Err(format!("unexpected extra argument for `dump-ir`: {s}"));
+                }
+                path = Some(s.to_string());
+            }
+        }
+    }
+    let path = path.ok_or_else(|| "missing file path for `dump-ir`".to_string())?;
+    Ok((no_opt, path))
+}
+
+fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
+    let mut no_opt = false;
+    let mut timings = false;
+    let mut tz_offset: i64 = 0;
+    let mut csv_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut strategy_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--no-opt" => no_opt = true,
+            "--timings" => timings = true,
+            "--tz-offset" => {
+                let raw = next_flag_value(args, &mut i, "--tz-offset")?;
+                tz_offset = raw
+                    .parse::<i64>()
+                    .map_err(|e| format!("invalid --tz-offset `{raw}`: {e}"))?;
+            }
+            "--csv" => {
+                csv_path = Some(next_flag_value(args, &mut i, "--csv")?);
+            }
+            "--out" => {
+                out_path = Some(next_flag_value(args, &mut i, "--out")?);
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("unknown option: {s}"));
+            }
+            s => {
+                if strategy_path.is_some() {
+                    return Err(format!("unexpected extra argument: {s}"));
+                }
+                strategy_path = Some(s.to_string());
+            }
+        }
+        i += 1;
+    }
+    let strategy_path = strategy_path.ok_or_else(|| "missing strategy file path".to_string())?;
+    Ok(RunArgs {
+        no_opt,
+        timings,
+        tz_offset,
+        csv_path,
+        out_path,
+        strategy_path,
+    })
 }
 
 fn read_file(path: &str) -> String {
@@ -118,12 +221,23 @@ fn main() {
 
     let cfg = CheckConfig::default();
     match args[0].as_str() {
+        "--help" | "-h" | "help" => {
+            print_usage();
+        }
         "check" => {
-            let Some(path) = args.get(1) else {
+            if args.get(1).is_some_and(|a| a == "--help" || a == "-h") {
                 print_usage();
-                process::exit(2);
+                return;
+            }
+            let path = match parse_single_file_args("check", &args[1..]) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    print_usage();
+                    process::exit(2);
+                }
             };
-            let src = read_file(path);
+            let src = read_file(&path);
             let diags = check_source(&src, &cfg);
             for d in &diags {
                 eprintln!("{}", render(d, &src));
@@ -133,12 +247,19 @@ fn main() {
             }
         }
         "dump-ir" => {
-            let no_opt = args.iter().any(|a| a == "--no-opt");
-            let Some(path) = args.iter().skip(1).find(|a| !a.starts_with("--")) else {
+            if args.get(1).is_some_and(|a| a == "--help" || a == "-h") {
                 print_usage();
-                process::exit(2);
+                return;
+            }
+            let (no_opt, path) = match parse_dump_ir_args(&args[1..]) {
+                Ok(parsed) => parsed,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    print_usage();
+                    process::exit(2);
+                }
             };
-            let src = read_file(path);
+            let src = read_file(&path);
             match dump_ir_source(&src, !no_opt, &cfg) {
                 Ok(ir_txt) => println!("{ir_txt}"),
                 Err(diags) => {
@@ -150,53 +271,26 @@ fn main() {
             }
         }
         "run" => {
-            let no_opt = args.iter().any(|a| a == "--no-opt");
-            let timings = args.iter().any(|a| a == "--timings");
-            let mut csv_path: Option<String> = None;
-            let mut out_path: Option<String> = None;
-            let mut tz_offset: i64 = 0;
-            let mut strategy_path: Option<String> = None;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--no-opt" | "--timings" => {}
-                    "--tz-offset" => {
-                        i += 1;
-                        let Some(raw) = args.get(i) else {
-                            eprintln!("missing value for --tz-offset");
-                            process::exit(2);
-                        };
-                        tz_offset = match raw.parse::<i64>() {
-                            Ok(v) => v,
-                            Err(e) => {
-                                eprintln!("invalid --tz-offset `{raw}`: {e}");
-                                process::exit(2);
-                            }
-                        };
-                    }
-                    "--csv" => {
-                        i += 1;
-                        csv_path = args.get(i).cloned();
-                    }
-                    "--out" => {
-                        i += 1;
-                        out_path = args.get(i).cloned();
-                    }
-                    s if !s.starts_with("--") && strategy_path.is_none() => {
-                        strategy_path = Some(s.to_string());
-                    }
-                    other => {
-                        eprintln!("unknown option: {other}");
-                        process::exit(2);
-                    }
-                }
-                i += 1;
-            }
-            let calendar = SessionCalendar::with_offset(tz_offset);
-            let Some(path) = strategy_path else {
+            if args.get(1).is_some_and(|a| a == "--help" || a == "-h") {
                 print_usage();
-                process::exit(2);
+                return;
+            }
+            let RunArgs {
+                no_opt,
+                timings,
+                tz_offset,
+                csv_path,
+                out_path,
+                strategy_path: path,
+            } = match parse_run_args(&args[1..]) {
+                Ok(parsed) => parsed,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    print_usage();
+                    process::exit(2);
+                }
             };
+            let calendar = SessionCalendar::with_offset(tz_offset);
             let src = read_file(&path);
             let t_load = std::time::Instant::now();
             let bars: Vec<Bar> = if let Some(ref cp) = csv_path {
@@ -296,11 +390,19 @@ fn main() {
             }
         }
         "fmt" => {
-            let Some(path) = args.get(1) else {
+            if args.get(1).is_some_and(|a| a == "--help" || a == "-h") {
                 print_usage();
-                process::exit(2);
+                return;
+            }
+            let path = match parse_single_file_args("fmt", &args[1..]) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    print_usage();
+                    process::exit(2);
+                }
             };
-            let src = read_file(path);
+            let src = read_file(&path);
             match format_source_cmd(&src) {
                 Ok(formatted) => print!("{formatted}"),
                 Err(diags) => {
@@ -348,5 +450,41 @@ mod tests {
         let nan_close = "ts,open,high,low,close,volume\n100,1,2,0,NaN,10\n";
         let err_nan = parse_csv_bars(nan_close).unwrap_err();
         assert!(err_nan.contains("line 2") && err_nan.contains("close"), "{err_nan}");
+    }
+
+    #[test]
+    fn cli_arg_parsers_reject_missing_values_flag_as_value_and_unknown_flags() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        assert!(parse_run_args(&s(&["strat.mln", "--csv"])).is_err());
+        assert!(parse_run_args(&s(&["--csv", "--no-opt", "strat.mln"])).is_err());
+        assert!(parse_run_args(&s(&["strat.mln", "--out"])).is_err());
+        assert!(parse_run_args(&s(&["strat.mln", "--tz-offset"])).is_err());
+        assert!(parse_run_args(&s(&["a.mln", "b.mln"])).is_err());
+        assert_eq!(
+            parse_run_args(&s(&["--tz-offset", "-18000", "--timings", "strat.mln"])).unwrap(),
+            RunArgs {
+                no_opt: false,
+                timings: true,
+                tz_offset: -18_000,
+                csv_path: None,
+                out_path: None,
+                strategy_path: "strat.mln".to_string(),
+            }
+        );
+
+        assert!(parse_dump_ir_args(&s(&["--bogus", "strat.mln"])).is_err());
+        assert!(parse_dump_ir_args(&s(&["a.mln", "b.mln"])).is_err());
+        assert_eq!(
+            parse_dump_ir_args(&s(&["--no-opt", "strat.mln"])).unwrap(),
+            (true, "strat.mln".to_string())
+        );
+
+        assert!(parse_single_file_args("check", &s(&["a.mln", "b.mln"])).is_err());
+        assert!(parse_single_file_args("fmt", &s(&["--help"])).is_err());
+        assert_eq!(
+            parse_single_file_args("check", &s(&["a.mln"])).unwrap(),
+            "a.mln".to_string()
+        );
     }
 }
