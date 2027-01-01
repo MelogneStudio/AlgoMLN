@@ -91,11 +91,12 @@ fn classify_source_error(err: SourceError) -> CandleLoadError {
     }
 }
 
+const DEFAULT_MAX_CONCURRENT_LOADS: usize = 2;
+
 #[derive(Debug, Clone)]
 enum CachedEntry {
     Ready(Arc<Vec<Candle>>),
     Unavailable,
-    Error(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -117,18 +118,59 @@ impl CacheKey {
     }
 }
 
+struct PendingLoad {
+    request_id: u64,
+    key: CacheKey,
+    tf: Timeframe,
+    range: DateRange,
+}
+
 struct LoadCompletion {
     request_id: u64,
     key: CacheKey,
     result: Result<Vec<Candle>, CandleLoadError>,
 }
 
+struct CompletionGuard {
+    tx: Option<Sender<LoadCompletion>>,
+    job: Option<(u64, CacheKey)>,
+}
+
+impl CompletionGuard {
+    fn send(mut self, result: Result<Vec<Candle>, CandleLoadError>) {
+        if let (Some(tx), Some((request_id, key))) = (self.tx.take(), self.job.take()) {
+            let _ = tx.send(LoadCompletion {
+                request_id,
+                key,
+                result,
+            });
+        }
+    }
+}
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        if let (Some(tx), Some((request_id, key))) = (self.tx.take(), self.job.take()) {
+            let _ = tx.send(LoadCompletion {
+                request_id,
+                key,
+                result: Err(CandleLoadError::Error(
+                    "candle loader thread panicked".to_string(),
+                )),
+            });
+        }
+    }
+}
+
 /// Off-thread lazy candle loader with a bounded LRU cache of recently viewed symbols.
 pub struct LazyCandleManager {
     loader: Arc<dyn CandleLoader>,
     cache_capacity: usize,
+    max_concurrency: usize,
     cache: HashMap<CacheKey, CachedEntry>,
     lru: VecDeque<CacheKey>,
+    in_flight: HashMap<CacheKey, u64>,
+    pending_queue: VecDeque<PendingLoad>,
     tx: Sender<LoadCompletion>,
     rx: Receiver<LoadCompletion>,
     next_request_id: u64,
@@ -143,8 +185,11 @@ impl LazyCandleManager {
         Self {
             loader,
             cache_capacity: cache_capacity.max(1),
+            max_concurrency: DEFAULT_MAX_CONCURRENT_LOADS,
             cache: HashMap::new(),
             lru: VecDeque::new(),
+            in_flight: HashMap::new(),
+            pending_queue: VecDeque::new(),
             tx,
             rx,
             next_request_id: 1,
@@ -169,7 +214,7 @@ impl LazyCandleManager {
     }
 
     /// Request candles for `symbol` restricted to `(tf, range)`.
-    /// Uses the LRU cache on hit; otherwise spawns a background load.
+    /// Uses the LRU cache on hit, deduplicates in-flight loads, and enforces bounded concurrency.
     pub fn request(&mut self, symbol: &str, tf: Timeframe, range: DateRange) {
         let key = CacheKey::new(symbol, tf, range);
         self.active_key = Some(key.clone());
@@ -180,8 +225,14 @@ impl LazyCandleManager {
             self.status = match entry {
                 CachedEntry::Ready(_) => CandleStatus::Ready,
                 CachedEntry::Unavailable => CandleStatus::Unavailable,
-                CachedEntry::Error(msg) => CandleStatus::Error(msg),
             };
+            return;
+        }
+
+        if let Some(existing_req_id) = self.in_flight.get(&key).copied() {
+            self.prioritize_queued(&key);
+            self.active_request_id = Some(existing_req_id);
+            self.status = CandleStatus::Loading;
             return;
         }
 
@@ -190,17 +241,14 @@ impl LazyCandleManager {
         self.active_request_id = Some(req_id);
         self.status = CandleStatus::Loading;
 
-        let loader = Arc::clone(&self.loader);
-        let tx = self.tx.clone();
-        let sym = symbol.to_string();
-        std::thread::spawn(move || {
-            let result = loader.load_symbol_candles(&sym, tf, range);
-            let _ = tx.send(LoadCompletion {
-                request_id: req_id,
-                key,
-                result,
-            });
+        self.in_flight.insert(key.clone(), req_id);
+        self.pending_queue.push_front(PendingLoad {
+            request_id: req_id,
+            key,
+            tf,
+            range,
         });
+        self.pump_queue();
     }
 
     /// Drain completed background loads and update cache/status.
@@ -208,27 +256,79 @@ impl LazyCandleManager {
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         while let Ok(done) = self.rx.try_recv() {
-            let entry = match done.result {
-                Ok(candles) if candles.is_empty() => CachedEntry::Unavailable,
-                Ok(candles) => CachedEntry::Ready(Arc::new(candles)),
-                Err(CandleLoadError::Unavailable(_)) => CachedEntry::Unavailable,
-                Err(CandleLoadError::Error(msg)) => CachedEntry::Error(msg),
-            };
-            self.insert_cache(done.key.clone(), entry.clone());
+            self.in_flight.remove(&done.key);
+            let is_active = self.active_request_id == Some(done.request_id)
+                && self.active_key.as_ref() == Some(&done.key);
 
-            if self.active_request_id == Some(done.request_id)
-                && self.active_key.as_ref() == Some(&done.key)
-            {
-                self.status = match entry {
-                    CachedEntry::Ready(_) => CandleStatus::Ready,
-                    CachedEntry::Unavailable => CandleStatus::Unavailable,
-                    CachedEntry::Error(msg) => CandleStatus::Error(msg),
-                };
-                self.active_request_id = None;
-                changed = true;
+            match done.result {
+                Ok(candles) if candles.is_empty() => {
+                    self.insert_cache(done.key, CachedEntry::Unavailable);
+                    if is_active {
+                        self.status = CandleStatus::Unavailable;
+                        self.active_request_id = None;
+                        changed = true;
+                    }
+                }
+                Ok(candles) => {
+                    self.insert_cache(done.key, CachedEntry::Ready(Arc::new(candles)));
+                    if is_active {
+                        self.status = CandleStatus::Ready;
+                        self.active_request_id = None;
+                        changed = true;
+                    }
+                }
+                Err(CandleLoadError::Unavailable(_)) => {
+                    self.insert_cache(done.key, CachedEntry::Unavailable);
+                    if is_active {
+                        self.status = CandleStatus::Unavailable;
+                        self.active_request_id = None;
+                        changed = true;
+                    }
+                }
+                Err(CandleLoadError::Error(msg)) => {
+                    // Do not permanently cache transient load errors so re-selection retries.
+                    if is_active {
+                        self.status = CandleStatus::Error(msg);
+                        self.active_request_id = None;
+                        changed = true;
+                    }
+                }
             }
         }
+        self.pump_queue();
         changed
+    }
+
+    fn prioritize_queued(&mut self, key: &CacheKey) {
+        if let Some(pos) = self.pending_queue.iter().position(|job| &job.key == key) {
+            if pos > 0 {
+                if let Some(job) = self.pending_queue.remove(pos) {
+                    self.pending_queue.push_front(job);
+                }
+            }
+        }
+    }
+
+    fn pump_queue(&mut self) {
+        let mut running = self.in_flight.len().saturating_sub(self.pending_queue.len());
+        while running < self.max_concurrency {
+            let Some(job) = self.pending_queue.pop_front() else {
+                break;
+            };
+            running += 1;
+            let loader = Arc::clone(&self.loader);
+            let sym = job.key.symbol.clone();
+            let tf = job.tf;
+            let range = job.range;
+            let guard = CompletionGuard {
+                tx: Some(self.tx.clone()),
+                job: Some((job.request_id, job.key)),
+            };
+            std::thread::spawn(move || {
+                let result = loader.load_symbol_candles(&sym, tf, range);
+                guard.send(result);
+            });
+        }
     }
 
     /// Block until the active background request finishes or `timeout` elapses.
@@ -400,5 +500,129 @@ mod tests {
         assert_eq!(mgr.status(), &CandleStatus::Ready);
         assert_eq!(mgr.active_candles().len(), 1);
         assert_eq!(mgr.active_candles()[0].close, 100.0);
+    }
+
+    #[test]
+    fn test_transient_error_is_not_cached_and_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailOnceLoader {
+            attempts: AtomicUsize,
+        }
+
+        impl CandleLoader for FailOnceLoader {
+            fn load_symbol_candles(
+                &self,
+                _symbol: &str,
+                _tf: Timeframe,
+                _range: DateRange,
+            ) -> Result<Vec<Candle>, CandleLoadError> {
+                if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(CandleLoadError::Error("sqlite busy".to_string()))
+                } else {
+                    Ok(vec![Candle {
+                        timestamp: 1_735_703_340,
+                        open: 100.0,
+                        high: 101.0,
+                        low: 99.0,
+                        close: 100.5,
+                        volume: 10.0,
+                    }])
+                }
+            }
+        }
+
+        let loader = Arc::new(FailOnceLoader {
+            attempts: AtomicUsize::new(0),
+        });
+        let mut mgr = LazyCandleManager::new(loader.clone(), 4);
+        let range = DateRange { from: Some(1), to: Some(10) };
+
+        mgr.request("RELIANCE", Timeframe::M1, range);
+        assert!(mgr.wait_until_settled(Duration::from_secs(2)));
+        assert!(matches!(mgr.status(), CandleStatus::Error(_)));
+
+        // Re-requesting must retry instead of returning a permanently cached Error.
+        mgr.request("RELIANCE", Timeframe::M1, range);
+        assert!(mgr.wait_until_settled(Duration::from_secs(2)));
+        assert_eq!(mgr.status(), &CandleStatus::Ready);
+        assert_eq!(loader.attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_deduplicates_in_flight_requests() {
+        let (release_tx, release_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let loader = Arc::new(KeyedMockLoader {
+            calls: Mutex::new(Vec::new()),
+            gate_b: Some((Mutex::new(Some(release_rx)), started_tx)),
+        });
+        let mut mgr = LazyCandleManager::new(loader.clone(), 4);
+        let range = DateRange { from: Some(1), to: Some(10) };
+
+        mgr.request("B", Timeframe::M1, range);
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Request the same in-flight key again before it settles.
+        mgr.request("B", Timeframe::M1, range);
+        assert_eq!(mgr.status(), &CandleStatus::Loading);
+
+        release_tx.send(()).unwrap();
+        assert!(mgr.wait_until_settled(Duration::from_secs(2)));
+        assert_eq!(mgr.status(), &CandleStatus::Ready);
+        assert_eq!(mgr.active_candles()[0].close, 200.0);
+        assert_eq!(loader.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_concurrency_is_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ConcurrencyProbeLoader {
+            current: AtomicUsize,
+            peak: AtomicUsize,
+        }
+
+        impl CandleLoader for ConcurrencyProbeLoader {
+            fn load_symbol_candles(
+                &self,
+                _symbol: &str,
+                _tf: Timeframe,
+                _range: DateRange,
+            ) -> Result<Vec<Candle>, CandleLoadError> {
+                let active = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(active, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(40));
+                self.current.fetch_sub(1, Ordering::SeqCst);
+                Ok(vec![Candle {
+                    timestamp: 1_735_703_340,
+                    open: 10.0,
+                    high: 10.0,
+                    low: 10.0,
+                    close: 10.0,
+                    volume: 1.0,
+                }])
+            }
+        }
+
+        let loader = Arc::new(ConcurrencyProbeLoader {
+            current: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        let mut mgr = LazyCandleManager::new(loader.clone(), 8);
+        let range = DateRange { from: Some(1), to: Some(10) };
+
+        for sym in ["S1", "S2", "S3", "S4", "S5"] {
+            mgr.request(sym, Timeframe::M1, range);
+        }
+        let start = Instant::now();
+        while (!mgr.in_flight.is_empty() || mgr.status() == &CandleStatus::Loading)
+            && start.elapsed() < Duration::from_secs(3)
+        {
+            mgr.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(mgr.in_flight.is_empty());
+        assert!(loader.peak.load(Ordering::SeqCst) <= DEFAULT_MAX_CONCURRENT_LOADS);
     }
 }
