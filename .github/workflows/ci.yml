@@ -55,13 +55,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build algomln-cli with viewer UI
         run: cargo build -p algomln-cli --features viewer
-      - name: Generate sample backtest run
+      - name: Generate sample catalog and backtest run
         run: |
           mkdir -p /tmp/ci-data /tmp/ci-run
-          { echo "ts,open,high,low,close,volume"; sed -n '2,2500p' sample-data/nifty_1min.csv | sed 's/$/,1000/'; } > /tmp/ci-data/NIFTY.csv
+          { echo "ts,open,high,low,close,volume"; sed -n '2,1500p' sample-data/nifty_1min.csv | sed 's/$/,1000/'; } > /tmp/ci-data/NIFTY.csv
+          python3 -c '
+          import sqlite3, pathlib
+          db = pathlib.Path("/tmp/ci-data/catalog.sqlite")
+          con = sqlite3.connect(db)
+          con.execute("""CREATE TABLE IF NOT EXISTS instruments(
+              security_id TEXT PRIMARY KEY, symbol TEXT NOT NULL UNIQUE,
+              segment TEXT NOT NULL, lot_size INTEGER NOT NULL,
+              tick_size_paise INTEGER NOT NULL,
+              instrument TEXT NOT NULL DEFAULT "EQUITY",
+              is_fno INTEGER NOT NULL DEFAULT 0, refreshed_at INTEGER NOT NULL)""")
+          con.execute("""INSERT OR REPLACE INTO instruments
+              VALUES("13","NIFTY","IDX_I",1,5,"INDEX",0,0)""")
+          con.commit()
+          con.close()
+          '
+          ./target/debug/algomln-cli data import \
+            --data /tmp/ci-data --symbol NIFTY --file /tmp/ci-data/NIFTY.csv \
+            --tf 1m --csv-tz +05:30
           ./target/debug/algomln-cli run sample-files/nifty_sma_cross.algomln \
-            --data /tmp/ci-data --tf 1m --from 2024-05-03 --to 2024-05-10 \
-            --csv-tz +05:30 --skip-bad --out /tmp/ci-run
+            --data /tmp/ci-data --tf 1m --from 2024-05-03 --to 2024-05-08 \
+            --out /tmp/ci-run
       - name: Launch viewer under Xvfb and capture screenshot
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
@@ -73,7 +91,7 @@ jobs:
             ./target/debug/algomln-cli view /tmp/ci-run --data /tmp/ci-data \
               > /tmp/viewer-artifacts/viewer.log 2>&1 &
             PID=$!
-            sleep 5
+            sleep 8
             scrot -z /tmp/viewer-artifacts/viewer.png
             kill "$PID" 2>/dev/null || true
             wait "$PID" 2>/dev/null || true
