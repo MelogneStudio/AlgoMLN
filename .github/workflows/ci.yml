@@ -76,7 +76,7 @@ jobs:
           '
           ./target/debug/algomln-cli data import \
             --data /tmp/ci-data --symbol NIFTY --file /tmp/ci-data/NIFTY.csv \
-            --tf 1m --csv-tz +05:30
+            --tf 1m --csv-tz Asia/Kolkata
           ./target/debug/algomln-cli run sample-files/nifty_sma_cross.algomln \
             --data /tmp/ci-data --tf 1m --from 2024-05-03 --to 2024-05-08 \
             --out /tmp/ci-run
