@@ -100,8 +100,12 @@ impl PluginRuntimeHost {
     /// Executes a single candle step for `plugin_id` with an explicit elapsed duration
     /// (allowing deterministic timing tests for T7-09) and fuel metering (T7-06).
     ///
-    /// If the plugin traps or exhausts fuel, only that plugin is halted with a diagnostic;
-    /// other plugins remain unaffected.
+    /// If the plugin traps, exhausts fuel, or panics (when unwinding is enabled), only that
+    /// plugin is halted with a diagnostic; other plugins remain unaffected.
+    ///
+    /// Note: Under `[profile.release]` builds configured with `panic = "abort"`, Rust aborts
+    /// before `catch_unwind` can intercept a panic. In addition, [`FuelMeter`] is cooperative
+    /// (there is no asynchronous preemption for infinite loops).
     pub fn step_candle<T, F>(&mut self, plugin_id: &str, elapsed: Duration, f: F) -> Option<T>
     where
         F: FnOnce(&mut FuelMeter) -> Result<T, PluginFault>,
@@ -114,10 +118,24 @@ impl PluginRuntimeHost {
             return None;
         }
         let mut fuel = FuelMeter::new(self.fuel_per_candle);
-        match f(&mut fuel) {
+        let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut fuel)))
+        {
+            Ok(res) => res,
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                Err(PluginFault::Trap(format!("panic: {msg}")))
+            }
+        };
+        match outcome {
             Ok(val) => {
                 state.candles_processed += 1;
-                state.total_elapsed += elapsed;
+                state.total_elapsed = state.total_elapsed.saturating_add(elapsed);
                 if state.candles_processed >= 1000 && !state.warned_slow {
                     let avg_nanos =
                         state.total_elapsed.as_nanos() / u128::from(state.candles_processed);
@@ -231,4 +249,32 @@ pub fn run_fingerprint(exec: &Executor, registry: &PluginRegistry) -> u64 {
         .map(|i| (i.id.as_str(), i.version.as_str(), i.content_hash.as_str()))
         .collect();
     exec.run_fingerprint(&refs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_candle_saturates_elapsed_and_isolates_unwinding_panics() {
+        let mut host = PluginRuntimeHost::new(100, Duration::from_micros(50), 1000);
+        host.register_instance("panicker");
+        host.register_instance("healthy");
+
+        assert_eq!(
+            host.step_candle("panicker", Duration::from_micros(1), |_| -> Result<i32, PluginFault> {
+                panic!("boom")
+            }),
+            None
+        );
+        let p_state = host.state("panicker").unwrap();
+        assert!(p_state.halted);
+        assert_eq!(p_state.diagnostics[0].code, "E0704");
+        assert!(p_state.diagnostics[0].message.contains("boom"));
+
+        // Saturating duration addition must never panic on Duration::MAX.
+        assert_eq!(host.step_candle("healthy", Duration::MAX, |_| Ok(1)), Some(1));
+        assert_eq!(host.step_candle("healthy", Duration::MAX, |_| Ok(2)), Some(2));
+        assert_eq!(host.state("healthy").unwrap().total_elapsed, Duration::MAX);
+    }
 }
