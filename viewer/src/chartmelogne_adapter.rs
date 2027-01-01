@@ -6,7 +6,19 @@ use chartmelogne_core::types::{
     CandleData, ChartMarker, MarkerTooltip, TooltipRow, TooltipTone,
 };
 
+fn sanitize_volume(v: f64) -> u32 {
+    if !v.is_finite() || v <= 0.0 {
+        0
+    } else if v >= u32::MAX as f64 {
+        u32::MAX
+    } else {
+        v.round() as u32
+    }
+}
+
 /// Convert plain-data `Candle` slice to ChartMelogne `CandleData` (epoch milliseconds).
+/// Drops candles with no finite OHLC prices, repairs partially non-finite OHLC fields
+/// from a finite price on the same bar, and clamps/sanitizes volume into `u32`.
 pub fn to_chartmelogne_candles(candles: &[Candle]) -> CandleData {
     let mut time = Vec::with_capacity(candles.len());
     let mut open = Vec::with_capacity(candles.len());
@@ -16,12 +28,31 @@ pub fn to_chartmelogne_candles(candles: &[Candle]) -> CandleData {
     let mut volume = Vec::with_capacity(candles.len());
 
     for c in candles {
+        let Some(anchor) = [c.close, c.open, c.high, c.low]
+            .into_iter()
+            .find(|p| p.is_finite())
+        else {
+            continue;
+        };
+        let o = if c.open.is_finite() { c.open } else { anchor };
+        let cl = if c.close.is_finite() { c.close } else { anchor };
+        let h = if c.high.is_finite() {
+            c.high
+        } else {
+            anchor.max(o).max(cl)
+        };
+        let l = if c.low.is_finite() {
+            c.low
+        } else {
+            anchor.min(o).min(cl)
+        };
+
         time.push((c.timestamp as f64) * 1000.0);
-        open.push(c.open);
-        high.push(c.high);
-        low.push(c.low);
-        close.push(c.close);
-        volume.push(c.volume.max(0.0).round() as u32);
+        open.push(o);
+        high.push(h);
+        low.push(l);
+        close.push(cl);
+        volume.push(sanitize_volume(c.volume));
     }
 
     CandleData {
@@ -113,5 +144,65 @@ mod tests {
         let tt = markers[0].tooltip.as_ref().unwrap();
         assert_eq!(tt.title, "RELIANCE Entry");
         assert_eq!(tt.rows[0].tone, TooltipTone::Positive);
+    }
+
+    #[test]
+    fn test_adapter_sanitizes_volume_and_non_finite_ohlc() {
+        let candles = vec![
+            // All OHLC non-finite -> dropped
+            Candle {
+                timestamp: 100,
+                open: f64::NAN,
+                high: f64::INFINITY,
+                low: f64::NEG_INFINITY,
+                close: f64::NAN,
+                volume: 50.0,
+            },
+            // Partially non-finite OHLC + +Inf volume
+            Candle {
+                timestamp: 200,
+                open: f64::NAN,
+                high: f64::INFINITY,
+                low: 95.0,
+                close: 100.0,
+                volume: f64::INFINITY,
+            },
+            // Negative volume -> 0
+            Candle {
+                timestamp: 300,
+                open: 10.0,
+                high: 12.0,
+                low: 9.0,
+                close: 11.0,
+                volume: -42.0,
+            },
+            // Volume above u32::MAX -> clamped to u32::MAX
+            Candle {
+                timestamp: 400,
+                open: 20.0,
+                high: 22.0,
+                low: 19.0,
+                close: 21.0,
+                volume: (u32::MAX as f64) + 1_000_000.0,
+            },
+            // NaN volume -> 0
+            Candle {
+                timestamp: 500,
+                open: 30.0,
+                high: 32.0,
+                low: f64::NAN,
+                close: 28.0,
+                volume: f64::NAN,
+            },
+        ];
+
+        let out = to_chartmelogne_candles(&candles);
+        assert_eq!(out.time, vec![200_000.0, 300_000.0, 400_000.0, 500_000.0]);
+        assert_eq!(out.open[0], 100.0);
+        assert_eq!(out.high[0], 100.0);
+        assert_eq!(out.low[0], 95.0);
+        assert_eq!(out.close[0], 100.0);
+        assert_eq!(out.low[3], 28.0);
+        assert_eq!(out.volume, vec![0, 0, u32::MAX, 0]);
     }
 }
