@@ -899,6 +899,10 @@ impl<'a> Lowerer<'a> {
                     }
                     _ => return Err(IrError::Unsupported("non-const bollinger mult")),
                 };
+                const_args[1] = IrConst::Dec {
+                    value: mult,
+                    pct: false,
+                };
                 Some(MultiTarget::Bollinger {
                     x: inputs[0],
                     n,
@@ -1501,6 +1505,31 @@ exit = false
         assert_eq!(
             graph.nodes[graph.entry.0 as usize].op,
             IrOp::Const(IrConst::Bool(true))
+        );
+    }
+
+    #[test]
+    fn bollinger_pct_mult_normalizes_const_args_for_cse() {
+        let src = "\
+bb = bollinger(close, 20, 50%)
+entry = bb > bb.upper
+exit = false
+";
+        let parsed = mln_lang::parse(src);
+        assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+        let graph = lower_default(&parsed.program).expect("lower");
+        let bb_nodes: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.op, IrOp::Builtin("bollinger")))
+            .collect();
+        assert_eq!(bb_nodes.len(), 1, "bb and bb.upper should CSE into one node");
+        assert_eq!(
+            bb_nodes[0].const_args[1],
+            IrConst::Dec {
+                value: Decimal::new(5, 1),
+                pct: false,
+            }
         );
     }
 }
