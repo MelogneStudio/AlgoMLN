@@ -5,26 +5,40 @@ use algomln_data::{
     IndexRegistry, RefreshError,
 };
 
+fn parse_index_args(
+    sub: &str,
+    rest: &[String],
+) -> Result<(std::collections::BTreeMap<String, String>, Vec<String>), String> {
+    if !matches!(sub, "list" | "show" | "refresh") {
+        return Err(format!(
+            "unknown index subcommand '{sub}': use list, show, or refresh"
+        ));
+    }
+    let mut opts = std::collections::BTreeMap::new();
+    let mut positional = Vec::new();
+    let mut it = rest.iter();
+    while let Some(k) = it.next() {
+        if k.starts_with("--") {
+            if k == "--data" {
+                let val = it
+                    .next()
+                    .ok_or_else(|| format!("missing value for {k}"))?;
+                opts.insert(k.clone(), val.clone());
+                continue;
+            }
+            return Err(format!("unknown option {k} for index {sub}"));
+        } else {
+            positional.push(k.clone());
+        }
+    }
+    Ok((opts, positional))
+}
+
 pub fn main_entry(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let Some(sub) = args.first().cloned() else {
         return Err("usage: algomln index <list|show|refresh> [options]".into());
     };
-
-    let mut opts = std::collections::BTreeMap::new();
-    let mut positional = Vec::new();
-    let mut it = args.into_iter().skip(1);
-    while let Some(k) = it.next() {
-        if k.starts_with("--") {
-            if matches!(k.as_str(), "--dry-run" | "--allow-unresolved") {
-                opts.insert(k, "true".into());
-                continue;
-            }
-            let val = it.next().ok_or_else(|| format!("missing value for {k}"))?;
-            opts.insert(k, val);
-        } else {
-            positional.push(k);
-        }
-    }
+    let (opts, positional) = parse_index_args(&sub, &args[1..])?;
 
     let data_dir = opts
         .get("--data")
@@ -213,5 +227,22 @@ mod tests {
         assert!(refresh_all_exit_result(22, 0).is_ok());
         assert!(refresh_all_exit_result(0, 22).is_err());
         assert!(refresh_all_exit_result(20, 2).is_err());
+    }
+
+    #[test]
+    fn test_parse_index_args_rejects_unknown_flags() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        let (opts, pos) = parse_index_args("show", &s(&["NIFTY_50", "--data", "d"])).unwrap();
+        assert_eq!(opts.get("--data").map(String::as_str), Some("d"));
+        assert_eq!(pos, vec!["NIFTY_50"]);
+        assert!(parse_index_args("list", &s(&[])).is_ok());
+        assert!(parse_index_args("refresh", &s(&["NIFTY_BANK"])).is_ok());
+
+        // Unknown flags must error rather than eating the positional alias.
+        assert!(parse_index_args("show", &s(&["--foo", "NIFTY_50"])).is_err());
+        assert!(parse_index_args("list", &s(&["--dry-run"])).is_err());
+        assert!(parse_index_args("refresh", &s(&["--data"])).is_err());
+        assert!(parse_index_args("bogus", &s(&[])).is_err());
     }
 }
