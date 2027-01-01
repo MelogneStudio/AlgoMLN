@@ -1223,3 +1223,28 @@ use crate::{
         assert!(r.timings.load_merge > std::time::Duration::ZERO);
         assert!(r.timings.engine_indicators > std::time::Duration::ZERO);
     }
+
+    #[test]
+    fn validation_rejects_zero_paise_cash_traversal_symbols_and_precomputed_duplicates() {
+        let p = crate::compile("TRADE_IN ABC\nWHEN close > 0\nBUY 1\n").unwrap();
+        let src = MemorySource(vec![
+            ("ABC".into(), candle(1, 10.0, 10.0)),
+            ("ABC".into(), candle(1, 11.0, 11.0)),
+        ]);
+        let mut tiny_cash = config();
+        tiny_cash.initial_cash = 0.001;
+        assert!(run(&p, &src, tiny_cash, None).is_err());
+
+        for bad_sym in ["", "../secret", "a/b", "a\\b"] {
+            assert!(
+                run(&p, &src, config(), Some(vec![bad_sym.into()])).is_err(),
+                "expected invalid symbol {bad_sym:?} to fail"
+            );
+        }
+
+        let err = run_precomputed(&p, &src, config(), None).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate candle"),
+            "unexpected error: {err}"
+        );
+    }

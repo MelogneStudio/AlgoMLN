@@ -102,7 +102,14 @@ pub fn run_precomputed(
     let mut series = BTreeMap::<Symbol, Vec<Candle>>::new();
     for item in stream {
         let (s, c) = item?;
-        series.entry(s.clone()).or_default().push(c);
+        let sym_series = series.entry(s.clone()).or_default();
+        if sym_series.last().is_some_and(|prev| prev.timestamp == c.timestamp) {
+            return Err(SimError::Other(format!(
+                "duplicate candle for symbol {s:?} at timestamp {}",
+                c.timestamp
+            )));
+        }
+        sym_series.push(c);
         merged.push((s, c));
     }
     let pre_load_time = t_load_start.elapsed();
@@ -143,6 +150,11 @@ fn validate_config_and_symbols(
     if !config.initial_cash.is_finite() || config.initial_cash <= 0.0 {
         return Err(SimError::Other(
             "initial cash must be finite and positive".into(),
+        ));
+    }
+    if crate::trader::rupees_to_paise(config.initial_cash) <= 0 {
+        return Err(SimError::Other(
+            "initial cash must be at least 0.01 (1 paisa)".into(),
         ));
     }
     if config.latency == 0 {
@@ -189,6 +201,11 @@ fn validate_config_and_symbols(
     symbols.dedup();
     if symbols.is_empty() {
         return Err(SimError::Other("at least one symbol is required".into()));
+    }
+    for s in &symbols {
+        if s.is_empty() || s.contains('/') || s.contains('\\') || s.contains("..") {
+            return Err(SimError::Other(format!("invalid symbol name {s:?}")));
+        }
     }
     Ok(symbols)
 }
