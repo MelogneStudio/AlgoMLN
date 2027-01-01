@@ -472,12 +472,6 @@ impl Updater {
                     }
                     tx.execute("UPDATE series SET first_ts=CASE WHEN first_ts IS NULL THEN ?2 ELSE MIN(first_ts,?2) END,last_ts=CASE WHEN last_ts IS NULL THEN ?3 ELSE MAX(last_ts,?3) END,rows=(SELECT COALESCE(SUM(rows),0) FROM partitions WHERE series_id=?1) WHERE id=?1",params![sid,first,last])?;
                     tx.commit()?;
-                    if self.reference_symbol_id.as_deref() == Some(security_id) {
-                        for day in self.catalog.missing_dates(security_id, tf, a, b)? {
-                            self.catalog
-                                .record_calendar(day, false, "reference-empty")?;
-                        }
-                    }
                     if !security_id.is_empty() {
                         for day in self.catalog.missing_dates(security_id, tf, a, b)? {
                             let is_open:bool=self.catalog.conn.query_row("SELECT COALESCE((SELECT is_trading=1 FROM trading_calendar WHERE date=?1),1)",[day.to_string()],|r|r.get(0))?;
@@ -505,7 +499,10 @@ impl Updater {
                                 if !retry.is_empty() {
                                     let retry_bars: Vec<Bar> = retry;
                                     let completed = if tf == Tf::D1 {
-                                        retry_bars
+                                        filter_completed_d1(
+                                            retry_bars,
+                                            chrono::Utc::now().timestamp(),
+                                        )
                                     } else {
                                         complete_intraday(
                                             retry_bars,
@@ -971,5 +968,126 @@ mod tests {
         assert!(u.catalog.is_holiday(wed).unwrap(), "Wed should be marked reference-empty");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reference_missing_day_is_retried_before_marking_holiday() {
+        struct FlakyRefApi {
+            day_to_recover: NaiveDate,
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl HistoryApi for FlakyRefApi {
+            fn intraday(
+                &self,
+                _id: &str,
+                _instrument: &str,
+                _interval: &str,
+                _from: NaiveDate,
+                _to: NaiveDate,
+            ) -> Result<Vec<Bar>, DataError> {
+                Ok(Vec::new())
+            }
+            fn daily(
+                &self,
+                _id: &str,
+                _instrument: &str,
+                from: NaiveDate,
+                to: NaiveDate,
+            ) -> Result<Vec<Bar>, DataError> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    // Initial chunk returns only `from` (missing `to` = day_to_recover).
+                    let ts = from
+                        .and_hms_opt(9, 15, 0)
+                        .unwrap()
+                        .and_local_timezone(Kolkata)
+                        .single()
+                        .unwrap()
+                        .timestamp();
+                    Ok(vec![Bar {
+                        ts,
+                        open: 100.0,
+                        high: 101.0,
+                        low: 99.0,
+                        close: 100.5,
+                        volume: 100.0,
+                    }])
+                } else if from == self.day_to_recover && to == self.day_to_recover {
+                    // Per-day retry recovers the missing trading day.
+                    let ts = from
+                        .and_hms_opt(9, 15, 0)
+                        .unwrap()
+                        .and_local_timezone(Kolkata)
+                        .single()
+                        .unwrap()
+                        .timestamp();
+                    Ok(vec![Bar {
+                        ts,
+                        open: 101.0,
+                        high: 102.0,
+                        low: 100.0,
+                        close: 101.5,
+                        volume: 150.0,
+                    }])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "algomln_ref_retry_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("catalog.sqlite");
+        let mon = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let tue = NaiveDate::from_ymd_opt(2026, 1, 6).unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut u = Updater {
+            client: Box::new(FlakyRefApi {
+                day_to_recover: tue,
+                calls: std::sync::Arc::clone(&calls),
+            }),
+            catalog: Catalog::open(&db).unwrap(),
+            store: Store::new(&dir),
+            max_retries: 2,
+            margin_seconds: 0,
+            reference_symbol_id: Some("REF".into()),
+            budget_cap: DEFAULT_BUDGET_CAP,
+        };
+        u.update("REF", Tf::D1, "EQUITY", mon, tue).unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "must retry missing day on reference symbol");
+        assert!(!u.catalog.is_holiday(tue).unwrap(), "recovered trading day must not be marked holiday");
+        assert!(u.catalog.missing_dates("REF", Tf::D1, mon, tue).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_d1_filters_incomplete_same_day_bar() {
+        let now = chrono::Utc::now().with_timezone(&Kolkata);
+        let today = now.date_naive();
+        let future_date = today + chrono::Days::new(1);
+        let future_ts = future_date
+            .and_hms_opt(9, 15, 0)
+            .unwrap()
+            .and_local_timezone(Kolkata)
+            .single()
+            .unwrap()
+            .timestamp();
+        let bar = Bar {
+            ts: future_ts,
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.5,
+            volume: 10.0,
+        };
+        assert!(filter_completed_d1(vec![bar], now.timestamp()).is_empty());
     }
 }
