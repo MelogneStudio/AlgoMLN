@@ -93,7 +93,8 @@ impl SimBroker {
                 .max(1);
             let tick_units = raw_price * 100.0 / tick_paise as f64;
             let nearest = tick_units.round();
-            let units = if (tick_units - nearest).abs() <= 1e-10 {
+            let tol = 1e-10 * tick_units.abs().max(1.0);
+            let units = if (tick_units - nearest).abs() <= tol {
                 nearest
             } else if p.req.side == Side::Buy {
                 tick_units.ceil()

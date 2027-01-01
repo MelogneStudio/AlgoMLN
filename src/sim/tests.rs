@@ -1050,3 +1050,26 @@ use crate::{
         assert_eq!(t.cash_paise(), 1000);
         assert_eq!(t.net_position("ABC"), 0);
     }
+
+    #[test]
+    fn high_price_exact_slippage_tick_does_not_round_up_extra_tick() {
+        let mut buy = SimBroker::new(vec!["MRF".into()]);
+        buy.slippage_bps = 11.0;
+        buy.tick_size_paise = 5;
+        buy.submit(&OrderRequest {
+            client_order_id: "hi-buy".into(),
+            symbol: "MRF".into(),
+            side: Side::Buy,
+            qty: 1,
+            reason: OrderReason::Rule("r".into()),
+            ref_price: 50_000.0,
+            decided_at: 1,
+        })
+        .unwrap();
+        buy.on_candle_open(&BTreeMap::from([("MRF".into(), candle(2, 50_000.0, 50_000.0))]));
+        let events = buy.drain_events();
+        let OrderEvent::Filled { price, .. } = events[1] else {
+            panic!("expected buy fill")
+        };
+        assert_eq!(crate::trader::rupees_to_paise(price), 5_005_500);
+    }
