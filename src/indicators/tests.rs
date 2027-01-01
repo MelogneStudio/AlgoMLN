@@ -369,3 +369,93 @@ fn sliding_indicators_and_ema_recover_from_extreme_outliers() {
     p2.advance(&sample(4, 1.0, 1.0)).unwrap();
     assert_eq!(p2.get(sma2), Some(1.0), "SMA(2) must recover after inf leaves window");
 }
+
+#[test]
+fn extreme_finite_candles_do_not_deadlock_or_poison_indicators() {
+    let mut p = IncrementalProvider::new();
+    let ema3 = p
+        .register(IndicatorSpec::new(IndicatorType::Ema, 3, None).unwrap())
+        .unwrap();
+    let sma2 = p
+        .register(IndicatorSpec::new(IndicatorType::Sma, 2, None).unwrap())
+        .unwrap();
+    let rv2 = p
+        .register(IndicatorSpec::new(IndicatorType::RelVol, 2, None).unwrap())
+        .unwrap();
+    let atr14 = p
+        .register(IndicatorSpec::new(IndicatorType::Atr, 14, None).unwrap())
+        .unwrap();
+    let rsi14 = p
+        .register(IndicatorSpec::new(IndicatorType::Rsi, 14, None).unwrap())
+        .unwrap();
+    let vwap = p
+        .register(IndicatorSpec::new(IndicatorType::Vwap, 0, None).unwrap())
+        .unwrap();
+
+    for i in 1..=20 {
+        let c = Candle {
+            timestamp: i,
+            open: f64::MAX,
+            high: f64::MAX,
+            low: f64::MAX,
+            close: f64::MAX,
+            volume: 1e308,
+        };
+        p.advance(&c).unwrap();
+    }
+    assert!(p.get(ema3).is_some_and(f64::is_finite));
+    assert_eq!(p.get(sma2), Some(f64::MAX));
+    assert_eq!(p.get(rv2), Some(1.0));
+    assert!(p.get(atr14).is_some_and(f64::is_finite));
+    assert_eq!(p.get(rsi14), Some(50.0));
+    assert!(p.get(vwap).is_some_and(f64::is_finite));
+
+    // VWAP handles i64::MAX timestamps and zero-volume extreme bars without panic or NaN poisoning.
+    let mut pv = IncrementalProvider::new();
+    let vwap_h = pv
+        .register(IndicatorSpec::new(IndicatorType::Vwap, 0, None).unwrap())
+        .unwrap();
+    let zero_vol_extreme = Candle {
+        timestamp: i64::MAX - 2,
+        open: 1e308,
+        high: 1e308,
+        low: 1e308,
+        close: 1e308,
+        volume: 0.0,
+    };
+    pv.advance(&zero_vol_extreme).unwrap();
+    assert_eq!(pv.get(vwap_h), None);
+    pv.advance(&sample(i64::MAX - 1, 100.0, 10.0)).unwrap();
+    assert_eq!(pv.get(vwap_h), Some(100.0));
+
+    // ATR and RSI survive Wilder smoothing on ~2e307 without overflowing to +inf/NaN.
+    let mut p_wilder = IncrementalProvider::new();
+    let atr = p_wilder
+        .register(IndicatorSpec::new(IndicatorType::Atr, 14, None).unwrap())
+        .unwrap();
+    let rsi = p_wilder
+        .register(IndicatorSpec::new(IndicatorType::Rsi, 14, None).unwrap())
+        .unwrap();
+    for i in 1..=20 {
+        let base = if i % 2 == 0 { 2e307 } else { 0.0 };
+        let c = Candle {
+            timestamp: i,
+            open: base,
+            high: base,
+            low: base,
+            close: base,
+            volume: 1.0,
+        };
+        p_wilder.advance(&c).unwrap();
+    }
+    assert!(p_wilder.get(atr).is_some_and(|v| v.is_finite() && v > 0.0));
+    assert!(p_wilder.get(rsi).is_some_and(|v| v.is_finite() && (0.0..=100.0).contains(&v)));
+}
+
+#[test]
+fn indicator_spec_rejects_period_above_max_lookback() {
+    assert!(IndicatorSpec::new(IndicatorType::Sma, 100_000, None).is_ok());
+    assert!(IndicatorSpec::new(IndicatorType::Sma, 100_001, None).is_err());
+    assert!(IndicatorSpec::new(IndicatorType::RelVol, u32::MAX, None).is_err());
+    assert!(IndicatorSpec::new(IndicatorType::Vwap, 0, None).is_ok());
+}

@@ -33,6 +33,9 @@ pub struct IndicatorSpec {
     pub period: u32,
     multiplier: Option<u64>,
 }
+/// Maximum supported lookback period for window-based indicators.
+pub const MAX_INDICATOR_LOOKBACK: u32 = 100_000;
+
 impl IndicatorSpec {
     pub fn new(
         kind: IndicatorType,
@@ -42,6 +45,11 @@ impl IndicatorSpec {
         if kind != IndicatorType::Vwap && period == 0 {
             return Err(crate::indicators::IndicatorError::InvalidSpec {
                 reason: "period must be positive",
+            });
+        }
+        if kind != IndicatorType::Vwap && period > MAX_INDICATOR_LOOKBACK {
+            return Err(crate::indicators::IndicatorError::InvalidSpec {
+                reason: "period exceeds maximum lookback of 100,000",
             });
         }
         if multiplier.is_some_and(|m| !m.is_finite() || m <= 0.0) {

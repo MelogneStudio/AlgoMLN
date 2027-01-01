@@ -1,4 +1,7 @@
-use super::{candle::Candle, state::Indicator};
+use super::{
+    candle::Candle,
+    state::{safe_mean, Indicator},
+};
 pub(super) struct Sma {
     p: usize,
     buf: Vec<f64>,
@@ -42,6 +45,12 @@ impl Indicator for Sma {
         {
             self.sum = self.buf.iter().take(self.n).sum();
         }
-        (self.n == self.p).then(|| self.sum / self.p as f64)
+        (self.n == self.p).then(|| {
+            if self.sum.is_finite() {
+                self.sum / self.p as f64
+            } else {
+                safe_mean(self.buf.iter().copied())
+            }
+        })
     }
 }

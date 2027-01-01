@@ -12,6 +12,52 @@ use super::{
 pub(super) trait Indicator {
     fn update(&mut self, c: &Candle) -> Option<f64>;
 }
+
+pub(super) fn mean_step(mean: f64, x: f64, count: usize) -> f64 {
+    if count <= 1 {
+        return x;
+    }
+    let n = count as f64;
+    let diff = x - mean;
+    if diff.is_finite() {
+        mean + diff / n
+    } else {
+        mean * ((n - 1.0) / n) + x / n
+    }
+}
+
+pub(super) fn safe_mean(values: impl IntoIterator<Item = f64>) -> f64 {
+    let mut mean = 0.0;
+    let mut n = 0usize;
+    for x in values {
+        n += 1;
+        mean = mean_step(mean, x, n);
+    }
+    mean
+}
+
+pub(super) fn wilder_step(prev: f64, x: f64, p: f64, p_minus_1: f64) -> f64 {
+    let raw = (prev * p_minus_1 + x) / p;
+    if raw.is_finite() {
+        raw
+    } else {
+        let diff = x - prev;
+        if diff.is_finite() {
+            prev + diff / p
+        } else {
+            prev * (p_minus_1 / p) + x / p
+        }
+    }
+}
+
+pub(super) fn abs_diff_finite(a: f64, b: f64) -> f64 {
+    let d = a - b;
+    if d.is_finite() {
+        d.abs()
+    } else {
+        f64::MAX
+    }
+}
 pub(super) enum IndicatorState {
     Sma(Sma),
     Ema(Ema),

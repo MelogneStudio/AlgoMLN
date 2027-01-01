@@ -1,4 +1,7 @@
-use super::{candle::Candle, state::Indicator};
+use super::{
+    candle::Candle,
+    state::{safe_mean, Indicator},
+};
 pub(super) struct RelVol {
     p: usize,
     values: Vec<f64>,
@@ -26,7 +29,11 @@ impl Indicator for RelVol {
         }
         self.ticks += 1;
         let out = if self.count == self.p {
-            let avg = self.sum / self.p as f64;
+            let avg = if self.sum.is_finite() {
+                self.sum / self.p as f64
+            } else {
+                safe_mean(self.values.iter().copied())
+            };
             (avg > 0.).then(|| c.volume / avg)
         } else {
             None
