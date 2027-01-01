@@ -3,6 +3,12 @@
 
 AlgoMLN is a fast, local, deterministic platform for algorithmic trading, strategy development, and backtesting on Indian equities and derivatives (NSE).
 
+<div align="center">
+  <a href="https://algomln.pages.dev">Site</a> •
+  <a href="https://algomln.pages.dev/docs">Docs</a> •
+  <a href="https://github.com/WTRMLNv1/AlgoMLN/releases">Releases</a>
+</div>
+
 ## Quick Start
 
 ```bash
