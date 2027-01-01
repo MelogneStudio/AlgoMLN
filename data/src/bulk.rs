@@ -396,7 +396,12 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                         let mut guard = cache.lock().unwrap();
                         if guard.get(id, tf.as_str()).is_none() {
                             guard.insert(id, tf.as_str(), effective_from);
-                            let _ = guard.save(cache_path);
+                            if let Err(e) = guard.save(cache_path) {
+                                eprintln!(
+                                    "warning: failed to persist first-data cache {}: {e}",
+                                    cache_path.display()
+                                );
+                            }
                         }
                     }
                 }
@@ -417,7 +422,12 @@ impl<F: Fn() -> Box<dyn HistoryApi> + Sync> BulkDownloader<F> {
                 {
                     let mut guard = cache.lock().unwrap();
                     guard.insert(id, tf.as_str(), discovered);
-                    let _ = guard.save(cache_path);
+                    if let Err(e) = guard.save(cache_path) {
+                        eprintln!(
+                            "warning: failed to persist first-data cache {}: {e}",
+                            cache_path.display()
+                        );
+                    }
                 }
                 bisected_set.lock().unwrap().insert(id.to_string());
                 eprintln!(

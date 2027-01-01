@@ -47,26 +47,8 @@ pub fn write_cache_atomic(
 ) -> Result<(), std::io::Error> {
     std::fs::create_dir_all(cache_dir)?;
     let target = cache_dir.join(format!("{}.json", alias.alias()));
-    let temp = cache_dir.join(format!(
-        "{}.json.tmp.{}_{}",
-        alias.alias(),
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-
     let json_bytes = serde_json::to_vec_pretty(cache_file)?;
-    std::fs::write(&temp, json_bytes)?;
-
-    match std::fs::rename(&temp, &target) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&temp);
-            Err(e)
-        }
-    }
+    crate::store::write_bytes_atomic(&target, &json_bytes)
 }
 
 /// Downloads CSV from niftyindices.com (or mock `base_url`), parses constituents,

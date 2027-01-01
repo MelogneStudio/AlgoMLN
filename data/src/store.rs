@@ -462,15 +462,49 @@ impl Drop for StagedSeries {
     }
 }
 
-fn unique_tmp_path(target: &Path, tag: &str) -> PathBuf {
+pub(crate) fn unique_tmp_path(target: &Path, tag: &str) -> PathBuf {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("tmp");
     target.with_extension(format!(
-        "parquet.{tag}-{}-{}-{}",
+        "{ext}.{tag}-{}-{}-{}",
         std::process::id(),
         seq,
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     ))
+}
+
+/// Atomically writes `bytes` to `path` using a unique temp file in the same
+/// directory, `sync_all()`, bounded Windows sharing-violation retry, and
+/// cleanup on any error.
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = unique_tmp_path(path, "tmp");
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = atomic_replace(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(match e {
+            DataError::Io(io_err) => io_err,
+            other => std::io::Error::new(std::io::ErrorKind::Other, other.to_string()),
+        });
+    }
+    Ok(())
 }
 
 fn write_parquet_file(tmp: &Path, rows: &[Bar]) -> Result<String, DataError> {

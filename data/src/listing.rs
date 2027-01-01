@@ -263,13 +263,7 @@ fn fetch_equity_l_from_nse() -> Result<Vec<u8>, DataError> {
 }
 
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::store::write_bytes_atomic(path, bytes)
 }
 
 /// Persisted map of `"{security_id}:{tf}" -> earliest date with data`.
