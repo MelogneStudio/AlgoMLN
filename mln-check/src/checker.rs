@@ -374,6 +374,7 @@ impl<'a> Checker<'a> {
                             Ty::Error
                         }
                     };
+                    let mut inserted_state = false;
                     if self.is_builtin(&st.name.name) {
                         self.emit_error(
                             "E0203",
@@ -409,12 +410,13 @@ impl<'a> Checker<'a> {
                             },
                         );
                         self.state_vars.insert(st.name.name.clone());
+                        inserted_state = true;
                     }
                     let reset = st.reset.as_ref().map(|r| match r {
                         mln_lang::StateReset::Enter => CheckedStateReset::Enter,
                         mln_lang::StateReset::Exit => CheckedStateReset::Exit,
                         mln_lang::StateReset::Expr(e) => {
-                            let re = self.check_expr(e, ambient, None);
+                            let mut re = self.check_expr(e, ambient, None);
                             if re.ty != Ty::Bool && re.ty != Ty::Error {
                                 self.emit_error(
                                     "E0300",
@@ -424,6 +426,32 @@ impl<'a> Checker<'a> {
                                     ),
                                     re.span,
                                 );
+                            } else if inserted_state && re.ty == Ty::Bool {
+                                if let Some(target_clock) =
+                                    self.globals.get(&st.name.name).map(|b| b.clock)
+                                {
+                                    if let (Clock::Tf(target_tf), Clock::Tf(expr_tf)) =
+                                        (target_clock, re.clock)
+                                    {
+                                        if expr_tf.minutes() < target_tf.minutes() {
+                                            self.emit_error(
+                                                "E0401",
+                                                format!(
+                                                    "finer clock `{expr_tf}` cannot reset coarser state `{}` ({target_tf})",
+                                                    st.name.name
+                                                ),
+                                                re.span,
+                                            );
+                                            re = self.err_expr(re.span);
+                                        }
+                                    }
+                                }
+                            }
+                            if inserted_state {
+                                if let Some(target_binding) = self.globals.get_mut(&st.name.name) {
+                                    target_binding.warmups =
+                                        merge_warmups(&[&target_binding.warmups, &re.warmups]);
+                                }
                             }
                             CheckedStateReset::Expr(re)
                         }
@@ -2779,5 +2807,43 @@ fn detect_multi_output_kind(expr: &Expr) -> Option<&'static str> {
         },
         Expr::At { base, .. } => detect_multi_output_kind(base),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mln_lang::parse;
+
+    #[test]
+    fn state_reset_merges_warmups_and_rejects_finer_clock() {
+        let warmup_src = "\
+state s:
+    init = 0
+    reset = close > sma(close, 50)
+entry = s > 0
+exit = false
+";
+        let parsed = parse(warmup_src);
+        assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+        let checked = check_default(&parsed.program);
+        assert!(checked.is_ok(), "{:?}", checked.diags);
+        assert_eq!(checked.program.warmup.max_base_bars_estimate, 49);
+
+        let clock_src = "\
+state s:
+    init = close @ 1d
+    reset = close > open
+entry = s > 0
+exit = false
+";
+        let parsed_clock = parse(clock_src);
+        assert!(parsed_clock.diags.is_empty(), "{:?}", parsed_clock.diags);
+        let checked_clock = check_default(&parsed_clock.program);
+        assert!(
+            checked_clock.diags.iter().any(|d| d.code == "E0401"),
+            "expected E0401 for finer reset clock, got {:?}",
+            checked_clock.diags
+        );
     }
 }
