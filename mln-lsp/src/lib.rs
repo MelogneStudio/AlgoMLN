@@ -475,31 +475,49 @@ fn handle_message<W: Write>(
                     .pointer("/params/textDocument/uri")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let line = msg
-                    .pointer("/params/position/line")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
-                let col = msg
-                    .pointer("/params/position/character")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
-                let result = state
-                    .docs
-                    .get(uri)
-                    .and_then(|src| hover_at(src, line, col, registry))
-                    .map(|h| {
-                        json!({
-                            "contents": {
-                                "kind": "markdown",
-                                "value": format!("```mln\n{}\n```\n{}\n\nExample: `{}`", h.signature, h.detail, h.example)
-                            }
-                        })
-                    })
-                    .unwrap_or(Value::Null);
-                write_lsp_message(
-                    writer,
-                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                )?;
+                let parse_coord = |ptr: &str| -> Result<u32, &'static str> {
+                    let Some(val) = msg.pointer(ptr) else {
+                        return Ok(0);
+                    };
+                    let Some(raw) = val.as_u64() else {
+                        return Err("position coordinate must be a non-negative integer");
+                    };
+                    u32::try_from(raw).map_err(|_| "position coordinate overflows u32")
+                };
+                match (
+                    parse_coord("/params/position/line"),
+                    parse_coord("/params/position/character"),
+                ) {
+                    (Ok(line), Ok(col)) => {
+                        let result = state
+                            .docs
+                            .get(uri)
+                            .and_then(|src| hover_at(src, line, col, registry))
+                            .map(|h| {
+                                json!({
+                                    "contents": {
+                                        "kind": "markdown",
+                                        "value": format!("```mln\n{}\n```\n{}\n\nExample: `{}`", h.signature, h.detail, h.example)
+                                    }
+                                })
+                            })
+                            .unwrap_or(Value::Null);
+                        write_lsp_message(
+                            writer,
+                            &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                        )?;
+                    }
+                    (Err(msg_err), _) | (_, Err(msg_err)) => {
+                        write_lsp_message(
+                            writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": msg_err }
+                            }),
+                        )?;
+                    }
+                }
             }
         }
         "textDocument/completion" => {
@@ -789,6 +807,41 @@ mod tests {
         handle_message(&post_shutdown, &mut state, &mut out, &reg, &cfg).unwrap();
         assert!(String::from_utf8(out).unwrap().contains("-32600"));
         assert_eq!(handle_message(&exit_msg, &mut state, &mut out, &reg, &cfg).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn hover_rejects_u32_overflow_coordinates_instead_of_wrapping() {
+        let reg = mln_std::std_registry();
+        let cfg = CheckConfig::default();
+        let mut state = ServerState::new();
+        let mut out = Vec::new();
+        let uri = "file:///h.mln";
+
+        let init_msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        handle_message(&init_msg, &mut state, &mut out, &reg, &cfg).unwrap();
+        let open_msg = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "text": "ema(close, 2)\n" } }
+        });
+        handle_message(&open_msg, &mut state, &mut out, &reg, &cfg).unwrap();
+
+        let overflow = (u32::MAX as u64) + 1;
+        for (line, col) in [(overflow, 0u64), (0u64, overflow)] {
+            out.clear();
+            let hover_msg = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line, "character": col }
+                }
+            });
+            handle_message(&hover_msg, &mut state, &mut out, &reg, &cfg).unwrap();
+            let resp = String::from_utf8(out.clone()).unwrap();
+            assert!(resp.contains("-32602"), "expected -32602, got {resp}");
+        }
     }
 
     #[test]
