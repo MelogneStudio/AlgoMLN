@@ -1148,3 +1148,49 @@ use crate::{
                 .timestamp()
         );
     }
+
+    #[test]
+    fn file_source_range_gates_stats_stops_at_to_and_aligns_fingerprint() {
+        let base = std::env::temp_dir().join(format!("algomln-src-range-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let tz = FixedOffset::east_opt(19800).unwrap();
+        let day = chrono::NaiveDate::from_ymd_opt(2024, 5, 6).unwrap();
+        let ts = |h, m| {
+            tz.from_local_datetime(&day.and_hms_opt(h, m, 0).unwrap())
+                .single()
+                .unwrap()
+                .timestamp()
+        };
+        // Pre-from gap (09:16 missing), in-range gap (09:19 missing), and corrupt row past `to` (09:20).
+        let csv = format!(
+            "ts,open,high,low,close,volume\n{},10,10,10,10,1\n{},10,10,10,10,1\n{},10,10,10,10,1\n{},10,10,10,10,1\nbad,1,1,1,1,1\n",
+            ts(9, 15),
+            ts(9, 17),
+            ts(9, 18),
+            ts(9, 20),
+        );
+        std::fs::write(base.join("ABC.csv"), csv).unwrap();
+        // Unused parquet file must not alter fingerprint when CSV takes precedence.
+        std::fs::write(base.join("ABC.parquet"), b"unused-v1").unwrap();
+        let mut src = FileSource::new(&base);
+        src.gap_policy = GapPolicy::FillFlatInSession;
+        let range = DateRange {
+            from: Some(ts(9, 18)),
+            to: Some(ts(9, 20)),
+        };
+        let fp1 = src.fingerprint(&["ABC".into()], Timeframe::M1, range);
+        std::fs::write(base.join("ABC.parquet"), b"unused-v2-changed").unwrap();
+        let fp2 = src.fingerprint(&["ABC".into()], Timeframe::M1, range);
+        assert_eq!(fp1, fp2);
+
+        let rows: Vec<_> = src
+            .open(&["ABC".into()], Timeframe::M1, range)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let _ = std::fs::remove_dir_all(&base);
+        // Only in-range bars (09:18, flat 09:19, 09:20); corrupt row after 09:20 is not read.
+        assert_eq!(rows.len(), 3);
+        assert_eq!(src.stats().missing_candles.get("ABC").copied(), Some(1));
+    }

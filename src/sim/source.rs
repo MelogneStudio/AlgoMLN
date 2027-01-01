@@ -213,6 +213,7 @@ pub struct FileSource {
     pub skip_bad: bool,
     pub gap_policy: GapPolicy,
     pub(crate) stats: Arc<Mutex<SourceStats>>,
+    latest_stats: Arc<Mutex<Option<Arc<Mutex<SourceStats>>>>>,
 }
 
 impl Clone for FileSource {
@@ -223,6 +224,7 @@ impl Clone for FileSource {
             skip_bad: self.skip_bad,
             gap_policy: self.gap_policy,
             stats: Arc::new(Mutex::new(SourceStats::default())),
+            latest_stats: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -235,6 +237,21 @@ impl FileSource {
             skip_bad: false,
             gap_policy: GapPolicy::None,
             stats: Arc::new(Mutex::new(SourceStats::default())),
+            latest_stats: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn resolve_symbol_path(&self, symbols_len: usize, s: &str) -> Option<PathBuf> {
+        let csv = self.dir.join(format!("{s}.csv"));
+        let pq = self.dir.join(format!("{s}.parquet"));
+        if csv.exists() {
+            Some(csv)
+        } else if pq.exists() {
+            Some(pq)
+        } else if symbols_len == 1 && self.dir.is_file() {
+            Some(self.dir.clone())
+        } else {
+            None
         }
     }
 }
@@ -247,6 +264,7 @@ struct CsvCursor {
     previous: Option<i64>,
     tz: Option<CsvTimezone>,
     skip_bad: bool,
+    stats_from: Option<i64>,
     stats: Arc<Mutex<SourceStats>>,
 }
 
@@ -260,6 +278,7 @@ struct ParquetCursor {
     columns: [usize; 6],
     previous: Option<i64>,
     skip_bad: bool,
+    stats_from: Option<i64>,
     stats: Arc<Mutex<SourceStats>>,
 }
 
@@ -276,6 +295,7 @@ struct GapCursor {
     pending: Option<Candle>,
     previous: Option<Candle>,
     gaps: std::collections::VecDeque<Candle>,
+    stats_from: Option<i64>,
     stats: Arc<Mutex<SourceStats>>,
 }
 
@@ -312,7 +332,9 @@ impl GapCursor {
                         let mut ts = prev.timestamp.saturating_add(self.step);
                         let mut count = 0;
                         while ts < c.timestamp {
-                            if in_ist_session(ts) {
+                            if in_ist_session(ts)
+                                && self.stats_from.map_or(true, |from| ts >= from)
+                            {
                                 count += 1;
                                 if self.policy == GapPolicy::FillFlatInSession {
                                     self.gaps.push_back(Candle {
@@ -410,12 +432,14 @@ impl CsvCursor {
                 row: self.row,
                 message,
             };
+            let mut parsed_ts: Option<i64> = None;
             let parsed = (|| -> Result<Candle, String> {
                 if record.len() != 6 {
                     return Err("expected ts,open,high,low,close,volume".into());
                 }
                 let ts =
                     parse_timestamp(record.get(0).unwrap(), self.tz).map_err(|e| e.to_string())?;
+                parsed_ts = Some(ts);
                 let mut v = [0.0; 5];
                 for (i, x) in record.iter().skip(1).enumerate() {
                     v[i] = x.parse().map_err(|_| format!("invalid number {x:?}"))?;
@@ -446,8 +470,10 @@ impl CsvCursor {
             match parsed {
                 Ok(c) => return Some(Ok((self.symbol.clone(), c))),
                 Err(_msg) if self.skip_bad => {
-                    if let Ok(mut stats) = self.stats.lock() {
-                        *stats.skipped_bad.entry(self.symbol.clone()).or_default() += 1;
+                    if parsed_ts.map_or(true, |ts| self.stats_from.map_or(true, |f| ts >= f)) {
+                        if let Ok(mut stats) = self.stats.lock() {
+                            *stats.skipped_bad.entry(self.symbol.clone()).or_default() += 1;
+                        }
                     }
                     continue;
                 }
@@ -497,6 +523,7 @@ impl ParquetCursor {
                 row: self.row,
                 message,
             };
+            let mut parsed_ts: Option<i64> = None;
             let parsed = (|| -> Result<Candle, String> {
                 let ts = batch
                     .column(self.columns[0])
@@ -523,8 +550,10 @@ impl ParquetCursor {
                 if ts.is_null(i) {
                     return Err("null timestamp is not allowed".into());
                 }
+                let ts_val = ts.value(i);
+                parsed_ts = Some(ts_val);
                 let c = Candle {
-                    timestamp: ts.value(i),
+                    timestamp: ts_val,
                     open: vals[0],
                     high: vals[1],
                     low: vals[2],
@@ -549,8 +578,10 @@ impl ParquetCursor {
             match parsed {
                 Ok(c) => return Some(Ok((self.symbol.clone(), c))),
                 Err(_e) if self.skip_bad => {
-                    if let Ok(mut stats) = self.stats.lock() {
-                        *stats.skipped_bad.entry(self.symbol.clone()).or_default() += 1;
+                    if parsed_ts.map_or(true, |ts| self.stats_from.map_or(true, |f| ts >= f)) {
+                        if let Ok(mut stats) = self.stats.lock() {
+                            *stats.skipped_bad.entry(self.symbol.clone()).or_default() += 1;
+                        }
                     }
                     continue;
                 }
@@ -597,15 +628,17 @@ fn parse_timestamp(s: &str, tz: Option<CsvTimezone>) -> Result<i64, String> {
     local.ok_or_else(|| "ambiguous or invalid local timestamp".into())
 }
 
-impl CandleSource for FileSource {
-    fn open(
+impl FileSource {
+    fn open_inner(
         &self,
         symbols: &[Symbol],
         tf: Timeframe,
         range: DateRange,
+        stats_from: Option<i64>,
     ) -> Result<CandleStream, SourceError> {
-        if let Ok(mut stats) = self.stats.lock() {
-            *stats = SourceStats::default();
+        let stream_stats = Arc::new(Mutex::new(SourceStats::default()));
+        if let Ok(mut latest) = self.latest_stats.lock() {
+            *latest = Some(stream_stats.clone());
         }
         let tz = match self.csv_tz.as_deref() {
             None => None,
@@ -620,17 +653,9 @@ impl CandleSource for FileSource {
         };
         let mut cursors: Vec<GapCursor> = Vec::new();
         for s in symbols {
-            let csv = self.dir.join(format!("{s}.csv"));
-            let pq = self.dir.join(format!("{s}.parquet"));
-            let path = if csv.exists() {
-                csv
-            } else if pq.exists() {
-                pq
-            } else if symbols.len() == 1 && self.dir.is_file() {
-                self.dir.clone()
-            } else {
-                return Err(SourceError::Other(format!("missing data file for {s}")));
-            };
+            let path = self
+                .resolve_symbol_path(symbols.len(), s)
+                .ok_or_else(|| SourceError::Other(format!("missing data file for {s}")))?;
             let inner = if path
                 .extension()
                 .and_then(|x| x.to_str())
@@ -663,7 +688,8 @@ impl CandleSource for FileSource {
                     columns,
                     previous: None,
                     skip_bad: self.skip_bad,
-                    stats: self.stats.clone(),
+                    stats_from,
+                    stats: stream_stats.clone(),
                 })
             } else {
                 DataCursor::Csv(CsvCursor {
@@ -676,7 +702,8 @@ impl CandleSource for FileSource {
                     previous: None,
                     tz,
                     skip_bad: self.skip_bad,
-                    stats: self.stats.clone(),
+                    stats_from,
+                    stats: stream_stats.clone(),
                 })
             };
             cursors.push(GapCursor {
@@ -687,7 +714,8 @@ impl CandleSource for FileSource {
                 pending: None,
                 previous: None,
                 gaps: Default::default(),
-                stats: self.stats.clone(),
+                stats_from,
+                stats: stream_stats.clone(),
             });
         }
         let mut heap: BinaryHeap<Reverse<(i64, Symbol, usize)>> = BinaryHeap::new();
@@ -708,19 +736,32 @@ impl CandleSource for FileSource {
             if range.from.map_or(true, |x| ts >= x) {
                 out = Some(Ok((s, c)));
             }
-            match cursors[i].next() {
-                Some(Ok((ns, nc))) => {
-                    heads[i] = Some(nc);
-                    heap.push(Reverse((nc.timestamp, ns, i)))
+            if range.to.map_or(true, |x| ts < x) {
+                match cursors[i].next() {
+                    Some(Ok((ns, nc))) => {
+                        heads[i] = Some(nc);
+                        heap.push(Reverse((nc.timestamp, ns, i)))
+                    }
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => {}
                 }
-                Some(Err(e)) => return Some(Err(e)),
-                None => {}
             }
             if out.is_some() {
                 return out;
             }
         });
         Ok(Box::new(iter))
+    }
+}
+
+impl CandleSource for FileSource {
+    fn open(
+        &self,
+        symbols: &[Symbol],
+        tf: Timeframe,
+        range: DateRange,
+    ) -> Result<CandleStream, SourceError> {
+        self.open_inner(symbols, tf, range, range.from)
     }
 
     fn open_with_warmup(
@@ -733,13 +774,14 @@ impl CandleSource for FileSource {
         if warmup_bars == 0 || range.from.is_none() {
             return self.open(symbols, tf, range);
         }
-        let stream = self.open(
+        let stream = self.open_inner(
             symbols,
             tf,
             DateRange {
                 from: None,
                 to: range.to,
             },
+            range.from,
         )?;
         Ok(limit_to_warmup_window(stream, range.from, warmup_bars))
     }
@@ -758,18 +800,19 @@ impl CandleSource for FileSource {
         );
         for s in symbols {
             hash_feed(&mut h, s.as_bytes());
-            if self.dir.is_file() && symbols.len() == 1 {
-                hash_file(&mut h, &self.dir);
-            } else {
-                for ext in ["csv", "parquet"] {
-                    hash_file(&mut h, &self.dir.join(format!("{s}.{ext}")));
-                }
+            if let Some(path) = self.resolve_symbol_path(symbols.len(), s) {
+                hash_file(&mut h, &path);
             }
         }
         Fingerprint(format!("fnv1a64:{h:016x}"))
     }
 
     fn stats(&self) -> SourceStats {
+        if let Ok(latest) = self.latest_stats.lock() {
+            if let Some(active) = latest.as_ref() {
+                return active.lock().map(|x| x.clone()).unwrap_or_default();
+            }
+        }
         self.stats.lock().map(|x| x.clone()).unwrap_or_default()
     }
 }
