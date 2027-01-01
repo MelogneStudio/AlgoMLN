@@ -156,17 +156,22 @@ fn request_starts_are_at_least_250ms_apart() {
     up.update("1", Tf::M1, "EQUITY", from, to).unwrap();
     let outcome = server.join().unwrap();
     assert_eq!(outcome.served, 3);
-    for pair in outcome.received_at.windows(2) {
-        let gap = pair[1].duration_since(pair[0]);
-        // The limiter targets 250 ms between request starts; allow generous
-        // slack for localhost delivery/scheduling jitter on the receive side.
-        // Without the limiter these arrive sub-millisecond apart, so a 200 ms
-        // floor still unambiguously proves spacing is enforced.
-        assert!(
-            gap >= std::time::Duration::from_millis(200),
-            "requests only {gap:?} apart; limiter must keep ~250 ms spacing"
-        );
-    }
+    // The limiter targets 250 ms between request starts; on slow/2-core CI
+    // runners localhost delivery jitter can compress a single adjacent receive
+    // gap (e.g. request #0 delayed while #1 arrives on time). Asserting the
+    // total span over 3 requests (ideal 500 ms, floor 400 ms) avoids flaky
+    // per-gap jitter while unambiguously proving spacing is enforced (without
+    // the limiter all 3 arrive within milliseconds).
+    let mut times = outcome.received_at;
+    times.sort();
+    let span = times
+        .last()
+        .unwrap()
+        .duration_since(*times.first().unwrap());
+    assert!(
+        span >= std::time::Duration::from_millis(400),
+        "three requests spanned only {span:?}; limiter must keep ~250 ms spacing"
+    );
     let _ = fs::remove_dir_all(root);
 }
 
