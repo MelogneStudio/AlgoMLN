@@ -77,7 +77,7 @@ pub fn run(
     requested: Option<Vec<Symbol>>,
 ) -> Result<RunResult, SimError> {
     let symbols = validate_config_and_symbols(program, &config, requested)?;
-    run_internal(program, source, config, symbols, None, None)
+    run_internal(program, source, config, symbols, None, None, None)
 }
 
 /// Precompute each symbol's frames in parallel, then replay through the same
@@ -90,6 +90,7 @@ pub fn run_precomputed(
     requested: Option<Vec<Symbol>>,
 ) -> Result<RunResult, SimError> {
     let symbols = validate_config_and_symbols(program, &config, requested)?;
+    let t_load_start = std::time::Instant::now();
     let stream = source.open_with_warmup(
         &symbols,
         config.timeframe,
@@ -104,6 +105,8 @@ pub fn run_precomputed(
         series.entry(s.clone()).or_default().push(c);
         merged.push((s, c));
     }
+    let pre_load_time = t_load_start.elapsed();
+    let t_engine_start = std::time::Instant::now();
     let computed: Vec<Result<(Symbol, Vec<LevelFrame>), crate::engine::EngineError>> = symbols
         .par_iter()
         .map(|s| {
@@ -119,8 +122,17 @@ pub fn run_precomputed(
             frames.insert((s.clone(), frame.candle_ts), frame);
         }
     }
+    let pre_engine_time = t_engine_start.elapsed();
     let preloaded: CandleStream = Box::new(merged.into_iter().map(Ok));
-    run_internal(program, source, config, symbols, Some(preloaded), Some(frames))
+    run_internal(
+        program,
+        source,
+        config,
+        symbols,
+        Some(preloaded),
+        Some(frames),
+        Some((pre_load_time, pre_engine_time)),
+    )
 }
 
 fn validate_config_and_symbols(
@@ -188,13 +200,15 @@ fn run_internal(
     symbols: Vec<Symbol>,
     preloaded: Option<CandleStream>,
     mut precomputed: Option<HashMap<(Symbol, i64), LevelFrame>>,
+    precomputed_timings: Option<(std::time::Duration, std::time::Duration)>,
 ) -> Result<RunResult, SimError> {
     let fp = source.fingerprint(&symbols, config.timeframe, config.range);
     if std::env::var_os("ALGOMLN_BENCHMARK").is_none() {
         eprintln!("source fingerprint: {}", fp.0);
     }
-    let mut load_time = std::time::Duration::ZERO;
-    let mut engine_time = std::time::Duration::ZERO;
+    let has_precomputed_timings = precomputed_timings.is_some();
+    let (mut load_time, mut engine_time) =
+        precomputed_timings.unwrap_or((std::time::Duration::ZERO, std::time::Duration::ZERO));
     let mut trader_time = std::time::Duration::ZERO;
 
     let t_load_start = std::time::Instant::now();
@@ -209,7 +223,9 @@ fn run_internal(
         )?;
         limit_to_warmup_window(s, config.range.from, config.warmup_bars)
     };
-    load_time += t_load_start.elapsed();
+    if !has_precomputed_timings {
+        load_time += t_load_start.elapsed();
+    }
 
     let t_trader_init = std::time::Instant::now();
     let mut engines: BTreeMap<Symbol, Engine> = symbols
@@ -338,7 +354,9 @@ fn run_internal(
             };
             frames_vec.push((s, c, frame));
         }
-        *engine_time += t_eng.elapsed();
+        if !has_precomputed_timings {
+            *engine_time += t_eng.elapsed();
+        }
 
         let t_trader_tail = std::time::Instant::now();
         for (s, c, frame) in frames_vec {
@@ -463,22 +481,11 @@ fn run_internal(
         *trader_time += t_trader_tail.elapsed();
         Ok(())
     };
-    const LOAD_SAMPLE_INTERVAL: u64 = 64;
-    let mut load_sample_time = std::time::Duration::ZERO;
-    let mut load_sample_count = 0u64;
-    let mut total_loaded_items = 0u64;
+    let t_stream_start = std::time::Instant::now();
+    let eng_before = engine_time;
+    let trader_before = trader_time;
     loop {
-        let next_item = if total_loaded_items % LOAD_SAMPLE_INTERVAL == 0 {
-            let t_load = std::time::Instant::now();
-            let item = stream.next();
-            load_sample_time += t_load.elapsed();
-            load_sample_count += 1;
-            item
-        } else {
-            stream.next()
-        };
-        total_loaded_items += 1;
-        let Some(item) = next_item else {
+        let Some(item) = stream.next() else {
             break;
         };
         let (s, c) = item?;
@@ -513,9 +520,6 @@ fn run_internal(
         }
         candles.insert(s, c);
     }
-    if load_sample_count > 0 {
-        load_time += load_sample_time.mul_f64(total_loaded_items as f64 / load_sample_count as f64);
-    }
     if let Some(ts) = current_ts {
         process(
             ts,
@@ -536,6 +540,11 @@ fn run_internal(
             &mut engine_time,
             &mut trader_time,
         )?;
+    }
+    if !has_precomputed_timings {
+        let loop_elapsed = t_stream_start.elapsed();
+        let proc_elapsed = (engine_time - eng_before) + (trader_time - trader_before);
+        load_time += loop_elapsed.saturating_sub(proc_elapsed);
     }
     let t_trader_end = std::time::Instant::now();
     if config.debug_invariants || cfg!(test) {

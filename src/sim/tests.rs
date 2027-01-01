@@ -1214,3 +1214,12 @@ use crate::{
         assert_eq!(r.open_positions[0].avg_entry_paise, 10_000);
         assert_eq!(r.open_positions[0].unrealized_paise, 500);
     }
+
+    #[test]
+    fn run_precomputed_reports_stage_timings_from_actual_load_and_engine() {
+        let p = crate::compile("TRADE_IN A\nWHEN sma(5) > 0\nBUY 1\n").unwrap();
+        let src = MemorySource((1..=200).map(|i| ("A".into(), candle(i, 10.0, 10.0))).collect());
+        let r = run_precomputed(&p, &src, config(), None).unwrap();
+        assert!(r.timings.load_merge > std::time::Duration::ZERO);
+        assert!(r.timings.engine_indicators > std::time::Duration::ZERO);
+    }
