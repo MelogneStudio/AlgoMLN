@@ -54,7 +54,7 @@ pub fn chunk_dates_limited(
     out
 }
 
-pub fn last_complete_bar(now: i64, tf: Tf, _session_end: i64, margin: i64) -> i64 {
+pub fn last_complete_bar(now: i64, tf: Tf, session_end: i64, margin: i64) -> i64 {
     let step = tf.seconds();
     let local = DateTime::<Utc>::from_timestamp(now, 0)
         .unwrap_or(DateTime::UNIX_EPOCH)
@@ -81,8 +81,20 @@ pub fn last_complete_bar(now: i64, tf: Tf, _session_end: i64, margin: i64) -> i6
             .unwrap()
             .timestamp();
     }
-    let last = now - margin - step;
-    last - last.rem_euclid(step)
+    let open = local
+        .date_naive()
+        .and_hms_opt(9, 15, 0)
+        .unwrap()
+        .and_local_timezone(Kolkata)
+        .single()
+        .unwrap()
+        .timestamp();
+    let mut effective_now = now - margin;
+    if session_end > 0 {
+        effective_now = effective_now.min(session_end);
+    }
+    let last = effective_now - step;
+    last - (last - open).rem_euclid(step)
 }
 
 pub fn complete_intraday(
@@ -191,4 +203,35 @@ pub fn check_overlap(old: &[Bar], new: &[Bar]) -> (&'static str, Vec<i64>) {
         return ("corporate_action", diffs);
     }
     ("revised", diffs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ist(d: NaiveDate, h: u32, m: u32, s: u32) -> i64 {
+        d.and_hms_opt(h, m, s)
+            .unwrap()
+            .and_local_timezone(Kolkata)
+            .single()
+            .unwrap()
+            .timestamp()
+    }
+
+    #[test]
+    fn last_complete_bar_aligns_m60_and_m25_to_ist_open_and_clamps_session_end() {
+        let d = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        assert_eq!(
+            last_complete_bar(ist(d, 11, 20, 0), Tf::M60, 0, 0),
+            ist(d, 10, 15, 0)
+        );
+        assert_eq!(
+            last_complete_bar(ist(d, 10, 10, 0), Tf::M25, 0, 0),
+            ist(d, 9, 40, 0)
+        );
+        assert_eq!(
+            last_complete_bar(ist(d, 16, 0, 0), Tf::M1, ist(d, 15, 30, 0), 0),
+            ist(d, 15, 29, 0)
+        );
+    }
 }
