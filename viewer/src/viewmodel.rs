@@ -171,10 +171,21 @@ impl BacktestViewModel {
             let ord = match sort_by {
                 SymbolSortBy::Name => a.symbol.cmp(&b.symbol),
                 SymbolSortBy::Trades => a.trade_count.cmp(&b.trade_count),
-                SymbolSortBy::Pnl => a
-                    .net_pnl
-                    .partial_cmp(&b.net_pnl)
-                    .unwrap_or(std::cmp::Ordering::Equal),
+                SymbolSortBy::Pnl => {
+                    return match (a.net_pnl.is_nan(), b.net_pnl.is_nan()) {
+                        (true, true) => a.symbol.cmp(&b.symbol),
+                        (true, false) => std::cmp::Ordering::Greater,
+                        (false, true) => std::cmp::Ordering::Less,
+                        (false, false) => {
+                            let ord = a.net_pnl.total_cmp(&b.net_pnl);
+                            let directed = match order {
+                                SortOrder::Ascending => ord,
+                                SortOrder::Descending => ord.reverse(),
+                            };
+                            directed.then_with(|| a.symbol.cmp(&b.symbol))
+                        }
+                    };
+                }
             };
             let directed = match order {
                 SortOrder::Ascending => ord,
@@ -454,5 +465,88 @@ fn make_trade_marker(
                 },
             ],
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::candles::CandleLoadError;
+    use crate::loader::RunManifest;
+    use algomln::sim::{DateRange, Timeframe};
+
+    struct NoopLoader;
+
+    impl CandleLoader for NoopLoader {
+        fn load_symbol_candles(
+            &self,
+            _symbol: &str,
+            _tf: Timeframe,
+            _range: DateRange,
+        ) -> Result<Vec<Candle>, CandleLoadError> {
+            Err(CandleLoadError::Unavailable("unused".to_string()))
+        }
+    }
+
+    fn make_trade(symbol: &str, net_pnl: f64) -> TradeRecord {
+        TradeRecord {
+            symbol: symbol.to_string(),
+            entry_ts: 1,
+            exit_ts: 2,
+            qty: 1,
+            avg_entry: 100.0,
+            avg_entry_paise: 10_000,
+            avg_exit: 100.0,
+            avg_exit_paise: 10_000,
+            fees: 0.0,
+            fees_paise: 0,
+            net_pnl,
+            net_pnl_paise: 0,
+            exit_reason: "Rule".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_symbols_filtered_handles_nan_pnl_with_total_order() {
+        let run = RunData {
+            manifest: RunManifest {
+                symbols: vec![
+                    "NAN_B".to_string(),
+                    "POS".to_string(),
+                    "NEG".to_string(),
+                    "NAN_A".to_string(),
+                    "INF".to_string(),
+                ],
+                timeframe: Timeframe::M1,
+                range: DateRange::default(),
+                initial_cash: Some(100_000.0),
+            },
+            metrics: RunMetrics::default(),
+            equity: Vec::new(),
+            trades: vec![
+                make_trade("NAN_B", f64::NAN),
+                make_trade("POS", 10.0),
+                make_trade("NEG", -5.0),
+                make_trade("NAN_A", f64::NAN),
+                make_trade("INF", f64::INFINITY),
+            ],
+            fills: Vec::new(),
+            open_positions: Vec::new(),
+        };
+        let vm = BacktestViewModel::new(run, Arc::new(NoopLoader));
+
+        let asc: Vec<String> = vm
+            .symbols_filtered("", SymbolSortBy::Pnl, SortOrder::Ascending)
+            .into_iter()
+            .map(|s| s.symbol)
+            .collect();
+        assert_eq!(asc, vec!["NEG", "POS", "INF", "NAN_A", "NAN_B"]);
+
+        let desc: Vec<String> = vm
+            .symbols_filtered("", SymbolSortBy::Pnl, SortOrder::Descending)
+            .into_iter()
+            .map(|s| s.symbol)
+            .collect();
+        assert_eq!(desc, vec!["INF", "POS", "NEG", "NAN_A", "NAN_B"]);
     }
 }
