@@ -1,5 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/AlgoMLN-white.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/AlgoMLN-black.svg">
   <img src=".github/AlgoMLN-black.svg" alt="AlgoMLN">
 </picture>
 
