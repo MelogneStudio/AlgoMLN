@@ -362,6 +362,7 @@ fn handle_message<W: Write>(
                     .and_then(|v| v.as_str())
                 {
                     docs.remove(uri);
+                    publish_diags(writer, uri, &[])?;
                 }
             }
             "textDocument/hover" => {
@@ -612,8 +613,15 @@ mod tests {
         });
         assert!(handle_message(&open_msg, &mut docs, &mut out, &reg, &cfg).unwrap());
         assert!(docs.contains_key("file:///a.mln"));
+        out.clear();
         assert!(handle_message(&close_msg, &mut docs, &mut out, &reg, &cfg).unwrap());
         assert!(!docs.contains_key("file:///a.mln"));
+        let cleared = String::from_utf8(out).unwrap();
+        assert!(
+            cleared.contains("textDocument/publishDiagnostics")
+                && cleared.contains("\"diagnostics\":[]"),
+            "expected empty diagnostics on didClose, got {cleared}"
+        );
     }
 
     #[test]
