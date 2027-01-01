@@ -391,7 +391,7 @@ impl Updater {
                             let shapes = session_shapes(&staged);
                             for (d, (f, l, n)) in shapes {
                                 tx.execute(
-                                    "INSERT INTO coverage VALUES(?1,?2,?3,'data')",
+                                    "INSERT OR IGNORE INTO coverage VALUES(?1,?2,?3,'data')",
                                     params![
                                         sid,
                                         local_midnight(d),
@@ -449,7 +449,7 @@ impl Updater {
                     }
                     for (d, (f, l, n)) in shapes {
                         tx.execute(
-                            "INSERT INTO coverage VALUES(?1,?2,?3,'data')",
+                            "INSERT OR IGNORE INTO coverage VALUES(?1,?2,?3,'data')",
                             params![
                                 sid,
                                 local_midnight(d),

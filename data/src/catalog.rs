@@ -35,7 +35,7 @@ impl Catalog {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         let _ = conn.execute_batch("PRAGMA busy_timeout = 30000;");
-        let schema_sql = "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS instruments(security_id TEXT PRIMARY KEY,symbol TEXT NOT NULL UNIQUE,segment TEXT NOT NULL,lot_size INTEGER NOT NULL,tick_size_paise INTEGER NOT NULL,instrument TEXT NOT NULL DEFAULT 'EQUITY',is_fno INTEGER NOT NULL DEFAULT 0,refreshed_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS series(id INTEGER PRIMARY KEY,security_id TEXT NOT NULL,tf TEXT NOT NULL,first_ts INTEGER,last_ts INTEGER,rows INTEGER NOT NULL DEFAULT 0,needs_refresh INTEGER NOT NULL DEFAULT 0,UNIQUE(security_id,tf)); CREATE TABLE IF NOT EXISTS partitions(series_id INTEGER NOT NULL,path TEXT NOT NULL,first_ts INTEGER NOT NULL,last_ts INTEGER NOT NULL,rows INTEGER NOT NULL,checksum TEXT NOT NULL,PRIMARY KEY(series_id,path)); CREATE TABLE IF NOT EXISTS coverage(series_id INTEGER NOT NULL,start_ts INTEGER NOT NULL,end_ts INTEGER NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('data','confirmed_empty'))); CREATE TABLE IF NOT EXISTS sessions(series_id INTEGER NOT NULL,date TEXT NOT NULL,first_ts INTEGER NOT NULL,last_ts INTEGER NOT NULL,bars INTEGER NOT NULL,PRIMARY KEY(series_id,date)); CREATE TABLE IF NOT EXISTS quality(id INTEGER PRIMARY KEY,series_id INTEGER,kind TEXT NOT NULL,ts INTEGER,detail TEXT NOT NULL); CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY,started INTEGER NOT NULL,finished INTEGER,requests INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL); CREATE TABLE IF NOT EXISTS budget(day TEXT PRIMARY KEY,requests INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS trading_calendar(date TEXT PRIMARY KEY,is_trading INTEGER NOT NULL,source TEXT NOT NULL); CREATE TABLE IF NOT EXISTS failures(security_id TEXT NOT NULL,tf TEXT,from_date TEXT,to_date TEXT,error_code TEXT,attempts INTEGER,next_retry TEXT,PRIMARY KEY(security_id,tf,from_date,to_date)); CREATE INDEX IF NOT EXISTS idx_partitions_range ON partitions(series_id, first_ts, last_ts); CREATE INDEX IF NOT EXISTS idx_coverage_range ON coverage(series_id, start_ts, end_ts); CREATE INDEX IF NOT EXISTS idx_quality_series ON quality(series_id, kind);";
+        let schema_sql = "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS instruments(security_id TEXT PRIMARY KEY,symbol TEXT NOT NULL UNIQUE,segment TEXT NOT NULL,lot_size INTEGER NOT NULL,tick_size_paise INTEGER NOT NULL,instrument TEXT NOT NULL DEFAULT 'EQUITY',is_fno INTEGER NOT NULL DEFAULT 0,refreshed_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS series(id INTEGER PRIMARY KEY,security_id TEXT NOT NULL,tf TEXT NOT NULL,first_ts INTEGER,last_ts INTEGER,rows INTEGER NOT NULL DEFAULT 0,needs_refresh INTEGER NOT NULL DEFAULT 0,UNIQUE(security_id,tf)); CREATE TABLE IF NOT EXISTS partitions(series_id INTEGER NOT NULL,path TEXT NOT NULL,first_ts INTEGER NOT NULL,last_ts INTEGER NOT NULL,rows INTEGER NOT NULL,checksum TEXT NOT NULL,PRIMARY KEY(series_id,path)); CREATE TABLE IF NOT EXISTS coverage(series_id INTEGER NOT NULL,start_ts INTEGER NOT NULL,end_ts INTEGER NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('data','confirmed_empty'))); CREATE TABLE IF NOT EXISTS sessions(series_id INTEGER NOT NULL,date TEXT NOT NULL,first_ts INTEGER NOT NULL,last_ts INTEGER NOT NULL,bars INTEGER NOT NULL,PRIMARY KEY(series_id,date)); CREATE TABLE IF NOT EXISTS quality(id INTEGER PRIMARY KEY,series_id INTEGER,kind TEXT NOT NULL,ts INTEGER,detail TEXT NOT NULL); CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY,started INTEGER NOT NULL,finished INTEGER,requests INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL); CREATE TABLE IF NOT EXISTS budget(day TEXT PRIMARY KEY,requests INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS trading_calendar(date TEXT PRIMARY KEY,is_trading INTEGER NOT NULL,source TEXT NOT NULL); CREATE TABLE IF NOT EXISTS failures(security_id TEXT NOT NULL,tf TEXT,from_date TEXT,to_date TEXT,error_code TEXT,attempts INTEGER,next_retry TEXT,PRIMARY KEY(security_id,tf,from_date,to_date)); CREATE INDEX IF NOT EXISTS idx_partitions_range ON partitions(series_id, first_ts, last_ts); CREATE INDEX IF NOT EXISTS idx_coverage_range ON coverage(series_id, start_ts, end_ts); CREATE INDEX IF NOT EXISTS idx_quality_series ON quality(series_id, kind); DELETE FROM coverage WHERE rowid NOT IN (SELECT MIN(rowid) FROM coverage GROUP BY series_id, start_ts, end_ts, kind); CREATE UNIQUE INDEX IF NOT EXISTS idx_coverage_unique ON coverage(series_id, start_ts, end_ts, kind);";
         let mut retries = 0;
         loop {
             match conn.execute_batch(schema_sql) {
@@ -61,40 +61,91 @@ impl Catalog {
             )));
         }
         if version < 2 {
-            let (has_instrument, has_is_fno): (bool, bool) = {
-                let mut q = conn.prepare("PRAGMA table_info(instruments)")?;
-                let names = q
-                    .query_map([], |r| r.get::<_, String>(1))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                (
-                    names.iter().any(|x| x == "instrument"),
-                    names.iter().any(|x| x == "is_fno"),
-                )
-            };
-            if !has_instrument {
-                let _ = conn.execute(
-                    "ALTER TABLE instruments ADD COLUMN instrument TEXT NOT NULL DEFAULT 'EQUITY'",
-                    [],
-                );
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let mig = (|| -> Result<(), DataError> {
+                let (has_instrument, has_is_fno): (bool, bool) = {
+                    let mut q = conn.prepare("PRAGMA table_info(instruments)")?;
+                    let names = q
+                        .query_map([], |r| r.get::<_, String>(1))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    (
+                        names.iter().any(|x| x == "instrument"),
+                        names.iter().any(|x| x == "is_fno"),
+                    )
+                };
+                if !has_instrument {
+                    if let Err(e) = conn.execute(
+                        "ALTER TABLE instruments ADD COLUMN instrument TEXT NOT NULL DEFAULT 'EQUITY'",
+                        [],
+                    ) {
+                        if !e.to_string().to_ascii_lowercase().contains("duplicate column") {
+                            return Err(e.into());
+                        }
+                    }
+                }
+                if !has_is_fno {
+                    if let Err(e) = conn.execute(
+                        "ALTER TABLE instruments ADD COLUMN is_fno INTEGER NOT NULL DEFAULT 0",
+                        [],
+                    ) {
+                        if !e.to_string().to_ascii_lowercase().contains("duplicate column") {
+                            return Err(e.into());
+                        }
+                    }
+                }
+                conn.execute_batch("PRAGMA user_version=2;")?;
+                Ok(())
+            })();
+            match mig {
+                Ok(()) => {
+                    if let Err(e) = conn.execute_batch("COMMIT") {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err(e.into());
+                    }
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
             }
-            if !has_is_fno {
-                let _ = conn.execute(
-                    "ALTER TABLE instruments ADD COLUMN is_fno INTEGER NOT NULL DEFAULT 0",
-                    [],
-                );
-            }
-            let _ = conn.execute_batch("PRAGMA user_version=2;");
         }
         Ok(Self { conn })
     }
 
     pub fn refresh_instruments(&mut self, rows: &[Scrip], at: i64) -> Result<(), DataError> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for x in rows {
-            tx.execute(
-                "DELETE FROM instruments WHERE symbol=?1 AND security_id!=?2",
+            let conflict_id: Option<String> = match tx.query_row(
+                "SELECT security_id FROM instruments WHERE symbol=?1 AND security_id!=?2",
                 params![x.symbol, x.security_id],
-            )?;
+                |r| r.get(0),
+            ) {
+                Ok(id) => Some(id),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e.into()),
+            };
+            if let Some(old_id) = conflict_id {
+                let has_series: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM series WHERE security_id=?1)",
+                    [&old_id],
+                    |r| r.get(0),
+                )?;
+                if has_series {
+                    // Preserve referenced instrument row so historical series remain visible.
+                    let archived_symbol = format!("{}__LEGACY_{old_id}", x.symbol);
+                    tx.execute(
+                        "UPDATE instruments SET symbol=?1 WHERE security_id=?2",
+                        params![archived_symbol, old_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM instruments WHERE security_id=?1",
+                        [&old_id],
+                    )?;
+                }
+            }
             tx.execute(
                 "INSERT INTO instruments(security_id,symbol,segment,lot_size,tick_size_paise,instrument,is_fno,refreshed_at) \
                  VALUES(?1,?2,'NSE_EQ',?3,?4,?5,?6,?7) \
@@ -143,7 +194,12 @@ impl Catalog {
                 [s.trim().to_ascii_uppercase()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .map_err(|_| DataError::Invalid(format!("unknown symbol {}", s)))
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    DataError::Invalid(format!("unknown symbol {}", s))
+                }
+                other => DataError::Db(other),
+            })
     }
 
     pub fn resolve_full(&self, s: &str) -> Result<crate::indices::ResolvedSymbol, DataError> {
@@ -159,7 +215,12 @@ impl Catalog {
                     is_fno: r.get::<_, i64>(4)? != 0,
                 }),
             )
-            .map_err(|_| DataError::Invalid(format!("unknown symbol {}", s)))
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    DataError::Invalid(format!("unknown symbol {}", s))
+                }
+                other => DataError::Db(other),
+            })
     }
 
     pub fn series_for_import(&self, id: &str, tf: Tf) -> Result<i64, DataError> {
@@ -336,21 +397,55 @@ impl Catalog {
         Ok(None)
     }
 
-    pub fn bars_before_ts(&self, sid: i64, from_date: NaiveDate, cutoff_ts: i64) -> Result<usize, DataError> {
-        let session_count: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(bars), 0) FROM sessions WHERE series_id=?1 AND date>=?2 AND first_ts < ?3",
+    pub fn bars_before_ts(
+        &self,
+        sid: i64,
+        from_date: NaiveDate,
+        cutoff_ts: i64,
+    ) -> Result<usize, DataError> {
+        let from_ts = local_midnight(from_date);
+        let session_total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(bars), 0) FROM sessions WHERE series_id=?1 AND date>=?2 AND last_ts < ?3",
             params![sid, from_date.to_string(), cutoff_ts],
             |r| r.get(0),
         )?;
-        if session_count > 0 {
-            return Ok(session_count as usize);
-        }
-        let partition_count: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(rows), 0) FROM partitions WHERE series_id=?1 AND first_ts < ?2",
-            params![sid, cutoff_ts],
+        let straddling_sessions: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE series_id=?1 AND date>=?2 AND first_ts < ?3 AND last_ts >= ?3",
+            params![sid, from_date.to_string(), cutoff_ts],
             |r| r.get(0),
         )?;
-        Ok(partition_count as usize)
+        if straddling_sessions == 0 && session_total > 0 {
+            return Ok(session_total as usize);
+        }
+        // If a session straddles `cutoff_ts` (or no session rows exist), count only bars
+        // strictly in `[from_ts, cutoff_ts)` from overlapping partitions (using DB path if
+        // readable from `db_path` parent, else fall back to completed sessions count).
+        if let Some(root) = self.conn.path().and_then(|p| Path::new(p).parent()) {
+            let mut q = self.conn.prepare(
+                "SELECT path FROM partitions WHERE series_id=?1 AND last_ts >= ?2 AND first_ts < ?3",
+            )?;
+            let paths = q
+                .query_map(params![sid, from_ts, cutoff_ts], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut exact = 0usize;
+            let mut all_readable = !paths.is_empty();
+            for rel in paths {
+                let p = root.join(rel.replace('\\', "/"));
+                if let Ok(bars) = crate::store::read_bars(&p) {
+                    exact += bars
+                        .iter()
+                        .filter(|b| b.ts >= from_ts && b.ts < cutoff_ts)
+                        .count();
+                } else {
+                    all_readable = false;
+                    break;
+                }
+            }
+            if all_readable {
+                return Ok(exact);
+            }
+        }
+        Ok(session_total as usize)
     }
 
     pub fn has_coverage(&self, id: &str, tf: Tf, from: i64, to: i64) -> Result<bool, DataError> {
@@ -1009,6 +1104,134 @@ mod tests {
             .unwrap();
         assert_eq!(cov_rows_after, 2);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_instruments_preserves_referenced_old_security_id() {
+        let dir = temp_dir("refresh_preserve_ref");
+        let db_path = dir.join("catalog.sqlite");
+        let mut cat = Catalog::open(&db_path).unwrap();
+        cat.refresh_instruments(
+            &[Scrip {
+                security_id: "100".into(),
+                symbol: "ACME".into(),
+                lot_size: 1,
+                tick_size_paise: 5,
+                instrument: "EQUITY".into(),
+                is_fno: false,
+            }],
+            1,
+        )
+        .unwrap();
+        let sid = cat.ensure_series("100", Tf::D1).unwrap();
+        assert!(sid > 0);
+        // Reassign symbol ACME to security_id 200; old id 100 has series so must be preserved.
+        cat.refresh_instruments(
+            &[Scrip {
+                security_id: "200".into(),
+                symbol: "ACME".into(),
+                lot_size: 1,
+                tick_size_paise: 5,
+                instrument: "EQUITY".into(),
+                is_fno: false,
+            }],
+            2,
+        )
+        .unwrap();
+        assert_eq!(cat.resolve("ACME").unwrap().0, "200");
+        let old_exists: bool = cat
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM instruments WHERE security_id='100')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(old_exists, "referenced old security_id must remain in instruments");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bars_before_ts_does_not_overcount_mid_cutoff_session() {
+        let dir = temp_dir("bars_before_cutoff");
+        let db_path = dir.join("catalog.sqlite");
+        let mut cat = Catalog::open(&db_path).unwrap();
+        cat.refresh_instruments(
+            &[Scrip {
+                security_id: "1".into(),
+                symbol: "ABC".into(),
+                lot_size: 1,
+                tick_size_paise: 5,
+                instrument: "EQUITY".into(),
+                is_fno: false,
+            }],
+            0,
+        )
+        .unwrap();
+        let store = Store::new(&dir);
+        let day = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let open = day
+            .and_hms_opt(9, 15, 0)
+            .unwrap()
+            .and_local_timezone(Kolkata)
+            .single()
+            .unwrap()
+            .timestamp();
+        let bars: Vec<Bar> = (0..5)
+            .map(|i| Bar {
+                ts: open + i * 60,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.5,
+                volume: 10.0,
+            })
+            .collect();
+        let parts = store.write_partitions("1", Tf::M1, &bars).unwrap();
+        let sid = cat.ensure_series("1", Tf::M1).unwrap();
+        cat.record_partition_with_bars(sid, &store, &parts[0], &bars)
+            .unwrap();
+        // Cutoff after 2 bars (09:17 IST): must count exactly 2, not all 5.
+        assert_eq!(cat.bars_before_ts(sid, day, open + 120).unwrap(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_distinguishes_db_error_from_unknown_symbol() {
+        let dir = temp_dir("resolve_db_err");
+        let db_path = dir.join("catalog.sqlite");
+        let cat = Catalog::open(&db_path).unwrap();
+        // Unknown symbol -> Invalid.
+        assert!(matches!(cat.resolve("MISSING"), Err(DataError::Invalid(_))));
+        // Dropping table forces SQLite error -> must return DataError::Db, not Invalid.
+        cat.conn.execute_batch("DROP TABLE instruments;").unwrap();
+        assert!(matches!(cat.resolve("MISSING"), Err(DataError::Db(_))));
+        assert!(matches!(cat.resolve_full("MISSING"), Err(DataError::Db(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_deduplicates_legacy_coverage_and_enforces_unique_index() {
+        let dir = temp_dir("coverage_unique");
+        let db_path = dir.join("catalog.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE coverage(series_id INTEGER NOT NULL,start_ts INTEGER NOT NULL,end_ts INTEGER NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('data','confirmed_empty'))); \
+             INSERT INTO coverage VALUES(1,100,200,'data'),(1,100,200,'data');",
+        )
+        .unwrap();
+        drop(conn);
+        let cat = Catalog::open(&db_path).unwrap();
+        let count: i64 = cat
+            .conn
+            .query_row("SELECT COUNT(*) FROM coverage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(cat
+            .conn
+            .execute("INSERT INTO coverage VALUES(1,100,200,'data')", [])
+            .is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
