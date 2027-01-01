@@ -25,15 +25,13 @@ cargo run -p mln-cli -- dump-ir strategy.mln
 cargo deny check
 ```
 
-> **Note:** `viewer/` depends on ChartMelogne crates from crates.io (`chartmelogne-core`, `chartmelogne-render`, `chartmelogne-slint`).
-
 ## Documentation
 
-- [Architecture Map](ARCHITECTURE.md) — All 15 workspace crates, data/execution flows, CI, and invariants.
-- [CLI Reference](docs/CLI_REFERENCE.md) — `algomln run`, `data`, `index`, `chart`, `view`, environment variables, and `dhan-token`.
-- [LangMelogne (`.mln`) Docs](docs/mln/README.md) — Language reference, 43 built-in operators, `mln` CLI & `mln-lsp`, and diagnostics.
-- [Plugin System Docs](docs/plugin/README.md) — Sandboxed WASM host (`algomln-plugin`), capabilities, lifecycle, ABI, and DSL extensions.
-- [Legacy DSL Spec (v0.1)](docs/DSL_SPEC.md) — Grammar and semantic contract for the root `algomln` strategy frontend.
+- [Architecture Map](ARCHITECTURE.md) - Complete repository structure.
+- [CLI Reference](docs/CLI_REFERENCE.md) - Guide to using the AlgoMLN CLI.
+- [LangMelogne (`.mln`) Docs](docs/mln/README.md) - Language reference for the new DSL.
+- [Plugin System Docs](docs/plugin/README.md) - Reference for the Plugin system. [Not yet usable]
+- [Legacy DSL Spec (v0.1)](docs/DSL_SPEC.md) - Language reference for the old DSL.
 
 ## License
 
