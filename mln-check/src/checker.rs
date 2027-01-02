@@ -2589,9 +2589,12 @@ impl<'a> Checker<'a> {
             None => {
                 let saved_scopes = std::mem::take(&mut self.scopes);
                 let saved_declared = std::mem::take(&mut self.local_declared);
+                let saved_record = self.record_def_instances;
+                self.record_def_instances = false;
                 let diags_before = self.diags.len();
                 let ce = self.check_expr(default_expr, self.config.base_clock, None);
                 let had_err = ce.ty == Ty::Error || self.diags.len() > diags_before;
+                self.record_def_instances = saved_record;
                 self.scopes = saved_scopes;
                 self.local_declared = saved_declared;
                 if let Some(entry) = self
@@ -2613,7 +2616,10 @@ impl<'a> Checker<'a> {
 
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_declared = std::mem::take(&mut self.local_declared);
+        let saved_record = self.record_def_instances;
+        self.record_def_instances = false;
         let ce = self.check_expr(default_expr, ambient, None);
+        self.record_def_instances = saved_record;
         self.scopes = saved_scopes;
         self.local_declared = saved_declared;
         ce
@@ -2883,5 +2889,27 @@ exit = false
         let checked = check_default(&parsed.program);
         assert!(checked.is_ok(), "{:?}", checked.diags);
         assert_eq!(checked.program.warmup.max_base_bars_estimate, 39);
+    }
+
+    #[test]
+    fn check_def_default_does_not_record_orphan_or_duplicate_def_instances() {
+        let src = "\
+def h(x) = x + 1
+def unused(x = h(close)) = x
+def used(x = h(close)) = x
+entry = (used() @ 1d) > 0
+exit = false
+";
+        let parsed = parse(src);
+        assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+        let checked = check_default(&parsed.program);
+        assert!(checked.is_ok(), "{:?}", checked.diags);
+        assert_eq!(
+            checked.program.def_instances.len(),
+            1,
+            "expected only the single `used()` instance, got {:?}",
+            checked.program.def_instances
+        );
+        assert_eq!(checked.program.def_instances[0].def_name, "used");
     }
 }
