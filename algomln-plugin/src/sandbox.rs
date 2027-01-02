@@ -40,6 +40,7 @@ pub fn build_engine(cfg: &HostRuntimeConfig) -> Result<Engine, Diagnostic> {
     let mut wcfg = Config::new();
     wcfg.epoch_interruption(true);
     wcfg.cranelift_nan_canonicalization(true);
+    wcfg.wasm_threads(false);
     wcfg.wasm_relaxed_simd(false);
     wcfg.wasm_multi_memory(false);
     wcfg.wasm_memory64(false);
