@@ -213,11 +213,11 @@ impl LiveSource {
     }
 
     pub fn metrics(&self) -> ConnectionMetrics {
-        self.metrics.lock().unwrap().clone()
+        self.metrics.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn dropped_ticks(&self) -> u64 {
-        self.metrics.lock().unwrap().dropped_ticks
+        self.metrics.lock().unwrap_or_else(|e| e.into_inner()).dropped_ticks
     }
 }
 
@@ -266,6 +266,8 @@ async fn run_feed_loop(
     let mut metrics = ConnectionMetrics::new();
     let mut reconnect_attempt: usize = 0;
     let mut seen_code_counts: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
+    let debug_frames = std::env::var("DHAN_FEED_DEBUG_FRAMES")
+        .map_or(false, |v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut recorder = match config.record_path.as_ref() {
         Some(p) => match RecordWriter::open(p) {
             Ok(w) => Some(w),
@@ -483,7 +485,7 @@ async fn run_feed_loop(
                                 }
                             }
 
-                            if !bytes.is_empty() {
+                            if debug_frames && !bytes.is_empty() {
                                 let code = bytes[0];
                                 let count = seen_code_counts.entry(code).or_insert(0);
                                 if *count < 20 {
