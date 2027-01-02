@@ -307,7 +307,16 @@ impl Trader {
                 } else {
                     (0, 0)
                 };
-                let realized = ((p as i128) * (closed_i as i128) - entry_cost - entry_fee - fees as i128)
+                // Prorate fees to closed quantity on over-sells to match sim symbol_pnl_state.
+                let effective_fee = if q > 0 && closed < q {
+                    round_half_even_ratio(fees as i128 * closed as i128, q as i128)
+                } else {
+                    fees as i128
+                };
+                let realized = ((p as i128) * (closed_i as i128)
+                    - entry_cost
+                    - entry_fee
+                    - effective_fee)
                     .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 self.realized_pnl_today_paise =
                     self.realized_pnl_today_paise.saturating_add(realized);
@@ -329,11 +338,11 @@ impl Trader {
                             .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 }
                 if closed_i > 0 {
-                    let proceeds = (closed_i as i128) * (p as i128) - fees as i128;
+                    let proceeds = (closed_i as i128) * (p as i128) - effective_fee;
                     self.cash_paise = (self.cash_paise as i128 + proceeds)
                         .clamp(0, i64::MAX as i128) as i64;
-                } else if fees > 0 {
-                    self.cash_paise = (self.cash_paise as i128 - fees as i128)
+                } else if effective_fee > 0 {
+                    self.cash_paise = (self.cash_paise as i128 - effective_fee)
                         .clamp(0, i64::MAX as i128) as i64;
                 }
             }
@@ -574,14 +583,14 @@ impl Trader {
     }
 
     pub fn net_position(&self, s: &str) -> i64 {
-        let filled = self.positions.get(s).map_or(0, |p| p.filled_qty);
-        let reserved = self
+        let filled = self.positions.get(s).map_or(0, |p| p.filled_qty) as i128;
+        let reserved: i128 = self
             .orders
             .values()
             .filter(|o| o.live() && o.req.symbol == s && o.req.side == Side::Sell)
-            .map(|o| o.remaining() as i64)
-            .sum::<i64>();
-        (filled - reserved).max(0)
+            .map(|o| o.remaining() as i128)
+            .sum();
+        (filled - reserved).clamp(0, i64::MAX as i128) as i64
     }
 
     fn reserved_cash_inner(&self) -> i64 {
@@ -670,6 +679,9 @@ impl Trader {
             })
     }
 
+    /// Resolve a rule's target order size rounded down to `lot_size` (and gated by `min_qty`).
+    /// For sells, `on_frame` additionally clamps the returned target to `net_position` so a
+    /// non-lot remainder left by partial fills can still be exited cleanly.
     pub fn resolve_size(&self, a: &TradeAmount, p: f64, s: &str) -> Option<u64> {
         if !p.is_finite() || p <= 0.0 {
             return None;

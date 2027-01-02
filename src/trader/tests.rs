@@ -1104,3 +1104,36 @@ fn rules_fire_in_declaration_order_not_lex_order() {
         } if rule_id == "rule_10"
     )));
 }
+
+#[test]
+fn net_position_uses_i128_and_oversell_prorates_fees() {
+    let mut t = trader("TRADE_IN ABC\nWHEN close > 1\nBUY 1\n", 100.0);
+    t.apply_fill("ABC", Side::Buy, 2, 1000, 0);
+    // Two huge pending sells would overflow an i64 sum if cast directly.
+    for id in ["s1", "s2"] {
+        t.orders.insert(
+            id.into(),
+            Pending {
+                req: OrderRequest {
+                    client_order_id: id.into(),
+                    symbol: "ABC".into(),
+                    side: Side::Sell,
+                    qty: u64::MAX,
+                    reason: OrderReason::Rule("r".into()),
+                    ref_price: 10.0,
+                    decided_at: 1,
+                },
+                filled: 0,
+                state: OrderState::Submitted,
+                cancel_requested: false,
+            },
+        );
+    }
+    assert_eq!(t.net_position("ABC"), 0);
+    t.orders.clear();
+    // Over-sell 4 shares while holding 2 with 400 paise fee -> prorate 200 paise fee.
+    let cash_before = t.cash_paise();
+    t.apply_fill("ABC", Side::Sell, 4, 1000, 400);
+    assert_eq!(t.cash_paise() - cash_before, 1800);
+    assert_eq!(t.realized_pnl_today_paise(), -200);
+}
