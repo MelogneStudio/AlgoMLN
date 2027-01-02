@@ -2156,12 +2156,18 @@ impl<'a> Checker<'a> {
             .map(|p| (p.name, p.default.is_some()))
             .collect();
         // Support legacy 4-positional-arg `atr(high, low, close, n)` alongside `atr(n, ...)`.
-        let bound = if op.name == "atr"
+        let is_legacy_atr = op.name == "atr"
             && args.len() == 4
             && args.iter().all(|a| a.name.is_none())
-            && matches!(args[3].value, Expr::Num { .. })
-            && !matches!(args[0].value, Expr::Num { .. })
-        {
+            && self
+                .eval_const_expr(&args[3].value)
+                .and_then(|c| c.as_exact_int())
+                .is_some()
+            && self
+                .eval_const_expr(&args[0].value)
+                .and_then(|c| c.as_exact_int())
+                .is_none();
+        let bound = if is_legacy_atr {
             vec![
                 Some(&args[3].value),
                 Some(&args[0].value),
@@ -2624,6 +2630,79 @@ impl<'a> Checker<'a> {
         self.local_declared = saved_declared;
         ce
     }
+
+    fn eval_const_expr(&self, expr: &Expr) -> Option<ConstVal> {
+        match expr {
+            Expr::Num { value, pct, .. } => Some(ConstVal::Dec(*value, *pct)),
+            Expr::Timeframe(tf) => Some(ConstVal::Tf((*tf).into())),
+            Expr::Str(s, _) => Some(ConstVal::Str(s.clone())),
+            Expr::Bool(b, _) => Some(ConstVal::Bool(*b)),
+            Expr::Name(id) => self
+                .scopes
+                .last()
+                .and_then(|s| s.get(&id.name))
+                .or_else(|| self.globals.get(&id.name))
+                .and_then(|b| b.const_val.clone()),
+            Expr::Unary { op, e, .. } => fold_unary(*op, &self.eval_const_expr(e)?),
+            Expr::Binary { op, l, r, .. } => {
+                let cl = self.eval_const_expr(l)?;
+                let cr = self.eval_const_expr(r)?;
+                fold_binary(*op, &cl, &cr)
+            }
+            Expr::Compare { first, rest, .. } => {
+                if rest.is_empty() {
+                    return None;
+                }
+                let mut prev = self.eval_const_expr(first)?;
+                let mut acc = true;
+                for (op, rhs) in rest {
+                    let CompareOp::Builtin(cmp_op) = op else {
+                        return None;
+                    };
+                    let cur = self.eval_const_expr(rhs)?;
+                    let res = fold_compare_pair(*cmp_op, &prev, &cur)?;
+                    acc = acc && res;
+                    prev = cur;
+                }
+                Some(ConstVal::Bool(acc))
+            }
+            Expr::Not(e, _) => fold_not(&self.eval_const_expr(e)?),
+            Expr::And(l, r, _) => {
+                let cl = self.eval_const_expr(l)?;
+                let cr = self.eval_const_expr(r)?;
+                fold_and(&cl, &cr)
+            }
+            Expr::Or(l, r, _) => {
+                let cl = self.eval_const_expr(l)?;
+                let cr = self.eval_const_expr(r)?;
+                fold_or(&cl, &cr)
+            }
+            Expr::IfElse {
+                cond,
+                then,
+                otherwise,
+                ..
+            } => {
+                let ConstVal::Bool(b) = self.eval_const_expr(cond)? else {
+                    return None;
+                };
+                let vt = self.eval_const_expr(then)?;
+                let vo = self.eval_const_expr(otherwise)?;
+                if std::mem::discriminant(&vt) != std::mem::discriminant(&vo) {
+                    return None;
+                }
+                Some(if b { vt } else { vo })
+            }
+            Expr::Index { base, index, .. } => {
+                let k = self.eval_const_expr(index)?.as_exact_int()?;
+                if k < 0 {
+                    return None;
+                }
+                self.eval_const_expr(base)
+            }
+            _ => None,
+        }
+    }
 }
 
 fn collect_calls_in_expr(root: &Expr, out: &mut Vec<(String, Span)>) {
@@ -2911,5 +2990,21 @@ exit = false
             checked.program.def_instances
         );
         assert_eq!(checked.program.def_instances[0].def_name, "used");
+    }
+
+    #[test]
+    fn legacy_four_arg_atr_accepts_const_expressions() {
+        let src = "\
+n = 10 + 4
+a = atr(high, low, close, n)
+b = atr(high, low, close, 7 * 2)
+entry = a > b
+exit = false
+";
+        let parsed = parse(src);
+        assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+        let checked = check_default(&parsed.program);
+        assert!(checked.is_ok(), "{:?}", checked.diags);
+        assert_eq!(checked.program.warmup.max_base_bars_estimate, 14);
     }
 }

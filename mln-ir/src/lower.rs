@@ -762,12 +762,19 @@ impl<'a> Lowerer<'a> {
         ambient: Tf,
     ) -> Result<IrValue, IrError> {
         let param_names: Vec<&str> = op.params.iter().map(|p| p.name).collect();
-        let bound = if op.name == "atr"
+        // Support legacy 4-positional-arg `atr(high, low, close, n)` alongside `atr(n, ...)`.
+        let is_legacy_atr = op.name == "atr"
             && args.len() == 4
             && args.iter().all(|a| a.name.is_none())
-            && matches!(args[3].value, Expr::Num { .. })
-            && !matches!(args[0].value, Expr::Num { .. })
-        {
+            && self
+                .eval_const_only(&args[3].value)?
+                .and_then(|c| const_exact_int(&c))
+                .is_some()
+            && self
+                .eval_const_only(&args[0].value)?
+                .and_then(|c| const_exact_int(&c))
+                .is_none();
+        let bound = if is_legacy_atr {
             vec![
                 Some(&args[3].value),
                 Some(&args[0].value),
@@ -1531,5 +1538,26 @@ exit = false
                 pct: false,
             }
         );
+    }
+
+    #[test]
+    fn legacy_four_arg_atr_accepts_const_expressions() {
+        let src = "\
+n = 10 + 4
+a = atr(high, low, close, n)
+b = atr(high, low, close, 7 * 2)
+entry = a > b
+exit = false
+";
+        let parsed = mln_lang::parse(src);
+        assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+        let graph = lower_default(&parsed.program).expect("lower");
+        let atr_nodes: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.op, IrOp::Builtin("atr")))
+            .collect();
+        assert_eq!(atr_nodes.len(), 1, "both legacy atr(14) calls should CSE");
+        assert_eq!(atr_nodes[0].const_args[0], IrConst::Int(14));
     }
 }
