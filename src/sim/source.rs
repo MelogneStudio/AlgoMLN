@@ -483,6 +483,8 @@ impl CsvCursor {
     }
 }
 
+const PARQUET_BATCH_SIZE: usize = 1024;
+
 impl ParquetCursor {
     fn next(&mut self) -> Option<Result<(Symbol, Candle), SourceError>> {
         loop {
@@ -497,9 +499,12 @@ impl ParquetCursor {
                         self.row_in_batch = 0;
                     }
                     Some(Err(e)) if self.skip_bad => {
-                        self.row += 1;
+                        // Arrow's RecordBatchReader does not report the exact row count of a
+                        // failed batch, so charge the configured batch size conservatively.
+                        self.row = self.row.saturating_add(PARQUET_BATCH_SIZE);
                         if let Ok(mut stats) = self.stats.lock() {
-                            *stats.skipped_bad.entry(self.symbol.clone()).or_default() += 1;
+                            *stats.skipped_bad.entry(self.symbol.clone()).or_default() +=
+                                PARQUET_BATCH_SIZE as u64;
                         }
                         let _ = e;
                         continue;
@@ -675,7 +680,7 @@ impl FileSource {
                     })?;
                 }
                 let reader = builder
-                    .with_batch_size(1024)
+                    .with_batch_size(PARQUET_BATCH_SIZE)
                     .build()
                     .map_err(|e| SourceError::Other(format!("{}: {e}", path.display())))?;
                 DataCursor::Parquet(ParquetCursor {
