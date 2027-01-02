@@ -249,6 +249,7 @@ fn eval_oracle_inner(
                     "weighted_score() evaluated before score module nodes".into(),
                 ));
             }
+            validate_score_modules(&graph.scores, &values)?;
             let scores = cached_scores
                 .get_or_insert_with(|| eval_scores_series(&graph.scores, &values, len));
             ValueSeries::Num(scores.iter().map(|r| r.total).collect())
@@ -259,6 +260,7 @@ fn eval_oracle_inner(
     }
 
     if !graph.scores.is_empty() && cached_scores.is_none() {
+        validate_score_modules(&graph.scores, &values)?;
         cached_scores = Some(eval_scores_series(&graph.scores, &values, len));
     }
 
@@ -281,6 +283,36 @@ fn eval_oracle_inner(
         exit_signals,
         scores: cached_scores.unwrap_or_default(),
     })
+}
+
+fn validate_score_modules(
+    modules: &[IrScoreModule],
+    values: &[ValueSeries],
+) -> Result<(), ExecError> {
+    use mln_ir::IrScoreClauseKind;
+    for m in modules {
+        get_num(values, m.weight)?;
+        for clause in &m.clauses {
+            match clause.kind {
+                IrScoreClauseKind::Points => {
+                    get_num(values, clause.expr)?;
+                }
+                IrScoreClauseKind::Note | IrScoreClauseKind::Warn => match get_val(values, clause.expr)? {
+                    ValueSeries::Str(_) => {}
+                    _ => {
+                        return Err(ExecError::InvalidNode(format!(
+                            "expected Str at {}",
+                            clause.expr
+                        )))
+                    }
+                },
+            }
+            if let Some(cid) = clause.cond {
+                get_bool(values, cid)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn eval_scores_series(
@@ -338,14 +370,23 @@ fn get_bool(values: &[ValueSeries], id: NodeId) -> Result<&[TriBool], ExecError>
     }
 }
 
-fn const_usize(node: &IrNode, idx: usize) -> Result<usize, ExecError> {
+fn const_usize(node: &IrNode, idx: usize, min: usize) -> Result<usize, ExecError> {
     match node.const_args.get(idx) {
-        Some(IrConst::Int(v)) => usize::try_from(*v).map_err(|_| {
-            ExecError::InvalidNode(format!(
-                "int const arg {idx} out of usize range on {}",
-                node.id
-            ))
-        }),
+        Some(IrConst::Int(v)) => {
+            let n = usize::try_from(*v).map_err(|_| {
+                ExecError::InvalidNode(format!(
+                    "int const arg {idx} out of usize range on {}",
+                    node.id
+                ))
+            })?;
+            if n < min || n > MAX_BUFFER_LEN {
+                return Err(ExecError::InvalidNode(format!(
+                    "window {n} out of range [{min}, {MAX_BUFFER_LEN}] on {}",
+                    node.id
+                )));
+            }
+            Ok(n)
+        }
         _ => Err(ExecError::InvalidNode(format!(
             "expected non-negative int const arg {idx} on {}",
             node.id
@@ -680,11 +721,11 @@ fn eval_builtin(
         ))),
         "diff" => Ok(ValueSeries::Num(op_diff(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 0)?,
         ))),
         "pct_change" => Ok(ValueSeries::Num(op_pct_change(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         "cumsum" => Ok(ValueSeries::Num(op_cumsum(get_num(
             values,
@@ -713,47 +754,47 @@ fn eval_builtin(
         }
         "sum" => Ok(ValueSeries::Num(op_sum(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         "mean" => Ok(ValueSeries::Num(op_mean(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         "sma" => Ok(ValueSeries::Num(op_sma(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         "std" => Ok(ValueSeries::Num(op_std(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 2)?,
         ))),
         "var" => Ok(ValueSeries::Num(op_var(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 2)?,
         ))),
         "ema" => Ok(ValueSeries::Num(op_ema(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         "rma" => Ok(ValueSeries::Num(op_rma(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         "wma" => Ok(ValueSeries::Num(op_wma(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         "highest" => Ok(ValueSeries::Num(op_highest(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         "lowest" => Ok(ValueSeries::Num(op_lowest(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         "rsi" => Ok(ValueSeries::Num(op_rsi(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         "tr" => Ok(ValueSeries::Num(op_tr(
             get_num(values, input(node, 0)?)?,
@@ -764,40 +805,40 @@ fn eval_builtin(
             get_num(values, input(node, 0)?)?,
             get_num(values, input(node, 1)?)?,
             get_num(values, input(node, 2)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         "macd" => Ok(ValueSeries::Num(op_macd(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
-            const_usize(node, 1)?,
-            const_usize(node, 2)?,
+            const_usize(node, 0, 1)?,
+            const_usize(node, 1, 1)?,
+            const_usize(node, 2, 1)?,
         ))),
         "bollinger" => Ok(ValueSeries::Num(op_bollinger(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 2)?,
             const_f64(node, 1)?,
         ))),
         "corr" => Ok(ValueSeries::Num(op_corr(
             get_num(values, input(node, 0)?)?,
             get_num(values, input(node, 1)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 2)?,
         ))),
         "cov" => Ok(ValueSeries::Num(op_cov(
             get_num(values, input(node, 0)?)?,
             get_num(values, input(node, 1)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 2)?,
         ))),
         "linreg_slope" => Ok(ValueSeries::Num(op_linreg_slope(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 2)?,
         ))),
         "linreg_intercept" => Ok(ValueSeries::Num(op_linreg_intercept(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 2)?,
         ))),
         "percentile_rank" => Ok(ValueSeries::Num(op_percentile_rank(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         "crossover" => Ok(ValueSeries::Bool(op_crossover(
             get_num(values, input(node, 0)?)?,
@@ -818,18 +859,18 @@ fn eval_builtin(
         "nr" => Ok(ValueSeries::Bool(op_nr(
             get_num(values, input(node, 0)?)?,
             get_num(values, input(node, 1)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         "base_detect" => Ok(ValueSeries::Bool(op_base_detect(
             get_num(values, input(node, 0)?)?,
             get_num(values, input(node, 1)?)?,
             get_num(values, input(node, 2)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
             const_f64(node, 1)?,
         ))),
         "last" => Ok(ValueSeries::Num(op_last(
             get_num(values, input(node, 0)?)?,
-            const_usize(node, 0)?,
+            const_usize(node, 0, 1)?,
         ))),
         _ => Err(ExecError::UnsupportedOp(name.to_string())),
     }
@@ -887,5 +928,90 @@ mod tests {
         let err = eval_oracle_with_timestamps(&graph, &inputs, &timestamps[..2], SessionCalendar::utc())
             .unwrap_err();
         assert_eq!(err, ExecError::LengthMismatch);
+    }
+
+    #[test]
+    fn oracle_validates_window_bounds_and_score_module_types() {
+        use mln_ir::{IrScoreClause, IrScoreClauseKind, IrTy, SeriesField};
+        let inputs = SeriesInputs {
+            open: vec![10.0, 11.0],
+            high: vec![12.0, 13.0],
+            low: vec![9.0, 10.0],
+            close: vec![10.5, 11.5],
+            volume: vec![100.0, 120.0],
+        };
+
+        let mut bad_win = IrGraph::new(Tf::new(1, TfUnit::Minute));
+        let c = bad_win.intern(
+            IrOp::Series(SeriesField::Close),
+            vec![],
+            vec![],
+            IrClock::Base,
+            IrTy::Num,
+        );
+        let _ = bad_win.intern(
+            IrOp::Builtin("std"),
+            vec![c],
+            vec![IrConst::Int(1)],
+            IrClock::Base,
+            IrTy::Num,
+        );
+        let bf = bad_win.intern(
+            IrOp::Const(IrConst::Bool(false)),
+            vec![],
+            vec![],
+            IrClock::Constant,
+            IrTy::Bool,
+        );
+        bad_win.entry = bf;
+        bad_win.exit = bf;
+        assert!(matches!(eval_oracle(&bad_win, &inputs), Err(ExecError::InvalidNode(_))));
+
+        let mut huge_win = IrGraph::new(Tf::new(1, TfUnit::Minute));
+        let c = huge_win.intern(
+            IrOp::Series(SeriesField::Close),
+            vec![],
+            vec![],
+            IrClock::Base,
+            IrTy::Num,
+        );
+        let _ = huge_win.intern(
+            IrOp::Builtin("sma"),
+            vec![c],
+            vec![IrConst::Int((MAX_BUFFER_LEN + 1) as i64)],
+            IrClock::Base,
+            IrTy::Num,
+        );
+        let bf = huge_win.intern(
+            IrOp::Const(IrConst::Bool(false)),
+            vec![],
+            vec![],
+            IrClock::Constant,
+            IrTy::Bool,
+        );
+        huge_win.entry = bf;
+        huge_win.exit = bf;
+        assert!(matches!(eval_oracle(&huge_win, &inputs), Err(ExecError::InvalidNode(_))));
+
+        let mut bad_score = IrGraph::new(Tf::new(1, TfUnit::Minute));
+        let bf = bad_score.intern(
+            IrOp::Const(IrConst::Bool(false)),
+            vec![],
+            vec![],
+            IrClock::Constant,
+            IrTy::Bool,
+        );
+        bad_score.entry = bf;
+        bad_score.exit = bf;
+        bad_score.scores.push(IrScoreModule {
+            name: "bad".into(),
+            weight: bf, // Bool instead of Num
+            clauses: vec![IrScoreClause {
+                kind: IrScoreClauseKind::Points,
+                expr: bf,
+                cond: None,
+            }],
+        });
+        assert!(matches!(eval_oracle(&bad_score, &inputs), Err(ExecError::InvalidNode(_))));
     }
 }
