@@ -720,8 +720,17 @@ pub fn op_zigzag(x: &[f64], pct: f64) -> Vec<f64> {
             extreme = v;
             continue;
         }
-        let up = |v: f64, r: f64| v > r && v - r >= r.abs() * thr;
-        let down = |v: f64, r: f64| v < r && r - v >= r.abs() * thr;
+        let meets_pct = |diff: f64, r: f64| {
+            let scaled_diff = diff * 100.0;
+            let scaled_thr = r.abs() * pct;
+            if scaled_diff.is_finite() && scaled_thr.is_finite() {
+                scaled_diff >= scaled_thr
+            } else {
+                diff >= r.abs() * thr
+            }
+        };
+        let up = |v: f64, r: f64| r != 0.0 && v > r && meets_pct(v - r, r);
+        let down = |v: f64, r: f64| r != 0.0 && v < r && meets_pct(r - v, r);
         match dir {
             0 => {
                 if up(v, pivot) {
@@ -1067,5 +1076,16 @@ mod tests {
         assert!(vw[1].is_nan());
         assert!(vw[2].is_nan());
         assert_eq!(vw[3], 20.0);
+    }
+
+    #[test]
+    fn op_zigzag_guards_zero_reference_and_exact_pct_rounding() {
+        let z_zero = op_zigzag(&[0.0, 1e-300, 10.0], 5.0);
+        assert!(z_zero.iter().all(|v| v.is_nan()), "got {z_zero:?}");
+
+        // 14.0 / 100.0 * 100.0 suffers binary float rounding (> 14.0) if divided first.
+        let z_exact = op_zigzag(&[100.0, 114.0], 14.0);
+        assert!(z_exact[0].is_nan());
+        assert_eq!(z_exact[1], 100.0);
     }
 }
