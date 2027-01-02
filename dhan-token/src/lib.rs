@@ -18,7 +18,7 @@
 //! - Client IDs are considered public for operational logging; tokens and signatures are not.
 //! - The token is never written to disk or persisted.
 
-use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
@@ -145,14 +145,6 @@ impl TokenInfo {
 
         let payload_bytes = URL_SAFE_NO_PAD
             .decode(unpadded)
-            .or_else(|_| {
-                // If NO_PAD decode failed, try with restored canonical padding using URL_SAFE
-                let mut padded = unpadded.to_string();
-                while padded.len() % 4 != 0 {
-                    padded.push('=');
-                }
-                URL_SAFE.decode(&padded)
-            })
             .map_err(|e| TokenError::BadBase64(e.to_string()))?;
 
         let value: serde_json::Value = serde_json::from_slice(&payload_bytes)
