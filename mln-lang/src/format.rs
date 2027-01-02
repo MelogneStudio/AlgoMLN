@@ -254,26 +254,40 @@ impl CommentFormatter {
                     self.out.push_str(&inline);
                 }
                 self.out.push('\n');
-                for (kw, expr_opt) in [
-                    ("rank ", &port.rank),
-                    ("take ", &port.take),
-                    ("max_exposure ", &port.max_exposure),
-                ] {
-                    if let Some(e) = expr_opt {
-                        self.emit_leading_comments_before(e.span().start, indent + 1);
-                        let e_line = self.line_of(e.span().start);
-                        push_indent(&mut self.out, indent + 1);
-                        self.out.push_str(kw);
-                        format_expr(e, 0, &mut self.out);
-                        if let Some(inline) = self.take_inline_comment_on_line(e_line) {
-                            self.out.push_str("  ");
-                            self.out.push_str(&inline);
-                        }
-                        self.out.push('\n');
+                let mut clauses: Vec<(&str, &Expr)> = Vec::with_capacity(3);
+                if let Some(e) = &port.rank {
+                    clauses.push(("rank ", e));
+                }
+                if let Some(e) = &port.take {
+                    clauses.push(("take ", e));
+                }
+                if let Some(e) = &port.max_exposure {
+                    clauses.push(("max_exposure ", e));
+                }
+                clauses.sort_by_key(|(_, e)| e.span().start);
+                for (kw, e) in clauses {
+                    self.emit_leading_comments_before(e.span().start, indent + 1);
+                    let e_line = self.line_of(e.span().start);
+                    push_indent(&mut self.out, indent + 1);
+                    self.out.push_str(kw);
+                    format_expr(e, 0, &mut self.out);
+                    if let Some(inline) = self.take_inline_comment_on_line(e_line) {
+                        self.out.push_str("  ");
+                        self.out.push_str(&inline);
                     }
+                    self.out.push('\n');
                 }
             }
-            Stmt::Def(def) if def.body.is_empty() => {
+            Stmt::Def(def)
+                if def.body.is_empty()
+                    && !{
+                        let ret_line = self.line_of(def.ret.span().end.saturating_sub(1));
+                        self.comments[self.idx..]
+                            .iter()
+                            .take_while(|c| c.line <= ret_line)
+                            .any(|c| c.line > start_line)
+                    } =>
+            {
                 format_def(def, indent, &mut self.out);
                 if let Some(inline) = self.take_inline_comment_on_line(start_line) {
                     if self.out.ends_with('\n') {
@@ -858,6 +872,30 @@ score s weight 1:
         assert!(formatted.contains("note (\"up\" if close > open else \"dn\") if volume > 0"));
         assert!(formatted.contains("warn (\"hi\" if close > open else \"lo\")"));
         let reformatted = format_source(&formatted).expect("roundtrip reparse");
+        assert_eq!(formatted, reformatted);
+    }
+
+    #[test]
+    fn preserves_reordered_portfolio_and_single_return_def_comments() {
+        let src = "\
+portfolio:
+    # take comment
+    take 5  # take inline
+    # rank comment
+    rank close  # rank inline
+
+def f(x):  # header inline
+    # inner note
+    return x  # return inline
+";
+        let formatted = format_source(src).expect("format");
+        let take_comment = formatted.find("# take comment").expect("take comment");
+        let take_stmt = formatted.find("take 5  # take inline").expect("take stmt");
+        let rank_comment = formatted.find("# rank comment").expect("rank comment");
+        let rank_stmt = formatted.find("rank close  # rank inline").expect("rank stmt");
+        assert!(take_comment < take_stmt && take_stmt < rank_comment && rank_comment < rank_stmt);
+        assert!(formatted.contains("def f(x):  # header inline\n    # inner note\n    return x  # return inline\n"));
+        let reformatted = format_source(&formatted).expect("roundtrip");
         assert_eq!(formatted, reformatted);
     }
 }
