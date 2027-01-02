@@ -105,7 +105,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                         closed = true;
                         break;
                     }
-                    if matches!(ch, '\\' | '\n' | '\r') {
+                    if matches!(ch, '\\' | '\n' | '\r' | '\u{2028}' | '\u{2029}' | '\u{0085}') {
                         return Err(err(
                             "LEX_STRING",
                             "invalid escape or newline in quoted identifier",
@@ -223,7 +223,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                         || source
                             .get(i..)
                             .and_then(|s| s.chars().next())
-                            .is_some_and(|x| x == ':' || x.is_ascii_alphanumeric() || x == '_')
+                            .is_some_and(|x| x == ':' || x.is_alphanumeric() || x == '_')
                     {
                         return Err(err(
                             "LEX_TIME",
@@ -278,6 +278,13 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                             Span::new(start, i, line, start_col),
                         ));
                     }
+                    if i - start > MAX_TOKEN_BYTES {
+                        return Err(err(
+                            "LEX_LIMIT",
+                            "numeric literal exceeds 256-byte limit",
+                            Span::new(start, i, line, start_col),
+                        ));
+                    }
                     TokenKind::Number(source[start..i].to_owned())
                 }
             }
@@ -307,43 +314,12 @@ pub fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                 ))
             }
         };
-        if i - start > MAX_TOKEN_BYTES && matches!(kind, TokenKind::Number(_) | TokenKind::Time(_))
-        {
-            return Err(err(
-                "LEX_LIMIT",
-                "numeric or time literal exceeds 256-byte limit",
-                Span::new(start, i, line, start_col),
-            ));
-        }
         col += source[start..i].chars().count() as u32;
-        if matches!(kind, TokenKind::Time(_)) {
-            let tail = source.get(i..).and_then(|s| s.chars().next());
-            if tail.is_some_and(|x| x.is_ascii_digit() || x == ':' || x.is_alphabetic() || x == '_')
-            {
-                return Err(err(
-                    "LEX_TIME",
-                    "malformed time literal",
-                    Span::new(start, i, line, start_col),
-                ));
-            }
-        }
-        if matches!(kind, TokenKind::Number(_))
-            && source
-                .get(i..)
-                .and_then(|s| s.chars().next())
-                .is_some_and(|x| x.is_ascii_alphanumeric() || x == '_')
-        {
-            return Err(err(
-                "LEX_NUMBER",
-                "malformed numeric suffix",
-                Span::new(start, i, line, start_col),
-            ));
-        }
         out.push(Token {
             kind,
             span: Span::new(start, i, line, start_col),
         });
-        if out.len() > MAX_TOKENS {
+        if out.len() >= MAX_TOKENS {
             return Err(err(
                 "LEX_LIMIT",
                 "token count exceeds 100,000",
@@ -458,5 +434,15 @@ mod tests {
         assert_eq!(err.code(), "LEX_OPERATOR");
         let span = err.span().unwrap();
         assert_eq!(&op_src[span.start..span.end], "=");
+    }
+
+    #[test]
+    fn unicode_line_sep_in_quote_unicode_time_tail_and_exact_token_limit() {
+        assert_eq!(lex("\"A\u{2028}B\"").unwrap_err().code(), "LEX_STRING");
+        assert_eq!(lex("09:30λ").unwrap_err().code(), "LEX_TIME");
+        let exact = "A ".repeat(MAX_TOKENS - 1);
+        assert_eq!(lex(&exact).unwrap().len(), MAX_TOKENS);
+        let too_many = "A ".repeat(MAX_TOKENS);
+        assert_eq!(lex(&too_many).unwrap_err().code(), "LEX_LIMIT");
     }
 }
