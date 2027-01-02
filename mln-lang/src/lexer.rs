@@ -924,6 +924,8 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
             }
             let suffix = &self.src[suf_start..self.pos];
+            // Built-in timeframe units (`m`/`h`/`d`/`w`) intentionally take precedence
+            // over plugin-registered number suffixes so timeframe syntax stays unambiguous.
             let unit = match suffix {
                 "m" => Some(TfUnit::Minute),
                 "h" => Some(TfUnit::Hour),

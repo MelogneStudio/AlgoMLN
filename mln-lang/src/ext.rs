@@ -22,6 +22,9 @@ impl SyntaxExtensions {
     }
 
     /// Registers a number suffix (e.g., `"bps"`).
+    ///
+    /// Note: `"m"`, `"h"`, `"d"`, and `"w"` are reserved for built-in timeframe
+    /// literals and take precedence over plugin suffixes during lexing.
     pub fn add_suffix(&mut self, suffix: impl Into<String>) {
         self.suffixes.insert(suffix.into());
     }
