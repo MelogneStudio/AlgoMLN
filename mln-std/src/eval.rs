@@ -841,12 +841,14 @@ pub fn op_base_detect(
             }
         }
         if valid && hi > 0.0 {
-            let depth_pct = (hi - lo) / hi * 100.0;
-            out[t] = if depth_pct <= max_depth_pct && c >= lo {
-                TriBool::True
-            } else {
-                TriBool::False
-            };
+            let depth_pct = (1.0 - lo / hi) * 100.0;
+            if depth_pct.is_finite() {
+                out[t] = if depth_pct <= max_depth_pct && c >= lo {
+                    TriBool::True
+                } else {
+                    TriBool::False
+                };
+            }
         }
     }
     out
@@ -1087,5 +1089,26 @@ mod tests {
         let z_exact = op_zigzag(&[100.0, 114.0], 14.0);
         assert!(z_exact[0].is_nan());
         assert_eq!(z_exact[1], 100.0);
+    }
+
+    #[test]
+    fn op_base_detect_handles_extreme_finite_range_without_overflow() {
+        let h = [1e308, 1e308];
+        let l = [-1e308, -1e308];
+        let c = [0.0, 0.0];
+        // Depth is 200%; old `(hi - lo)` overflowed to `inf`.
+        assert_eq!(
+            op_base_detect(&h, &l, &c, 2, 250.0),
+            vec![TriBool::Unknown, TriBool::True]
+        );
+        assert_eq!(
+            op_base_detect(&h, &l, &c, 2, 25.0),
+            vec![TriBool::Unknown, TriBool::False]
+        );
+        // If ratio itself overflows `100.0`, emit `Unknown` rather than `False`.
+        assert_eq!(
+            op_base_detect(&[1.0, 1.0], &[-1e308, -1e308], &[0.0, 0.0], 2, 25.0),
+            vec![TriBool::Unknown, TriBool::Unknown]
+        );
     }
 }
