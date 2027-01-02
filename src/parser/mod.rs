@@ -122,7 +122,8 @@ impl<'a> Parser<'a> {
     fn strategy(mut self) -> Result<Strategy, FrontendError> {
         self.newlines();
         let name = if self.take_word("STRATEGY") {
-            match self.bump().kind {
+            let tok = self.bump();
+            match tok.kind {
                 TokenKind::Word(w) | TokenKind::String(w) => {
                     if !matches!(self.k(), TokenKind::Newline) {
                         return self.fail(
@@ -132,7 +133,7 @@ impl<'a> Parser<'a> {
                     self.newlines();
                     Some(w)
                 }
-                _ => return self.fail("expected strategy name"),
+                _ => return self.fail_at("expected strategy name", tok.span),
             }
         } else {
             None
@@ -185,30 +186,32 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.take_word("RISK") {
-                let key = match self.bump().kind {
+                let key_tok = self.bump();
+                let key_span = key_tok.span;
+                let key = match key_tok.kind {
                     TokenKind::Word(w) => w.to_ascii_uppercase(),
-                    _ => return self.fail("expected risk setting"),
+                    _ => return self.fail_at("expected risk setting", key_span),
                 };
                 match key.as_str() {
                     "MAX_ORDERS" => {
                         if risk.max_orders.is_some() {
-                            return self.fail("duplicate MAX_ORDERS");
+                            return self.fail_at("duplicate MAX_ORDERS", key_span);
                         }
                         risk.max_orders = Some(self.uint()?);
                     }
                     "MAX_POSITIONS" => {
                         if risk.max_positions.is_some() {
-                            return self.fail("duplicate MAX_POSITIONS");
+                            return self.fail_at("duplicate MAX_POSITIONS", key_span);
                         }
                         risk.max_positions = Some(self.uint()?);
                     }
                     "MAX_DAILY_LOSS" => {
                         if risk.max_daily_loss.is_some() {
-                            return self.fail("duplicate MAX_DAILY_LOSS");
+                            return self.fail_at("duplicate MAX_DAILY_LOSS", key_span);
                         }
                         risk.max_daily_loss = Some(self.percent()?);
                     }
-                    _ => return self.fail("unknown risk setting"),
+                    _ => return self.fail_at("unknown risk setting", key_span),
                 };
                 if !matches!(self.k(), TokenKind::Newline | TokenKind::Eof) {
                     return self.fail("unexpected token after risk declaration");
@@ -269,17 +272,19 @@ impl<'a> Parser<'a> {
     }
     fn trade_in(&mut self) -> Result<TradeIn, FrontendError> {
         if self.take_word("INDEX") {
-            return match self.bump().kind {
+            let tok = self.bump();
+            return match tok.kind {
                 TokenKind::Word(w) => Ok(TradeIn::Index(w)),
-                _ => self.fail("expected index alias"),
+                _ => self.fail_at("expected index alias", tok.span),
             };
         }
         let mut xs = Vec::new();
         loop {
-            match self.bump().kind {
+            let tok = self.bump();
+            match tok.kind {
                 TokenKind::Word(w) if !w.eq_ignore_ascii_case("INDEX") => xs.push(w),
                 TokenKind::String(w) => xs.push(w),
-                _ => return self.fail("expected symbol or INDEX"),
+                _ => return self.fail_at("expected symbol or INDEX", tok.span),
             };
             if !matches!(self.k(), TokenKind::Comma) {
                 break;
@@ -294,7 +299,10 @@ impl<'a> Parser<'a> {
     }
     fn percent(&mut self) -> Result<Decimal, FrontendError> {
         let token_start = self.span();
-        let n = self.number()?;
+        let (n, num_span) = self.number_with_span()?;
+        if n.starts_with('+') {
+            return self.fail_at("leading '+' is not permitted on percentage", num_span);
+        }
         if !matches!(self.k(), TokenKind::Percent) {
             return self.fail("expected %");
         };
@@ -337,13 +345,13 @@ impl<'a> Parser<'a> {
         } else {
             ""
         };
-        match self.bump().kind {
+        let tok = self.bump();
+        match tok.kind {
             TokenKind::Number(n) => {
-                let end = self.t[self.i.saturating_sub(1)].span.end;
-                let span = Span::new(start.start, end, start.line, start.column);
+                let span = Span::new(start.start, tok.span.end, start.line, start.column);
                 Ok((format!("{sign}{n}"), span))
             }
-            _ => self.fail("expected number"),
+            _ => self.fail_at("expected number", tok.span),
         }
     }
     fn number(&mut self) -> Result<String, FrontendError> {
@@ -391,6 +399,9 @@ impl<'a> Parser<'a> {
         } else if matches!(self.k(), TokenKind::Percent) {
             if number_end != self.span().start {
                 return self.fail("% must immediately follow number");
+            }
+            if n.starts_with('+') {
+                return self.fail_at("leading '+' is not permitted on percentage", num_span);
             }
             self.bump();
             if buy {
@@ -573,9 +584,10 @@ impl<'a> Parser<'a> {
         Ok(Condition::Compare { left, op, right })
     }
     fn time(&mut self) -> Result<Time, FrontendError> {
-        let s = match self.bump().kind {
+        let tok = self.bump();
+        let s = match tok.kind {
             TokenKind::Time(s) => s,
-            _ => return self.fail("expected HH:MM time"),
+            _ => return self.fail_at("expected HH:MM time", tok.span),
         };
         let mut p = s.split(':');
         let h = p.next().unwrap_or("").parse::<u8>().unwrap_or(255);
@@ -590,9 +602,11 @@ impl<'a> Parser<'a> {
             let (n, span) = self.number_with_span()?;
             return Ok(NumericExpr::Literal(self.decimal(n, span)?));
         }
-        let name = match self.bump().kind {
+        let name_tok = self.bump();
+        let name_span = name_tok.span;
+        let name = match name_tok.kind {
             TokenKind::Word(w) => w,
-            _ => return self.fail("expected numeric expression"),
+            _ => return self.fail_at("expected numeric expression", name_span),
         };
         let price = match name.to_ascii_lowercase().as_str() {
             "close" => Some(PriceField::Close),
@@ -619,7 +633,7 @@ impl<'a> Parser<'a> {
             "bb_upper" => IndicatorKind::BbUpper,
             "bb_lower" => IndicatorKind::BbLower,
             "bb_mid" => IndicatorKind::BbMid,
-            _ => return self.fail("unknown price field or indicator"),
+            _ => return self.fail_at("unknown price field or indicator", name_span),
         };
         if !matches!(self.k(), TokenKind::LParen) {
             return self.fail("indicator requires parentheses");
@@ -895,6 +909,33 @@ mod tests {
                 assert_eq!(&src[d.span.start..d.span.end], "12.5");
             }
             other => panic!("unexpected sell action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn error_spans_target_offending_tokens_and_percent_rejects_leading_plus() {
+        let cases = [
+            ("STRATEGY 123\nTRADE_IN ABC\n", "123"),
+            ("TRADE_IN INDEX 123\n", "123"),
+            ("TRADE_IN 123\n", "123"),
+            ("TRADE_IN ABC\nRISK BOGUS 1\n", "BOGUS"),
+            (
+                "TRADE_IN ABC\nRISK MAX_ORDERS 1\nRISK MAX_ORDERS 2\n",
+                "MAX_ORDERS",
+            ),
+            ("TRADE_IN ABC\nWHEN foo > 1\nBUY 1\n", "foo"),
+            ("TRADE_IN ABC\nWHEN \"foo\" > 1\nBUY 1\n", "\"foo\""),
+            ("TRADE_IN ABC\nWHEN between(abc, 09:30)\nBUY 1\n", "abc"),
+            ("TRADE_IN ABC\nWHEN close > 1\nBUY abc\n", "abc"),
+            ("TRADE_IN ABC\nSTOP_LOSS +5%\nWHEN close > 1\nBUY 1\n", "+5"),
+            ("TRADE_IN ABC\nWHEN close > 1\nBUY +5%\n", "+5"),
+            ("TRADE_IN ABC\nWHEN close > 1\nSELL +5%\n", "+5"),
+        ];
+        for (src, expected) in cases {
+            let err = parse(&lex(src).unwrap()).unwrap_err();
+            assert_eq!(err.code(), "PARSE_SYNTAX", "{src}");
+            let span = err.span().unwrap();
+            assert_eq!(&src[span.start..span.end], expected, "{src}");
         }
     }
 }
