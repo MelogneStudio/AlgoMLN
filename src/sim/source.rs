@@ -83,9 +83,14 @@ pub fn seeded_synthetic_candles(
     symbols: &[Symbol],
     sessions: usize,
 ) -> Vec<(Symbol, Candle)> {
-    let mut state = seed;
+    let mut state = if seed == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        seed
+    };
     let mut rows = Vec::new();
     const SESSION_OPEN: i64 = 9 * 3600 + 15 * 60;
+    const IST_OFFSET: i64 = 19_800;
     for day in 0..sessions {
         let date = chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
             .unwrap()
@@ -123,7 +128,7 @@ pub fn seeded_synthetic_candles(
                 };
                 let open = price;
                 price = (price + change).max(1.0);
-                let ts = day_start + SESSION_OPEN + bar * 60;
+                let ts = day_start + SESSION_OPEN - IST_OFFSET + bar * 60;
                 rows.push((
                     symbol.clone(),
                     Candle {
@@ -375,11 +380,13 @@ impl GapCursor {
 }
 
 pub(crate) fn ist_day(ts: i64) -> i64 {
-    ts + 19800 - (ts + 19800).rem_euclid(86400)
+    let shifted = ts as i128 + 19_800;
+    let day_start = shifted - shifted.rem_euclid(86_400);
+    day_start.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 pub(crate) fn in_ist_session(ts: i64) -> bool {
-    let local = (ts + 19800).rem_euclid(86400);
+    let local = (ts as i128 + 19_800).rem_euclid(86_400);
     (9 * 3600 + 15 * 60..15 * 3600 + 30 * 60).contains(&local)
 }
 

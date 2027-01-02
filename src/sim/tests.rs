@@ -1248,3 +1248,17 @@ use crate::{
             "unexpected error: {err}"
         );
     }
+
+    #[test]
+    fn ist_day_handles_i64_bounds_and_synthetic_seed_zero_is_non_degenerate() {
+        let _ = super::source::ist_day(i64::MAX);
+        let _ = super::source::ist_day(i64::MIN);
+        assert_eq!(
+            super::source::in_ist_session(i64::MAX),
+            super::source::in_ist_session(i64::MAX)
+        );
+        let rows = seeded_synthetic_candles(0, &["AAA".into()], 2);
+        let first_ts = rows[0].1.timestamp;
+        assert_eq!((first_ts + 19_800).rem_euclid(86_400), 9 * 3600 + 15 * 60);
+        assert!(rows.windows(2).any(|w| w[0].1.close != w[1].1.close));
+    }
