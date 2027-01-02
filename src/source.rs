@@ -37,6 +37,7 @@ impl NumericLiteral {
         let fraction = it.next().unwrap_or("");
         if it.next().is_some()
             || whole.is_empty()
+            || (raw.contains('.') && fraction.is_empty())
             || !whole.bytes().all(|b| b.is_ascii_digit())
             || !fraction.bytes().all(|b| b.is_ascii_digit())
         {
@@ -164,6 +165,8 @@ mod tests {
         };
         assert_eq!(neg_tiny.compare_value(&zero_unnorm), std::cmp::Ordering::Less);
         assert_eq!(zero_unnorm.compare_value(&neg_tiny), std::cmp::Ordering::Greater);
+        assert!(NumericLiteral::parse("1.".into(), Span::default()).is_none());
+        assert!(NumericLiteral::parse("-12.".into(), Span::default()).is_none());
         let unnorm_one = NumericLiteral {
             spelling: "001.00".into(),
             value: DecimalValue {
