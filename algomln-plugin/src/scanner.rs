@@ -21,20 +21,20 @@ pub fn required_capability_for_import(name: &str) -> Option<Capability> {
     match name {
         "log" | "log_write" => Some(Capability::Log),
         "toast" | "toast_show" => Some(Capability::Toast),
-        "clock_now_ms" | "clock" => Some(Capability::Clock),
-        "state_get" | "state_set" | "state_del" | "state_delete" | "state_list" => {
+        "clock_now_ms" => Some(Capability::Clock),
+        "state_get" | "state_set" | "state_delete" | "state_list" => {
             Some(Capability::PluginState)
         }
         "config_get" => Some(Capability::Config),
-        "market_subscribe" | "market_unsubscribe" | "market_history" | "market_get" => {
+        "market_subscribe" | "market_unsubscribe" | "market_history" => {
             Some(Capability::MarketData)
         }
-        "portfolio_snapshot" | "portfolio_get" => Some(Capability::PortfolioRead),
-        "trades_get" | "trades_list" => Some(Capability::TradesRead),
-        "dsl_register" => Some(Capability::DslExtend),
+        "portfolio_snapshot" => Some(Capability::PortfolioRead),
+        "trades_list" => Some(Capability::TradesRead),
         "http_request" | "http_cancel" => Some(Capability::ApiAccess),
-        "key_put" | "key_delete" | "key_exists" | "key_list" | "key_hmac" | "key_handle"
-        | "key_use" => Some(Capability::KeyStore),
+        "key_put" | "key_delete" | "key_exists" | "key_list" | "key_hmac" => {
+            Some(Capability::KeyStore)
+        }
         "order_submit" | "order_cancel" | "order_modify" => Some(Capability::Execute),
         "timer_set" | "timer_cancel" => Some(Capability::Timers),
         _ => None,
@@ -158,4 +158,53 @@ pub fn scan_and_validate_module(
     }
 
     Ok(scanned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlinked_legacy_imports_are_rejected_as_unknown() {
+        for unlinked in [
+            "clock",
+            "state_del",
+            "market_get",
+            "portfolio_get",
+            "trades_get",
+            "dsl_register",
+            "key_handle",
+            "key_use",
+        ] {
+            assert_eq!(
+                required_capability_for_import(unlinked),
+                None,
+                "expected `{unlinked}` to be rejected at scan time (PL0203)"
+            );
+        }
+        assert_eq!(
+            required_capability_for_import("clock_now_ms"),
+            Some(Capability::Clock)
+        );
+        assert_eq!(
+            required_capability_for_import("state_delete"),
+            Some(Capability::PluginState)
+        );
+        assert_eq!(
+            required_capability_for_import("market_history"),
+            Some(Capability::MarketData)
+        );
+        assert_eq!(
+            required_capability_for_import("portfolio_snapshot"),
+            Some(Capability::PortfolioRead)
+        );
+        assert_eq!(
+            required_capability_for_import("trades_list"),
+            Some(Capability::TradesRead)
+        );
+        assert_eq!(
+            required_capability_for_import("key_hmac"),
+            Some(Capability::KeyStore)
+        );
+    }
 }
