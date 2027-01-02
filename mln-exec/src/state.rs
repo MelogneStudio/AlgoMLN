@@ -339,10 +339,25 @@ impl InProgressBar {
             self.volume = clean(bar.volume);
         } else {
             self.timestamp = bar.timestamp;
-            self.high = self.high.max(clean(bar.high));
-            self.low = self.low.min(clean(bar.low));
+            let h = clean(bar.high);
+            let l = clean(bar.low);
+            let v = clean(bar.volume);
+            self.high = if self.high.is_finite() && h.is_finite() {
+                self.high.max(h)
+            } else {
+                f64::NAN
+            };
+            self.low = if self.low.is_finite() && l.is_finite() {
+                self.low.min(l)
+            } else {
+                f64::NAN
+            };
             self.close = clean(bar.close);
-            self.volume = clean(self.volume + bar.volume);
+            self.volume = if self.volume.is_finite() && v.is_finite() {
+                clean(self.volume + v)
+            } else {
+                f64::NAN
+            };
         }
     }
 
@@ -917,5 +932,18 @@ mod tests {
         assert_eq!(vw2.step(1, 50.0, 2.0), 50.0);
         assert!(vw2.step(1, 1e200, 1e200).is_nan());
         assert_eq!(vw2.step(1, 100.0, 2.0), 75.0);
+    }
+
+    #[test]
+    fn in_progress_bar_propagates_nan_symmetrically() {
+        let mut ipb = InProgressBar::default();
+        ipb.accumulate(Bar::new(60, 10.0, 12.0, 9.0, 11.0, 100.0));
+        ipb.accumulate(Bar::new(120, 11.0, f64::NAN, f64::NAN, f64::NAN, f64::NAN));
+        let done = ipb.take_completed().unwrap();
+        assert_eq!(done.open, 10.0);
+        assert!(done.high.is_nan());
+        assert!(done.low.is_nan());
+        assert!(done.close.is_nan());
+        assert!(done.volume.is_nan());
     }
 }
