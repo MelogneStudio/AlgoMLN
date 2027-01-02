@@ -17,7 +17,7 @@ The plugin stack is split into two `#![forbid(unsafe_code)]` Rust crates:
 ## Current Integration Status
 
 - Both `algomln-plugin` and `mln-plugin` are implemented and covered by integration test suites (`algomln-plugin/tests/phase_p1.rs`–`phase_p8.rs`, `mln-plugin/tests/phase7.rs`, `mln-lang/tests/extensions.rs`).
-- Standalone CLI binaries (`mln` in `mln-cli` and `algomln` in `cli`) do not yet expose `--plugin`, `--plugin-dir`, or `plugin` subcommands; host integration currently happens through the Rust library APIs (`PluginHost`, `load_manifest`, `register_manifest_dsl`, `expand_program`).
+- Standalone CLI binaries (`mln` in `mln-cli` and `algomln-cli` in `cli`) do not yet expose `--plugin`, `--plugin-dir`, or `plugin` subcommands; host integration currently happens through the Rust library APIs (`PluginHost`, `load_manifest`, `register_manifest_dsl`, `expand_program`).
 
 ## Documentation Index
 

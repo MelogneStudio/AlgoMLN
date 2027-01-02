@@ -12,12 +12,12 @@ Parses and statically checks `<file.mln>` against `std_registry()` and `CheckCon
 #### `mln dump-ir [--no-opt] <file.mln>`
 Compiles `<file.mln>` to IR, applies `optimize_ir` (unless `--no-opt` is passed), and prints the textual IR dump to `stdout`.
 
-#### `mln run [--no-opt] [--timings] [--csv <path>] [--out <path>] <file.mln>`
+#### `mln run [--no-opt] [--timings] [--tz-offset <secs>] [--csv <path>] [--out <path>] <file.mln>`
 Compiles and executes `<file.mln>`:
 - **Synthetic mode** (no `--csv`, `--timings`, or `--out`): runs on 10 synthetic 1m bars and prints `bar <idx>: entry=<0|1> exit=<0|1>` per bar to `stdout`.
 - **CSV / Summary mode** (`--csv <path>`, `--timings`, or `--out <path>`):
   - Input CSV format: `ts,open,high,low,close,volume` (optional `ts,` / `timestamp,` header; blank lines skipped).
-  - Uses IST session boundaries (`SessionCalendar::with_offset(19_800)`).
+  - Defaults to UTC session boundaries (`SessionCalendar::with_offset(0)`). Pass `--tz-offset <secs>` to shift session boundaries (for example, `--tz-offset 19800` for IST).
   - If `--out <path>` is given, writes `ts,entry,exit` CSV (`0` or `1` per bar).
   - Prints summary line to `stdout`:
     ```text
@@ -41,7 +41,7 @@ Formats `<file.mln>` using `mln_lang::format_source` and writes the formatted so
 ### Exit Codes
 - `0`: Success
 - `1`: Compilation, type-checking, IR lowering, or execution error
-- `2`: Invalid CLI arguments, unknown flag, or file I/O error
+- `2`: Invalid CLI arguments, unknown flag, file I/O error, or CSV parse error
 
 ---
 
@@ -51,7 +51,7 @@ Formats `<file.mln>` using `mln_lang::format_source` and writes the formatted so
 
 ### Supported Capabilities & Methods
 - `initialize`: Advertises `textDocumentSync: 1` (Full document sync), `hoverProvider: true`, and `completionProvider: {}`.
-- `textDocument/didOpen`, `textDocument/didChange` & `textDocument/didClose`: Re-checks the document on open/change and publishes `textDocument/publishDiagnostics` (0-based line/column ranges, severity `1` = Error, `2` = Warning); frees stored document state on `didClose`.
+- `textDocument/didOpen`, `textDocument/didChange` & `textDocument/didClose`: Re-checks the document on open/change (`didChange` accepts both full text and incremental UTF-16 `range` edits) and publishes `textDocument/publishDiagnostics` (0-based line/column ranges, severity `1` = Error, `2` = Warning); frees stored document state on `didClose`.
 - `textDocument/hover`: Resolves the identifier under the cursor against `OpRegistry` and returns Markdown documentation containing signature (`name(params) -> Ret`), `warmup`, `cost`, `nan`, `backtest` support, and `doc_example`.
 - `textDocument/completion`: Suggests:
   - Keywords (`def`, `return`, `and`, `or`, `not`, `if`, `else`, `true`, `false`, `state`, `on`, `while`, `score`, `portfolio`)

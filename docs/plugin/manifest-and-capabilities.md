@@ -17,8 +17,8 @@ sha256 = "<64-hex-sha256>"   # required unless dev_mode = true
 min_host = "0.1.0"           # optional semver
 
 [capabilities]
-log = { level = "info" }
-dsl_extend = { functions = true, comparators = true }
+log = { burst = 10, per_min = 60 }
+dsl_extend = { names = [], aliases = [] }
 
 [limits]
 memory_mb = 16
@@ -27,9 +27,9 @@ event_ms = 100
 lifecycle_ms = 2000
 
 [backtest]
-support = "Full"             # Full | Simulated | None
+support = "full"             # "full" | "simulated" | "none"
 skippable = false
-# skip_default = "Neutral"   # Pass | Block | Neutral
+# skip_default = "neutral"   # "pass" | "block" | "neutral"
 ```
 
 ### `[plugin]` Validation Rules
@@ -42,7 +42,7 @@ skippable = false
 
 ## 2. `[capabilities]`
 
-Capabilities are opt-in; undeclared host imports are rejected at load time by the static WASM scanner (`scanner.rs`).
+Capabilities are opt-in; undeclared host imports are rejected at load time by the static WASM scanner (`scanner.rs`). The `Capability` enum also includes implicit `clock` (always available) and `config` (enabled automatically when `[[config]]` is declared).
 
 | Capability Key | Purpose |
 |---|---|
@@ -80,9 +80,9 @@ Plugin-requested limits are clamped by `HostCeilings`:
 - `lifecycle_ms` (default ceiling: `5,000 ms`)
 
 ### `[backtest]`
-- `support`: `"Full"`, `"Simulated"`, or `"None"`.
+- `support`: `"full"`, `"simulated"`, or `"none"`.
 - `skippable`: `bool`.
-- `skip_default`: `"Pass"`, `"Block"`, or `"Neutral"` (required if `skippable = true` in backtests that skip the plugin; missing defaults trigger `E0706`).
+- `skip_default`: `"pass"`, `"block"`, or `"neutral"` (required if `skippable = true` in backtests that skip the plugin; missing defaults trigger `E0706`).
 
 ### `[dsl]` & `[visual]`
 - `[dsl]` holds `functions`, `comparators`, `suffixes`, and `blocks` definitions (validated against `CORE_DSL_RESERVED`, `std_registry()`, and already-installed plugin DSL names).

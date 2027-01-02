@@ -53,9 +53,9 @@ When running from the repository root via Cargo:
 ```bash
 cargo run -p algomln-cli -- <command> [options]
 ```
-Or with a compiled binary:
+Or with a compiled / release binary (`algomln-cli`, `.exe` on Windows — release builds include `--features viewer`; source builds leave `default = []`):
 ```bash
-algomln <command> [options]
+algomln-cli <command> [options]
 ```
 
 ### Synopsis
@@ -99,7 +99,7 @@ cargo run -p algomln-cli -- run <strategy.algomln> [options]
 | `--allow-unresolved` | Flag | Warn and continue when symbols cannot be resolved against the catalog. |
 | `--debug-invariants` | Flag | Enables internal simulation invariant checks during the run. |
 | `--timings` | Flag | Prints per-stage wall-clock times at completion (`load/merge`, `engine+indicators`, `trader`, `output writing`). |
-| `--out <DIR>` | `run-output` | Directory where run outputs (`manifest.json`, `trades.csv`, `equity.csv`, `summary.txt`) are written. |
+| `--out <DIR>` | `run-output` | Directory where run outputs (`equity.csv`, `events.json`, `fills.csv`, `manifest.json`, `metrics.json`, `open_positions.json`, `trades.csv`) are written. |
 | `--update` | Flag | Automatically synchronizes missing catalog gaps before running backtest (requires `--master`). |
 | `--master <CSV>` | Required if `--update` | Path to detailed Dhan scrip master CSV. |
 | `--reference <SYMBOL>` | `RELIANCE` | Symbol used as trading session & calendar anchor. |
@@ -427,7 +427,7 @@ Connecting to the Dhan API requires access credentials. These can be set via env
 | Variable | Description |
 |---|---|
 | `DHAN_ACCESS_TOKEN` | Dhan API Bearer token (JWT). Required for `--live` feed and REST endpoints when not in keychain. |
-| `DHAN_CLIENT_ID` | Dhan 10-digit Client ID. |
+| `DHAN_CLIENT_ID` | Dhan 10-digit Client ID *(note: not currently read from env by the Rust source; extracted from the JWT token when inspecting with `dhan-token`)*. |
 | `DHAN_API_BASE` | API base URL (default: `https://api.dhan.co/v2`). |
 | `CHARTMELOGNE_BIN` | Optional path to `chartmelogne` binary used by `algomln chart`. |
 | `ALGOMLN_INDICES_DIR` | Optional override for the default NSE index constituent cache directory. |

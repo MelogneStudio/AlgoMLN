@@ -87,7 +87,8 @@
 | `E0700` | `mln-plugin` | Plugin DSL name collides with a core keyword, built-in, or existing operator. |
 | `E0701` | `mln-plugin` | Plugin attempted DSL registration without `Capability::RegisterDsl`. |
 | `E0702` | `mln-plugin` | Program uses a plugin syntax form (`suffix`, `block`, comparator, or `ns.fn`) with no registered provider. |
+| `E0703` | `mln-plugin` | Plugin operator call error (unknown named argument, duplicate argument, positional after named, too many arguments, or missing required argument). |
 | `E0704` | `mln-plugin` | Plugin trapped during candle evaluation. |
 | `E0705` | `mln-plugin` | Plugin exhausted per-call fuel budget. |
-| `E0706` | `mln-plugin` | Backtest cannot skip a required plugin or an optional plugin missing a `default_value`. |
+| `E0706` | `mln-plugin` | Backtest cannot skip a required plugin or an optional plugin missing a `default_value` (corresponds to `skip_default` in `algomln-plugin`). |
 | `W0701` | `mln-plugin` | *(Warning)* Plugin exceeded slow-execution budget after 1000 candles. |

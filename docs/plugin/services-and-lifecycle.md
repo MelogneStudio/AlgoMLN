@@ -18,7 +18,7 @@ Each loaded plugin transitions through `PluginState`:
 | Service | Module | Key Rules & Safeguards |
 |---|---|---|
 | **Log & Toast** | `services.rs` | Token-bucket rate limiting; drops noisy bursts after 999 drops. |
-| **State & Config** | `state_store.rs` | Per-plugin KV store reloaded from disk on restart, with atomic temp-file + rename persistence, key/value size quotas, and `ABI_ERR_UNSUPPORTED_MODE` on writes during `Backtest`. |
+| **State & Config** | `state_store.rs` | Per-plugin KV store reloaded from disk on restart, with atomic temp-file + rename persistence and key/value size quotas. In `Backtest` mode, `dir` is `None`, so `state_set` runs in memory (non-persistent) and returns `ABI_OK (0)`. |
 | **Timers** | `timers.rs` | Max `8` timers per plugin, minimum `1,000 ms` interval, missed-tick coalescing, disabled in `Backtest`. |
 | **Market Data** | `market_data.rs` | Refcounted symbol subscriptions with wrap-safe handles; `market_history` enforces `allowed_tfs` and `max_symbols`, keeps timestamp-sorted history, caps at `10,000` bars, and clamps to current simulation timestamp in `Backtest` (no lookahead). |
 | **Portfolio & Trades** | `portfolio.rs`, `trades.rs` | Monetary values in integer paise; scoped to `ReadScope::Own` (plugin's own orders/trades) or `ReadScope::All`. |

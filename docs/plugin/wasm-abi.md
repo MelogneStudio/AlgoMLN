@@ -42,7 +42,7 @@ All string/JSON payloads pass through guest linear memory via `(ptr, len)` or ou
 | *(Implicit w/ `[[config]]`)* | `config_get(kptr, klen, optr, omax) -> i32` |
 | `log` | `log(level, ptr, len) -> i32`, `log_write(ptr, len) -> i32` |
 | `toast` | `toast(level, tptr, tlen, bptr, blen) -> i32`, `toast_show(ptr, len) -> i32` |
-| `plugin_state` | `state_get(kptr, klen, optr, omax) -> i32`, `state_set(kptr, klen, vptr, vlen) -> i32`, `state_delete(kptr, klen) -> i32`, `state_list(cptr, clen, limit, optr, omax) -> i32` |
+| `plugin_state` | `state_get(kptr, klen, optr, omax) -> i32`, `state_set(kptr, klen, vptr, vlen) -> i32`, `state_delete(kptr, klen) -> i32`, `state_list(cptr, clen, limit, optr, omax) -> i32` *(in-memory only, non-persistent during `Backtest`)* |
 | `timers` | `timer_set(id, delay_ms, repeat_ms) -> i32`, `timer_cancel(id) -> i32` |
 | `market_data` | `market_subscribe(ptr, len) -> i32`, `market_unsubscribe(handle) -> i32`, `market_history(sptr, slen, tptr, tlen, count, to_ms, optr, omax) -> i32` |
 | `portfolio_read` | `portfolio_snapshot(optr, omax) -> i32` |
@@ -64,5 +64,5 @@ All string/JSON payloads pass through guest linear memory via `(ptr, len)` or ou
 | `ABI_ERR_TOO_LARGE` | `-4` | Payload or output exceeds buffer/quota cap |
 | `ABI_ERR_NOT_FOUND` | `-5` | Key, handle, or symbol not found |
 | `ABI_ERR_QUEUE_FULL` | `-6` | Internal host queue is full |
-| `ABI_ERR_UNSUPPORTED_MODE` | `-7` | Operation forbidden in current mode (e.g., `state_set` / `timer_set` in Backtest) |
+| `ABI_ERR_UNSUPPORTED_MODE` | `-7` | Operation forbidden in current mode (e.g., `timer_set` in Backtest; `state_set` succeeds in memory without persisting) |
 | `ABI_ERR_INTERNAL` | `-8` | Unexpected host error |
