@@ -1452,7 +1452,7 @@ fn eval_compiled(
                     cxy,
                     ..
                 }) if count >= 2 => {
-                    let denom = (m2x * m2y).sqrt();
+                    let denom = m2x.sqrt() * m2y.sqrt();
                     if denom == 0.0 || !denom.is_finite() {
                         f64::NAN
                     } else {
@@ -2334,4 +2334,43 @@ pub fn compute_run_fingerprint(ir_fingerprint: u64, plugins: &[(&str, &str, &str
         content_hash.hash(&mut h);
     }
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corr_handles_extreme_scales_without_overflow_or_underflow() {
+        let eval_scale = |scale: f64| -> f64 {
+            let mut st = NodeState::PairStats(TwoStackWindow::new(2));
+            let input = EvalInput {
+                bar: &Bar::new(0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                pos: &PositionView::default(),
+                symbol_states: &[],
+                state_slots: &[],
+                calendar: SessionCalendar::utc(),
+            };
+            let _ = eval_compiled(
+                CompiledOp::Corr(0, 1),
+                &mut st,
+                &[NodeVal::Num(0.0), NodeVal::Num(0.0)],
+                &[],
+                &input,
+            );
+            let NodeVal::Num(r) = eval_compiled(
+                CompiledOp::Corr(0, 1),
+                &mut st,
+                &[NodeVal::Num(scale), NodeVal::Num(2.0 * scale)],
+                &[],
+                &input,
+            ) else {
+                panic!("expected Num");
+            };
+            r
+        };
+
+        assert!((eval_scale(1e150) - 1.0).abs() < 1e-12);
+        assert!((eval_scale(1e-150) - 1.0).abs() < 1e-12);
+    }
 }
