@@ -1262,3 +1262,57 @@ use crate::{
         assert_eq!((first_ts + 19_800).rem_euclid(86_400), 9 * 3600 + 15 * 60);
         assert!(rows.windows(2).any(|w| w[0].1.close != w[1].1.close));
     }
+
+    #[test]
+    fn export_drawdown_handles_i64_min_and_exposure_skips_pre_from_warmup() {
+        let p = crate::compile("TRADE_IN A\nWHEN close > 0\nBUY 1\n").unwrap();
+        let src = MemorySource(vec![
+            ("A".into(), candle(1, 10.0, 10.0)),
+            ("A".into(), candle(2, 10.0, 10.0)),
+            ("A".into(), candle(3, 10.0, 10.0)),
+            ("A".into(), candle(4, 10.0, 10.0)),
+        ]);
+        let mut cfg = config();
+        cfg.range = DateRange {
+            from: Some(2),
+            to: Some(4),
+        };
+        let mut r = run(&p, &src, cfg, None).unwrap();
+        // Inject pre-from warmup point (ts=1, flat) and verify exposure only spans ts=2..=4.
+        r.equity.insert(
+            0,
+            EquityPoint {
+                ts: 1,
+                cash: 1000.0,
+                positions_value: 0.0,
+                equity: 1000.0,
+                cash_paise: 100_000,
+                positions_value_paise: 0,
+                equity_paise: 100_000,
+            },
+        );
+        r.symbol_equity.get_mut("A").unwrap().insert(
+            0,
+            SymbolEquityPoint {
+                ts: 1,
+                equity: 1000.0,
+                equity_paise: 100_000,
+                position_qty: 0,
+            },
+        );
+        // Active window ts=2..=4 (2s); buy signals at ts=2, fills at ts=3 -> held [3,4] = 1s (50%).
+        // Extreme negative equity_paise must not overflow `peak_paise - equity_paise`.
+        r.equity.last_mut().unwrap().equity_paise = i64::MIN;
+        r.symbol_equity.get_mut("A").unwrap().last_mut().unwrap().equity_paise = i64::MIN;
+        let dir = std::env::temp_dir().join(format!("algomln-exp-dd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_results(&dir, &r).unwrap();
+        let metrics: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("metrics.json")).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let p_exp = metrics["portfolio"]["exposure_pct"].as_f64().unwrap();
+        let s_exp = metrics["symbols"]["A"]["exposure_pct"].as_f64().unwrap();
+        assert!((p_exp - 50.0).abs() < 1e-6, "got portfolio exposure {p_exp}");
+        assert!((s_exp - 50.0).abs() < 1e-6, "got symbol exposure {s_exp}");
+        assert!(metrics["portfolio"]["max_drawdown_pct"].as_f64().unwrap() > 100.0);
+    }

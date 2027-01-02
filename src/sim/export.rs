@@ -102,7 +102,9 @@ pub fn write_results(dir: impl Into<PathBuf>, result: &RunResult) -> Result<(), 
     for p in &result.equity {
         peak_paise = peak_paise.max(p.equity_paise);
         if peak_paise > 0 {
-            max_dd = max_dd.max((peak_paise - p.equity_paise) as f64 / peak_paise as f64 * 100.0);
+            max_dd = max_dd.max(
+                (peak_paise as i128 - p.equity_paise as i128) as f64 / peak_paise as f64 * 100.0,
+            );
         }
     }
     let metrics = build_metrics(result, start_paise, end_paise, max_dd);
@@ -173,12 +175,20 @@ fn build_metrics(
     end_paise: i64,
     portfolio_dd: f64,
 ) -> serde_json::Value {
+    let active_from = result
+        .manifest
+        .pointer("/range/from")
+        .and_then(serde_json::Value::as_i64);
+    // Uses wall-clock bar timestamps (no exchange calendar), so overnight and
+    // weekend gaps between bars are included; pre-`range.from` warmup bars are excluded.
     let exposure = |series: &[SymbolEquityPoint]| {
-        let total = series
+        let start = active_from.map_or(0, |from| series.partition_point(|p| p.ts < from));
+        let active = &series[start..];
+        let total = active
             .last()
-            .zip(series.first())
+            .zip(active.first())
             .map_or(0.0, |(b, a)| (b.ts - a.ts).max(0) as f64);
-        let held: f64 = series
+        let held: f64 = active
             .windows(2)
             .filter(|w| w[0].position_qty > 0)
             .map(|w| (w[1].ts - w[0].ts).max(0) as f64)
@@ -212,7 +222,10 @@ fn build_metrics(
         for p in series {
             peak_paise = peak_paise.max(p.equity_paise);
             if peak_paise > 0 {
-                dd = dd.max((peak_paise - p.equity_paise) as f64 / peak_paise as f64 * 100.0)
+                dd = dd.max(
+                    (peak_paise as i128 - p.equity_paise as i128) as f64 / peak_paise as f64
+                        * 100.0,
+                )
             }
         }
         let ts = trades_by_symbol.remove(symbol.as_str()).unwrap_or_default();
@@ -263,14 +276,16 @@ fn build_metrics(
     let mut p = stats(portfolio_trades);
     let mut held_seconds = 0.0;
     let mut total_seconds = 0.0;
-    if let Some(first) = result.equity.first() {
-        if let Some(last) = result.equity.last() {
+    let eq_start = active_from.map_or(0, |from| result.equity.partition_point(|p| p.ts < from));
+    let active_equity = &result.equity[eq_start..];
+    if let Some(first) = active_equity.first() {
+        if let Some(last) = active_equity.last() {
             total_seconds = (last.ts - first.ts).max(0) as f64;
             let series_list: Vec<&[SymbolEquityPoint]> =
                 result.symbol_equity.values().map(Vec::as_slice).collect();
             let mut cursors = vec![0usize; series_list.len()];
             let mut last_qty = vec![0i64; series_list.len()];
-            for w in result.equity.windows(2) {
+            for w in active_equity.windows(2) {
                 let ts = w[0].ts;
                 let mut any = false;
                 for (idx, series) in series_list.iter().enumerate() {
