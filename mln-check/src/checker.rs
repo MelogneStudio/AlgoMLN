@@ -465,11 +465,14 @@ impl<'a> Checker<'a> {
                 }
                 Stmt::On(on_blk) => {
                     let mut trigger_warmups = BTreeMap::new();
+                    let mut trigger_state_deps = HashSet::new();
                     let event = match &on_blk.event {
                         EventSpec::Enter => CheckedEvent::Enter,
                         EventSpec::Exit => CheckedEvent::Exit,
                         EventSpec::Expr(e) => {
+                            self.active_state_deps.push(HashSet::new());
                             let ce = self.check_expr(e, ambient, None);
+                            trigger_state_deps = self.active_state_deps.pop().unwrap_or_default();
                             if ce.ty != Ty::Bool && ce.ty != Ty::Error {
                                 self.emit_error(
                                     "E0300",
@@ -484,7 +487,12 @@ impl<'a> Checker<'a> {
                             CheckedEvent::Expr(ce)
                         }
                     };
-                    let body = self.check_state_block_body(&on_blk.body, ambient, &trigger_warmups);
+                    let body = self.check_state_block_body(
+                        &on_blk.body,
+                        ambient,
+                        &trigger_warmups,
+                        &trigger_state_deps,
+                    );
                     checked_stmts.push(CheckedStmt::On {
                         event,
                         body,
@@ -493,12 +501,15 @@ impl<'a> Checker<'a> {
                 }
                 Stmt::While(while_blk) => {
                     let mut guard_warmups = BTreeMap::new();
+                    let mut guard_state_deps = HashSet::new();
                     let guard = match &while_blk.guard {
                         GuardSpec::Long => CheckedGuard::Long,
                         GuardSpec::Short => CheckedGuard::Short,
                         GuardSpec::Flat => CheckedGuard::Flat,
                         GuardSpec::Expr(e) => {
+                            self.active_state_deps.push(HashSet::new());
                             let ce = self.check_expr(e, ambient, None);
+                            guard_state_deps = self.active_state_deps.pop().unwrap_or_default();
                             if ce.ty != Ty::Bool && ce.ty != Ty::Error {
                                 self.emit_error(
                                     "E0300",
@@ -513,8 +524,12 @@ impl<'a> Checker<'a> {
                             CheckedGuard::Expr(ce)
                         }
                     };
-                    let body =
-                        self.check_state_block_body(&while_blk.body, ambient, &guard_warmups);
+                    let body = self.check_state_block_body(
+                        &while_blk.body,
+                        ambient,
+                        &guard_warmups,
+                        &guard_state_deps,
+                    );
                     checked_stmts.push(CheckedStmt::While {
                         guard,
                         body,
@@ -1033,6 +1048,7 @@ impl<'a> Checker<'a> {
         body: &'a [Stmt],
         ambient: Tf,
         block_warmups: &BTreeMap<Tf, u64>,
+        block_state_deps: &HashSet<String>,
     ) -> Vec<CheckedStmt> {
         let mut checked = Vec::with_capacity(body.len());
         for stmt in body {
@@ -1040,8 +1056,9 @@ impl<'a> Checker<'a> {
                 Stmt::Assign { name, value, span } => {
                     self.active_state_deps.push(HashSet::new());
                     let mut expr = self.check_expr(value, ambient, None);
-                    let deps = self.active_state_deps.pop().unwrap_or_default();
+                    let mut deps = self.active_state_deps.pop().unwrap_or_default();
                     if self.state_vars.contains(&name.name) {
+                        deps.extend(block_state_deps.iter().cloned());
                         if !deps.is_empty() {
                             self.state_deps
                                 .entry(name.name.clone())
@@ -2845,5 +2862,26 @@ exit = false
             "expected E0401 for finer reset clock, got {:?}",
             checked_clock.diags
         );
+    }
+
+    #[test]
+    fn on_and_while_headers_propagate_transitive_state_warmup_deps() {
+        let src = "\
+state s1:
+    init = 0
+state s2:
+    init = 0
+on s1 > 0:
+    s2 = 1
+while close > sma(close, 40):
+    s1 = 1
+entry = s2 > 0
+exit = false
+";
+        let parsed = parse(src);
+        assert!(parsed.diags.is_empty(), "{:?}", parsed.diags);
+        let checked = check_default(&parsed.program);
+        assert!(checked.is_ok(), "{:?}", checked.diags);
+        assert_eq!(checked.program.warmup.max_base_bars_estimate, 39);
     }
 }
