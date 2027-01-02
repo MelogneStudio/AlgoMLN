@@ -40,7 +40,8 @@ pub fn build_engine(cfg: &HostRuntimeConfig) -> Result<Engine, Diagnostic> {
     let mut wcfg = Config::new();
     wcfg.epoch_interruption(true);
     wcfg.cranelift_nan_canonicalization(true);
-    wcfg.wasm_threads(false);
+    // Note: Wasmtime's `threads` feature is omitted in Cargo.toml (`default-features = false`),
+    // so WASM threads are compiled out entirely (`wasm_threads` method does not exist).
     wcfg.wasm_relaxed_simd(false);
     wcfg.wasm_multi_memory(false);
     wcfg.wasm_memory64(false);
