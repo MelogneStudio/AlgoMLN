@@ -4,6 +4,12 @@ use crate::{
 };
 pub fn validate(s: &Strategy) -> Result<(), FrontendError> {
     let mut d = Vec::new();
+    if matches!(&s.trade_in, TradeIn::Symbols(xs) if xs.is_empty()) {
+        d.push(diag(
+            "VAL_EMPTY_SYMBOLS",
+            "TRADE_IN must specify at least one symbol",
+        ));
+    }
     if s.rules.is_empty() {
         d.push(diag("VAL_EMPTY", "strategy must contain at least one rule"));
     }
@@ -134,17 +140,20 @@ fn condition(
                     || (!b && !matches!(right, NumericExpr::Price(_)))
                     || (!a && !b)
                 {
-                    d.push(diag(
-                        "VAL_CROSS_TYPES",
-                        "crossovers require at least one indicator and otherwise price fields",
-                    ));
+                    d.push(Diagnostic {
+                        code: "VAL_CROSS_TYPES",
+                        message:
+                            "crossovers require at least one indicator and otherwise price fields"
+                                .into(),
+                        span: Some(span),
+                    });
                 }
-                validate_expr(left, d, seen_indicators, total_lookback, budget_reported);
-                validate_expr(right, d, seen_indicators, total_lookback, budget_reported);
+                validate_expr(left, span, d, seen_indicators, total_lookback, budget_reported);
+                validate_expr(right, span, d, seen_indicators, total_lookback, budget_reported);
             }
             Condition::Compare { left, right, .. } => {
-                validate_expr(left, d, seen_indicators, total_lookback, budget_reported);
-                validate_expr(right, d, seen_indicators, total_lookback, budget_reported);
+                validate_expr(left, span, d, seen_indicators, total_lookback, budget_reported);
+                validate_expr(right, span, d, seen_indicators, total_lookback, budget_reported);
             }
             Condition::Between { start, end } => {
                 d.push(Diagnostic {
@@ -175,6 +184,7 @@ pub const MAX_TOTAL_INDICATOR_LOOKBACK: usize = 1_000_000;
 
 fn validate_expr(
     e: &NumericExpr,
+    span: crate::source::Span,
     d: &mut Vec<Diagnostic>,
     seen_indicators: &mut std::collections::HashSet<crate::indicators::IndicatorSpec>,
     total_lookback: &mut usize,
@@ -184,16 +194,18 @@ fn validate_expr(
         let mut valid = true;
         if i.period == 0 {
             valid = false;
-            d.push(diag(
-                "VAL_INDICATOR_PERIOD",
-                "indicator period must be positive",
-            ));
-        } else if i.period > MAX_INDICATOR_LOOKBACK {
+            d.push(Diagnostic {
+                code: "VAL_INDICATOR_PERIOD",
+                message: "indicator period must be positive".into(),
+                span: Some(span),
+            });
+        } else if i.kind != IndicatorKind::Vwap && i.period > MAX_INDICATOR_LOOKBACK {
             valid = false;
-            d.push(diag(
-                "VAL_INDICATOR_PERIOD_TOO_LARGE",
-                "indicator period exceeds maximum lookback of 100,000",
-            ));
+            d.push(Diagnostic {
+                code: "VAL_INDICATOR_PERIOD_TOO_LARGE",
+                message: "indicator period exceeds maximum lookback of 100,000".into(),
+                span: Some(span),
+            });
         }
         if matches!(
             i.kind,
@@ -205,17 +217,19 @@ fn validate_expr(
                 .is_some_and(|m| m.cmp_integer("0").is_some_and(|v| v.is_gt()))
             {
                 valid = false;
-                d.push(diag(
-                    "VAL_BB_MULTIPLIER",
-                    "Bollinger multiplier must be positive",
-                ));
+                d.push(Diagnostic {
+                    code: "VAL_BB_MULTIPLIER",
+                    message: "Bollinger multiplier must be positive".into(),
+                    span: Some(i.multiplier.as_ref().map_or(span, |m| m.span)),
+                });
             }
         } else if i.multiplier.is_some() {
             valid = false;
-            d.push(diag(
-                "VAL_INDICATOR_ARITY",
-                "this indicator takes exactly one argument",
-            ));
+            d.push(Diagnostic {
+                code: "VAL_INDICATOR_ARITY",
+                message: "this indicator takes exactly one argument".into(),
+                span: Some(i.multiplier.as_ref().map_or(span, |m| m.span)),
+            });
         }
         if valid {
             if let Ok(spec) = crate::indicators::IndicatorSpec::from_call(i) {
@@ -226,10 +240,11 @@ fn validate_expr(
                             || *total_lookback > MAX_TOTAL_INDICATOR_LOOKBACK)
                     {
                         *budget_reported = true;
-                        d.push(diag(
-                            "VAL_TOO_MANY_INDICATORS",
-                            "strategy exceeds maximum distinct indicator count or total lookback budget",
-                        ));
+                        d.push(Diagnostic {
+                            code: "VAL_TOO_MANY_INDICATORS",
+                            message: "strategy exceeds maximum distinct indicator count or total lookback budget".into(),
+                            span: Some(span),
+                        });
                     }
                 }
             }
@@ -352,5 +367,23 @@ mod tests {
         }
         let err = crate::compile(&rules).unwrap_err();
         assert_eq!(err.code(), "VAL_TOO_MANY_INDICATORS");
+    }
+
+    #[test]
+    fn empty_trade_in_symbols_and_diagnostic_spans_and_vwap_lookback() {
+        let mut s = parse(&lex("TRADE_IN ABC\nWHEN close > 1\nBUY 1\n").unwrap()).unwrap();
+        s.trade_in = TradeIn::Symbols(vec![]);
+        let err = validate(&s).unwrap_err();
+        assert_eq!(err.code(), "VAL_EMPTY_SYMBOLS");
+
+        let err = crate::compile("TRADE_IN ABC\nWHEN CROSS_ABOVE(ema(3), 1)\nBUY 1\n").unwrap_err();
+        assert_eq!(err.code(), "VAL_CROSS_TYPES");
+        assert!(err.span().is_some());
+
+        let err = crate::compile("TRADE_IN ABC\nWHEN sma(100001) > 10\nBUY 1\n").unwrap_err();
+        assert_eq!(err.code(), "VAL_INDICATOR_PERIOD_TOO_LARGE");
+        assert!(err.span().is_some());
+
+        assert!(crate::compile("TRADE_IN ABC\nWHEN vwap(100001) > 10\nBUY 1\n").is_ok());
     }
 }
