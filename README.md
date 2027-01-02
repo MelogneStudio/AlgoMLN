@@ -6,7 +6,7 @@ AlgoMLN is a fast, local, deterministic platform for algorithmic trading, strate
 <div align="center">
   <a href="https://algomln.pages.dev">Site</a> •
   <a href="https://algomln.pages.dev/docs">Docs</a> •
-  <a href="https://github.com/WTRMLNv1/AlgoMLN/releases">Releases</a>
+  <a href="https://github.com/MelogneStudio/AlgoMLN/releases">Releases</a>
 </div>
 
 ## Quick Start
