@@ -216,8 +216,13 @@ pub fn op_cumsum(x: &[f64]) -> Vec<f64> {
     let mut acc = 0.0_f64;
     for &v in x {
         if v.is_finite() {
-            acc += v;
-            out.push(clean(acc));
+            let next = acc + v;
+            if next.is_finite() {
+                acc = next;
+                out.push(next);
+            } else {
+                out.push(f64::NAN);
+            }
         } else {
             out.push(f64::NAN);
         }
@@ -233,8 +238,13 @@ pub fn op_cumsum_since(reset: &[TriBool], x: &[f64]) -> Vec<f64> {
             acc = 0.0;
         }
         if v.is_finite() {
-            acc += v;
-            out.push(clean(acc));
+            let next = acc + v;
+            if next.is_finite() {
+                acc = next;
+                out.push(next);
+            } else {
+                out.push(f64::NAN);
+            }
         } else {
             out.push(f64::NAN);
         }
@@ -275,10 +285,16 @@ pub fn op_vwap(price: &[f64], vol: &[f64], session_start: &[bool]) -> Vec<f64> {
         }
         let p = price[i];
         let v = vol[i];
-        if p.is_finite() && v.is_finite() {
-            pv += p * v;
-            v_sum += v;
-            out.push(if v_sum > 0.0 { clean(pv / v_sum) } else { f64::NAN });
+        if p.is_finite() && v.is_finite() && v >= 0.0 {
+            let next_pv = pv + p * v;
+            let next_v = v_sum + v;
+            if next_pv.is_finite() && next_v.is_finite() {
+                pv = next_pv;
+                v_sum = next_v;
+                out.push(if v_sum > 0.0 { clean(pv / v_sum) } else { f64::NAN });
+            } else {
+                out.push(f64::NAN);
+            }
         } else {
             out.push(f64::NAN);
         }
@@ -1025,5 +1041,31 @@ mod tests {
         let lo_y = [4e-100, 3e-100, 2e-100, 1e-100];
         let corr_lo = op_corr(&lo_x, &lo_y, 4);
         assert!((corr_lo[3] + 1.0).abs() < 1e-12, "got {}", corr_lo[3]);
+    }
+
+    #[test]
+    fn accumulators_do_not_poison_on_overflow_or_negative_volume() {
+        let cs = op_cumsum(&[10.0, f64::MAX, 5.0]);
+        assert_eq!(cs[0], 10.0);
+        assert!(cs[1].is_nan());
+        assert_eq!(cs[2], 15.0);
+
+        let css = op_cumsum_since(
+            &[TriBool::False, TriBool::False, TriBool::False],
+            &[10.0, f64::MAX, 5.0],
+        );
+        assert_eq!(css[0], 10.0);
+        assert!(css[1].is_nan());
+        assert_eq!(css[2], 15.0);
+
+        let vw = op_vwap(
+            &[10.0, 20.0, 1e308, 30.0],
+            &[1.0, -5.0, 10.0, 1.0],
+            &[true, false, false, false],
+        );
+        assert_eq!(vw[0], 10.0);
+        assert!(vw[1].is_nan());
+        assert!(vw[2].is_nan());
+        assert_eq!(vw[3], 20.0);
     }
 }
