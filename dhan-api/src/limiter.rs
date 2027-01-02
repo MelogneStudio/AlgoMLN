@@ -3,11 +3,14 @@ use std::{
     time::Duration,
 };
 
+pub const DEFAULT_DAILY_LIMIT: u64 = 90_000;
+
 #[derive(Clone)]
 pub struct Limiter {
     inner: Arc<Mutex<Bucket>>,
     cap: usize,
     concurrency: usize,
+    daily_limit: u64,
 }
 
 struct Bucket {
@@ -27,7 +30,13 @@ impl Limiter {
             })),
             cap: 4,
             concurrency: 2,
+            daily_limit: DEFAULT_DAILY_LIMIT,
         }
+    }
+
+    pub fn with_daily_limit(mut self, daily_limit: u64) -> Self {
+        self.daily_limit = daily_limit;
+        self
     }
 
     pub fn concurrency(&self) -> usize {
@@ -41,7 +50,7 @@ impl Limiter {
     }
 
     pub fn daily_limit_remaining(&self) -> u64 {
-        90_000
+        self.daily_limit
     }
 
     /// Blocks the calling thread until a rate-limit token is available.
