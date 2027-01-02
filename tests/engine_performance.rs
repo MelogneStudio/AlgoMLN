@@ -17,7 +17,7 @@ fn candles() -> Vec<Candle> {
             Candle {
                 timestamp: i as i64 * 60,
                 open,
-                high: high.max(close),
+                high: high.max(open).max(close),
                 low: low.min(open).min(close),
                 close,
                 volume: 0.,
