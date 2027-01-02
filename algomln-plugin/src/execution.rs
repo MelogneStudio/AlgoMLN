@@ -295,7 +295,7 @@ impl TraderStateHandle {
     }
 
     pub fn set_daily_loss_limit(&self, limit_paise: i64) {
-        self.inner.lock().unwrap().daily_loss_limit_paise = Some(limit_paise.abs());
+        self.inner.lock().unwrap().daily_loss_limit_paise = Some(limit_paise.saturating_abs());
     }
 
     pub fn add_realized_pnl(&self, delta_paise: i64) {
@@ -1083,7 +1083,7 @@ impl ExecutionService {
             .unwrap()
             .entry(plugin_id.to_string())
             .or_default()
-            .daily_loss_limit_paise = Some(limit_paise.abs());
+            .daily_loss_limit_paise = Some(limit_paise.saturating_abs());
     }
 
     pub fn is_plugin_disabled(&self, plugin_id: &str) -> bool {
@@ -2143,5 +2143,25 @@ mod tests {
         assert!(evts
             .iter()
             .any(|e| e.intent_id == tcs_id && e.status == OrderStatus::Cancelled));
+    }
+
+    #[test]
+    fn daily_loss_limit_handles_i64_min_without_panic() {
+        let trader = TraderStateHandle::default();
+        trader.set_daily_loss_limit(i64::MIN);
+        assert_eq!(
+            trader.inner.lock().unwrap().daily_loss_limit_paise,
+            Some(i64::MAX)
+        );
+        let svc = ExecutionService::new(
+            trader,
+            AuditLog::new(),
+            HostClock::deterministic(RunMode::Paper, 1_000),
+        );
+        svc.set_plugin_daily_loss_limit("p1", i64::MIN);
+        assert_eq!(
+            svc.plugins.lock().unwrap()["p1"].daily_loss_limit_paise,
+            Some(i64::MAX)
+        );
     }
 }
