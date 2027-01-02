@@ -69,19 +69,26 @@ impl Program {
             }
         }
         fn condition(root: &Condition, max: &mut usize) {
-            let mut stack = vec![root];
-            while let Some(c) = stack.pop() {
+            let mut stack = vec![(root, 0usize)];
+            while let Some((c, extra)) = stack.pop() {
                 match c {
-                    Condition::Compare { left, right, .. }
-                    | Condition::Cross { left, right, .. } => {
-                        expr(left, max);
-                        expr(right, max);
+                    Condition::Compare { left, right, .. } => {
+                        let mut needed = 0;
+                        expr(left, &mut needed);
+                        expr(right, &mut needed);
+                        *max = (*max).max(needed.saturating_add(extra));
+                    }
+                    Condition::Cross { left, right, .. } => {
+                        let mut needed = 0;
+                        expr(left, &mut needed);
+                        expr(right, &mut needed);
+                        *max = (*max).max(needed.saturating_add(1).saturating_add(extra));
                     }
                     Condition::And(a, b) | Condition::Or(a, b) => {
-                        stack.push(b);
-                        stack.push(a);
+                        stack.push((b, extra));
+                        stack.push((a, extra));
                     }
-                    Condition::Not(a) => stack.push(a),
+                    Condition::Not(a) => stack.push((a, extra)),
                     _ => {}
                 }
             }
@@ -209,7 +216,17 @@ impl Engine {
             has_prev: &mut bool,
         ) -> Result<FastExpr, EngineError> {
             match e {
-                NumericExpr::Literal(x) => Ok(FastExpr::Literal(x.spelling.parse().ok())),
+                NumericExpr::Literal(x) => {
+                    let value = x
+                        .spelling
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or(EngineError::InvalidProgram(
+                            "numeric literal cannot be represented as finite f64",
+                        ))?;
+                    Ok(FastExpr::Literal(Some(value)))
+                }
                 NumericExpr::Price(x) => {
                     let field = match x {
                         PriceField::Close => PField::Close,
@@ -654,6 +671,30 @@ mod tests {
 
         let p_vwap = program("TRADE_IN ABC\nWHEN vwap(500) > 100\nBUY 1\n");
         assert_eq!(p_vwap.warmup_bars(), 0);
+
+        let p_cross = program("TRADE_IN ABC\nWHEN CROSS_ABOVE(close, sma(20))\nBUY 1\n");
+        assert_eq!(p_cross.warmup_bars(), 21);
+
+        let p_cross_vwap = program("TRADE_IN ABC\nWHEN CROSS_BELOW(close, vwap(500))\nBUY 1\n");
+        assert_eq!(p_cross_vwap.warmup_bars(), 1);
+    }
+
+    #[test]
+    fn non_finite_deserialized_literal_rejected_by_engine() {
+        let mut strategy = program("TRADE_IN ABC\nWHEN close > 1\nBUY 1\n").strategy;
+        let huge = format!("1{}", "0".repeat(400));
+        strategy.rules[0].condition = Condition::Compare {
+            left: NumericExpr::Price(PriceField::Close),
+            op: CompareOp::Lt,
+            right: NumericExpr::Literal(
+                crate::source::NumericLiteral::parse(huge, crate::source::Span::default()).unwrap(),
+            ),
+        };
+        let p = Program::new(strategy);
+        assert!(matches!(
+            Engine::new(&p, "ABC".into()),
+            Err(EngineError::InvalidProgram(_))
+        ));
     }
 
     #[test]

@@ -43,6 +43,8 @@ impl IndicatorSpec {
         multiplier: Option<f64>,
     ) -> Result<Self, crate::indicators::IndicatorError> {
         if kind != IndicatorType::Vwap && period == 0 {
+            // Vwap ignores period and normalizes it to 0 in the Rust API;
+            // the DSL parser/validator still require a positive period argument.
             return Err(crate::indicators::IndicatorError::InvalidSpec {
                 reason: "period must be positive",
             });
