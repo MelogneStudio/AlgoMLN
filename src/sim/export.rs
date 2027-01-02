@@ -231,7 +231,8 @@ fn build_metrics(
         let ts = trades_by_symbol.remove(symbol.as_str()).unwrap_or_default();
         let mut item = stats(ts);
         if let Some(obj) = item.as_object_mut() {
-            let net_pnl_paise = final_eq_paise - allocation_paise;
+            let net_pnl_i128 = final_eq_paise as i128 - allocation_paise as i128;
+            let net_pnl_paise = net_pnl_i128.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
             obj.insert(
                 "net_pnl".into(),
                 serde_json::json!(crate::trader::paise_to_rupees(net_pnl_paise)),
@@ -242,7 +243,7 @@ fn build_metrics(
                 serde_json::json!(if allocation_paise == 0 {
                     0.0
                 } else {
-                    net_pnl_paise as f64 / allocation_paise as f64 * 100.0
+                    net_pnl_i128 as f64 / allocation_paise as f64 * 100.0
                 }),
             );
             obj.insert("max_drawdown_pct".into(), serde_json::json!(dd));
@@ -304,7 +305,8 @@ fn build_metrics(
         }
     }
     if let Some(obj) = p.as_object_mut() {
-        let net_pnl_paise = end_paise - start_paise;
+        let net_pnl_i128 = end_paise as i128 - start_paise as i128;
+        let net_pnl_paise = net_pnl_i128.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         obj.insert(
             "net_pnl".into(),
             serde_json::json!(crate::trader::paise_to_rupees(net_pnl_paise)),
@@ -317,7 +319,7 @@ fn build_metrics(
             serde_json::json!(if start_paise == 0 {
                 0.0
             } else {
-                net_pnl_paise as f64 / start_paise as f64 * 100.0
+                net_pnl_i128 as f64 / start_paise as f64 * 100.0
             }),
         );
         obj.insert("max_drawdown_pct".into(), serde_json::json!(portfolio_dd));
