@@ -715,6 +715,8 @@ impl DhanExecutionPort {
 
         while !self.queue.is_empty() && self.queue.try_acquire_token() {
             let Some(action) = self.queue.pop_next() else {
+                // Refund token if queued entries were discarded at the 95% daily cap.
+                self.queue.refund_token();
                 break;
             };
 

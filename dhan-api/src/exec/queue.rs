@@ -199,6 +199,11 @@ impl SubmissionQueue {
         }
     }
 
+    /// Returns a previously acquired token to the bucket (clamped to `bucket_capacity`).
+    pub fn refund_token(&mut self) {
+        self.tokens = (self.tokens + 1.0).min(self.bucket_capacity);
+    }
+
     /// Time until next token is available.
     pub fn wait_duration(&mut self) -> Duration {
         self.refill();
@@ -286,5 +291,16 @@ mod tests {
         let next_day = q.daily_ist_day + 1;
         q.maybe_reset_for_ist_day(next_day);
         assert_eq!(q.daily_count(), 0);
+    }
+
+    #[test]
+    fn test_refund_token_restores_bucket_clamped_to_capacity() {
+        let mut q = SubmissionQueue::new(0.0, 1.0);
+        assert!(q.try_acquire_token());
+        assert!(!q.try_acquire_token());
+        q.refund_token();
+        q.refund_token();
+        assert!(q.try_acquire_token());
+        assert!(!q.try_acquire_token());
     }
 }
