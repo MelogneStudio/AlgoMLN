@@ -1,5 +1,7 @@
 pub const MAX_CORRELATION_LEN: usize = 30;
 pub const DEFAULT_PREFIX: &str = "AMLN";
+/// Reserves room for `"-"` + at least 1 tag char + `"-"` + up to 7 sequence digits.
+const MAX_PREFIX_LEN: usize = MAX_CORRELATION_LEN - (1 + 1 + 1 + 7);
 
 /// Generates deterministic, unique, Dhan-compliant correlation IDs.
 /// Format: ASCII letters, digits, underscore and hyphen, at most 30 characters.
@@ -20,6 +22,7 @@ impl CorrelationGenerator {
         let mut clean_prefix: String = prefix
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(MAX_PREFIX_LEN)
             .collect();
         if clean_prefix.is_empty() {
             clean_prefix.push_str(DEFAULT_PREFIX);
@@ -48,7 +51,8 @@ impl CorrelationGenerator {
         let max_base_len = MAX_CORRELATION_LEN.saturating_sub(seq_str.len() + 1);
         let mut base = format!("{}-{}", self.prefix, self.run_tag);
         if base.len() > max_base_len {
-            base.truncate(max_base_len);
+            let min_len = self.prefix.len().min(max_base_len);
+            base.truncate(max_base_len.max(min_len));
         }
         format!("{}-{}", base, seq_str)
     }
@@ -98,5 +102,18 @@ mod tests {
         };
         assert!(!raw_empty.is_own("EXTERNAL-1234"));
         assert!(raw_empty.is_own("AMLN-1"));
+    }
+
+    #[test]
+    fn test_long_prefix_stays_consistent_with_is_own() {
+        let gen = CorrelationGenerator::with_prefix(
+            "VERY_LONG_CUSTOM_PREFIX_EXCEEDING_LIMIT",
+            "LONG_RUN_TAG",
+        );
+        assert!(gen.prefix().len() <= MAX_PREFIX_LEN);
+        let cid = gen.generate(1234567);
+        assert!(is_valid_correlation_id(&cid));
+        assert!(gen.is_own(&cid));
+        assert!(cid.starts_with(gen.prefix()));
     }
 }
